@@ -26,7 +26,7 @@ def pedal_assembly_mesh(context, mesh):
     )
 
 
-def driver_footrest(context, evidence, mesh, available, center_x, side):
+def driver_footrest(context, evidence, mesh, available, center_x, side, configs_by_mesh=None):
     """2026-09-10: Fixed footrests have no channel; require pedal proximity too."""
     text = recommendation_text(context, mesh)
     if not recommendation_matches(text, (r"footrest|footstep|dead_?pedal",)):
@@ -34,9 +34,17 @@ def driver_footrest(context, evidence, mesh, available, center_x, side):
     center = mesh_center(context, mesh)
     if center is None or (center[0] - center_x) * side < .15:
         return False
+    mesh_configs = (
+        configs_by_mesh.get(mesh, frozenset())
+        if configs_by_mesh is not None else None
+    )
     for pedal in available:
         if not evidence.funcs(pedal) & PEDAL_FUNCS:
             continue
+        if mesh_configs is not None:
+            pedal_configs = configs_by_mesh.get(pedal, frozenset())
+            if not (mesh_configs & pedal_configs):
+                continue
         at = mesh_center(context, pedal)
         if at is not None and abs(at[0] - center[0]) <= .25 and abs(at[1] - center[1]) <= .25 and abs(at[2] - center[2]) <= .25:
             return True
@@ -97,7 +105,7 @@ def steering_mount_meshes(context, evidence, reference):
     return frozenset(result)
 
 
-def pedal_offsets(context, evidence, moving, center_x, side, footrests=()):
+def pedal_offsets(context, evidence, moving, center_x, side, footrests=(), configs_by_mesh=None):
     """Average pedal centres unless a moved footrest defines the footwell."""
     pedals = {}
     companions = {}
@@ -191,19 +199,27 @@ def pedal_offsets(context, evidence, moving, center_x, side, footrests=()):
             ):
                 assembly_meshes.add(mesh)
 
-        # A transferred footrest defines the driver's usable footwell.
-        # Preserve its original relationship to the pedals by leaving the whole
-        # pedal assembly on the normal shared Move distance (Auto).
-        has_footrest = any(
-            abs(center[1] - assembly_center[1]) <= .25
-            and abs(center[2] - assembly_center[2]) <= .25
-            for center in footrests
-        )
-
-        if has_footrest:
-            result.update(dict.fromkeys(assembly_meshes, None))
-        else:
-            result.update(dict.fromkeys(assembly_meshes, offset))
+        # A transferred footrest defines the driver's usable footwell, but
+        # only for trims where it actually coexists with this pedal mesh.
+        # Mutually-exclusive race/road interiors often occupy the same place.
+        for mesh in assembly_meshes:
+            mesh_configs = (
+                configs_by_mesh.get(mesh, frozenset())
+                if configs_by_mesh is not None else None
+            )
+            has_footrest = False
+            for footrest_mesh, footrest_center in footrests:
+                if mesh_configs is not None:
+                    footrest_configs = configs_by_mesh.get(footrest_mesh, frozenset())
+                    if not (mesh_configs & footrest_configs):
+                        continue
+                if (
+                    abs(footrest_center[1] - assembly_center[1]) <= .25
+                    and abs(footrest_center[2] - assembly_center[2]) <= .25
+                ):
+                    has_footrest = True
+                    break
+            result[mesh] = None if has_footrest else offset
 
     return result
 

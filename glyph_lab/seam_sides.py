@@ -8,7 +8,7 @@ Reordering does not reach them either; measured over the whole labelled
 corpus, eight of nine escape on the `transition_min_span_px` prefilter alone,
 their short sides running 10 to 50 texels against its 64.
 
-The question here is outward instead, and it is Ashley's: walking away from
+The question here is outward instead, and it is: walking away from
 the mark the colour stops changing, and that holds on *both* sides.  A printed
 glyph has one ground all round it; a seam has two, and they differ.  So:
 

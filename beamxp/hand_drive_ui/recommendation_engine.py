@@ -403,6 +403,17 @@ def build_mode_recommendations(
         return []
 
     evidence = vehicle_evidence(context, tuple(config_names))
+    configs_by_mesh = None
+    if config_names:
+        memberships = {mesh: set() for mesh in available}
+        for config_name in config_names:
+            for mesh in core.used_meshes_for_config(context, config_name):
+                if mesh in memberships:
+                    memberships[mesh].add(config_name)
+        configs_by_mesh = {
+            mesh: frozenset(names)
+            for mesh, names in memberships.items()
+        }
     scope = set(available)
     text_by_id = {
         object_id: recommendation_text(context, object_id) for object_id in available
@@ -523,7 +534,15 @@ def build_mode_recommendations(
         slot = slot_role(evidence.slots(object_id), context.vehicle_id)
         inert = recommendation_matches(text, INERT_NAME_PATTERNS)
         cabin = in_cabin(context, object_id, volume)
-        footrest = cabin and driver_footrest(context, evidence, object_id, available, center_x, side)
+        footrest = cabin and driver_footrest(
+            context,
+            evidence,
+            object_id,
+            available,
+            center_x,
+            side,
+            configs_by_mesh,
+        )
         pedal_assembly = cabin and pedal_assembly_mesh(
             context,
             object_id,
@@ -593,7 +612,9 @@ def build_mode_recommendations(
         })
 
     _suppress_symmetric_reflections(context, recommendations, center_x, evidence)
-    _add_move_offsets(context, evidence, recommendations, center_x, side, delta)
+    _add_move_offsets(
+        context, evidence, recommendations, center_x, side, delta, configs_by_mesh
+    )
     _add_texture_rows(recommendations, text_by_id)
     _add_steering_row(reference, recommendations)
     if trigger_boxes:
@@ -674,6 +695,7 @@ def _add_move_offsets(
     center_x: float,
     side: int,
     delta: float,
+    configs_by_mesh: dict[str, frozenset[str]] | None = None,
 ) -> None:
     """Attach a Move X to the Move rows whose own landing point is not the delta."""
     if delta <= 0.0:
@@ -691,12 +713,10 @@ def _add_move_offsets(
             item.get("mode") == core.MODE_TRANSLATE
             and item.get("pedal_companion")
         ):
-            center = mesh_center(
-                context,
-                str(item["object_id"]),
-            )
+            mesh = str(item["object_id"])
+            center = mesh_center(context, mesh)
             if center is not None:
-                footrests.append(center)
+                footrests.append((mesh, center))
 
     pedals = pedal_offsets(
         context,
@@ -705,6 +725,7 @@ def _add_move_offsets(
         center_x,
         side,
         footrests,
+        configs_by_mesh,
     )
 
     for item in recommendations:

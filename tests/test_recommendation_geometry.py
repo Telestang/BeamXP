@@ -141,6 +141,12 @@ class ControlTests(unittest.TestCase):
         self.assertTrue(driver_footrest(context, evidence, "footrest", centers, 0, 1))
         self.assertFalse(driver_footrest(context, evidence, "rear_footrest", centers, 0, 1))
         self.assertFalse(driver_footrest(context, evidence, "passenger_footrest", centers, 0, 1))
+        configs = {"brake": frozenset({"race"}), "footrest": frozenset({"road"})}
+        self.assertFalse(
+            driver_footrest(context, evidence, "footrest", centers, 0, 1, configs)
+        )
+        configs["footrest"] = frozenset({"race"})
+        self.assertTrue(driver_footrest(context, evidence, "footrest", centers, 0, 1, configs))
 
     def test_dedicated_steering_mount_includes_column_selector_and_cover(self):
         nodes = '"nodes":[["id","posX","posY","posZ"],{"group":"mount"},["a",0.4,0,1],["b",0.2,0,1],["c",0.4,0.2,1]]'
@@ -225,6 +231,16 @@ class ControlTests(unittest.TestCase):
                                               "brake": frozenset({"brake"}), "shaft": frozenset({"brake"})})
         context = mesh_context(centers)
         self.assertEqual(set(pedal_offsets(context, evidence, centers, 0, 1).values()), {.6})
+        footrests = [("footrest", (.6, 0, 0))]
+        configs = {mesh: frozenset({"race"}) for mesh in centers}
+        configs["footrest"] = frozenset({"road"})
+        self.assertEqual(
+            set(pedal_offsets(context, evidence, centers, 0, 1, footrests, configs).values()), {.6}
+        )
+        configs["footrest"] = frozenset({"race"})
+        self.assertEqual(
+            set(pedal_offsets(context, evidence, centers, 0, 1, footrests, configs).values()), {None}
+        )
         for preview in context.preview_by_id.values():
             preview["center"] = tuple(-x if i == 0 else x for i, x in enumerate(preview["center"]))
         self.assertEqual(set(pedal_offsets(context, evidence, centers, 0, -1).values()), {.6})
