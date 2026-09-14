@@ -62,6 +62,41 @@ def all_rows(
     return tool.build_mode_recommendations(context, list(centers), (), trigger_boxes)
 
 
+class WindowNetTests(unittest.TestCase):
+    def test_net_slot_includes_unnamed_fabric_and_frame(self):
+        centers = named_cabin()
+        centers.update({"fabric": (.65, 0, 1), "support_frame": (.65, 0, 1)})
+        parts = cabin_parts()
+        parts["net"] = part_body("veh_windownet_L", flexbodies=("fabric", "support_frame"))
+        recs = recommend(centers, parts)
+        for mesh in ("fabric", "support_frame"):
+            self.assertEqual(recs[mesh]["mode"], core.MODE_MIRROR)
+
+    def test_net_in_shared_cage_part_does_not_select_cage_or_glass(self):
+        for spelling in ("windownet", "window_net"):
+            with self.subTest(spelling=spelling):
+                centers = named_cabin()
+                net = "veh_" + spelling
+                centers.update({net: (.65, 0, 1), "veh_rollcage": (0, 0, 1), "veh_window_glass": (.65, 0, 1)})
+                parts = cabin_parts()
+                parts["cage"] = part_body("veh_rollcage", flexbodies=(net, "veh_rollcage", "veh_window_glass"))
+                recs = recommend(centers, parts)
+                self.assertEqual(recs[net]["mode"], core.MODE_MIRROR)
+                self.assertNotIn("veh_rollcage", recs)
+                self.assertNotIn("veh_window_glass", recs)
+
+    def test_paired_nets_and_nets_outside_cabin_stay_put(self):
+        centers = named_cabin()
+        centers.update({"veh_window_net_l": (.65, 0, 1), "veh_window_net_r": (-.65, 0, 1),
+                        "veh_window_net_outside": (.65, -5, 1)})
+        parts = cabin_parts()
+        parts["nets"] = part_body("veh_window_net", flexbodies=tuple(m for m in centers if "net" in m))
+        recs = recommend(centers, parts)
+        for mesh in centers:
+            if "net" in mesh:
+                self.assertNotIn(mesh, recs)
+
+
 class PropFuncTests(unittest.TestCase):
     """The func column is what the engine reads, so it is what we read."""
 

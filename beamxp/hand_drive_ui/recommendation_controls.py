@@ -263,7 +263,17 @@ def trigger_hosts(context, available, boxes):
         point = box.get("centre") or box.get("at")
         ranked = []
         for mesh, extent in near:
-            distance = surface_distance(point, surfaces.get(mesh, {}).get("triangles", ()))
+            triangles = np.asarray(surfaces.get(mesh, {}).get("triangles", ()))
+            if not triangles.size:
+                continue
+            # 2026-09-14: A single DAE shape centred on the average of several
+            # placements is not their rendered surface (e.g. four wheel rims).
+            # Require agreement with placed preview bounds before attribution.
+            points = triangles.reshape(-1, 3)
+            bounds = np.asarray(context.preview_by_id[mesh]["bounds"])
+            if not np.allclose([points.min(axis=0), points.max(axis=0)], bounds, atol=.001, rtol=0):
+                continue
+            distance = surface_distance(point, triangles)
             if distance <= .04:
                 ranked.append((distance, extent, mesh))
         if not ranked:

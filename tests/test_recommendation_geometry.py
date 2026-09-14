@@ -215,15 +215,52 @@ class ControlTests(unittest.TestCase):
             hosts = trigger_hosts(context, ["button", "dash"], [{"at": (0, 0, 0)}])
         self.assertEqual(hosts[0], "button")
 
+    def test_tiny_triangle_does_not_extend_to_its_infinite_plane(self):
+        triangle = [[[0, 0, 0], [.00001, 0, 0], [0, .00001, 0]]]
+        self.assertGreater(surface_distance([.6, .2, .001], triangle), .6)
+        self.assertAlmostEqual(surface_distance([.000002, .000002, .001], triangle), .001)
+
+    def test_averaged_instances_cannot_host_a_trigger_between_them(self):
+        context = mesh_context({"instances": (0, 0, 0)})
+        context.preview_by_id["instances"]["bounds"] = ((-1, -1, 0), (1, 1, 0))
+        geometry = {"instances": {"triangles": [[[-.01, -.01, 0], [.01, -.01, 0], [0, .01, 0]]]}}
+        with patch("beamxp.hand_drive_ui.recommendation_controls.geometry_for_ids", return_value=geometry):
+            self.assertEqual(trigger_hosts(context, ["instances"], [{"at": (0, 0, 0)}]), {})
+
+    def test_interior_hood_release_mirrors_but_exterior_hood_stays(self):
+        context = mesh_context({"interior": (0, 0, 0)})
+        boxes = [{"trigger": "hood_int", "at": (.6, 0, .5)},
+                 {"trigger": "hood", "at": (.6, -3, .5)},
+                 {"trigger": "esc", "at": (.6, 0, .5)}]
+        rows = []
+        with patch("beamxp.hand_drive_ui.recommendation_engine.trigger_hosts", return_value=dict.fromkeys(range(3), "interior")):
+            _add_trigger_rows(rows, boxes, (-1, 1), 0, context, ["interior"])
+        self.assertEqual([row["mode"] for row in rows], ["mirror", "skip"])
+
     def test_trigger_inherits_move_offset_and_unknown_is_not_skip(self):
         rows = [{"kind": "single", "object_id": "button", "mode": "translate", "offset": .068}]
         boxes = [{"trigger": "esc", "at": (.1, 0, 0), "key": ("esc", (.1, 0, 0))},
                  {"trigger": "hazard", "at": (.1, 0, 0), "key": ("hazard", (.1, 0, 0))}]
         with patch("beamxp.hand_drive_ui.recommendation_engine.trigger_hosts", return_value={0: "button", 1: "unknown"}):
-            _add_trigger_rows(rows, boxes, None, None, object(), ["button", "unknown"])
+            _add_trigger_rows(rows, boxes, None, None, object(), ["button"])
         self.assertEqual(rows[1]["mode"], "translate")
         self.assertEqual(rows[1]["offset"], .068)
         self.assertEqual(rows[2]["mode"], "mirror")
+
+    def test_trigger_on_implicitly_skipped_button_does_not_inherit_fascia_mirror(self):
+        rows = [{"kind": "single", "object_id": "fascia", "mode": "mirror"}]
+        boxes = [{"trigger": "esc", "at": (.1, 0, 0), "key": ("esc", (.1, 0, 0))}]
+        with patch("beamxp.hand_drive_ui.recommendation_engine.trigger_hosts", return_value={0: "button"}):
+            _add_trigger_rows(rows, boxes, None, None, object(), ["fascia", "button"])
+        self.assertEqual(rows[-1]["host_id"], "button")
+        self.assertEqual(rows[-1]["mode"], "skip")
+
+    def test_slot_swapped_seat_is_not_an_implicitly_skipped_mesh(self):
+        rows = [{"kind": "equivalent", "object_id": "seat_L", "source_id": "seat_R", "mode": "skip"}]
+        boxes = [{"trigger": "control", "at": (.1, 0, 0), "key": ("control", (.1, 0, 0))}]
+        with patch("beamxp.hand_drive_ui.recommendation_engine.trigger_hosts", return_value={0: "seat_L"}):
+            _add_trigger_rows(rows, boxes, None, None, object(), ["seat_L", "seat_R"])
+        self.assertEqual(rows[-1]["mode"], "mirror")
 
     def test_pedal_channels_have_equal_weight_and_both_hands_work(self):
         centers = {"gas": (.2, 0, 0), "brake": (.4, 0, 0), "shaft": (.4, 0, 0)}

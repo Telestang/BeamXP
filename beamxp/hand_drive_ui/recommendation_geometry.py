@@ -261,7 +261,9 @@ def surface_distance(point, triangles):
     distance2 = np.full(len(a), np.inf)
     for first, second in ((a, b), (b, c), (c, a)):
         edge = second - first
-        inside &= np.einsum("ij,ij->i", np.cross(edge, projection - first), normal) >= -1e-12
+        # 2026-09-14: Scale the edge tolerance by triangle area squared.
+        # An absolute tolerance admits distant points on tiny rim triangles.
+        inside &= np.einsum("ij,ij->i", np.cross(edge, projection - first), normal) >= -1e-10 * normal2
         length2 = np.einsum("ij,ij->i", edge, edge)
         along = np.einsum("ij,ij->i", point - first, edge)
         t = np.clip(np.divide(along, length2, out=np.zeros_like(along), where=length2 > 1e-24), 0, 1)
@@ -269,3 +271,50 @@ def surface_distance(point, triangles):
         distance2 = np.minimum(distance2, np.einsum("ij,ij->i", residual, residual))
     distance2[inside] = signed[inside] ** 2 / normal2[inside]
     return float(np.sqrt(np.min(distance2)))
+
+
+def surface_symmetric(triangles, center_x=0.0, tolerance=.0001):
+    """2026-09-12: Test reflected vertices, edge midpoints and face centres.
+
+    Filled-surface distances tolerate different triangulation on either side;
+    interior samples catch bracing/holes that a convex hull cannot see.
+    Every sample must match within 0.1 mm, with no percentile outlier allowance.
+    """
+    triangles = np.asarray(triangles, dtype=float)
+    if triangles.ndim != 3 or triangles.shape[1:] != (3, 3) or not len(triangles):
+        return None
+    if not np.isfinite(triangles).all():
+        return None
+    vertices = np.unique(triangles.reshape(-1, 3), axis=0)
+    centers = triangles.mean(axis=1)
+    samples = np.unique(np.concatenate((vertices, centers,
+        ((triangles + np.roll(triangles, 1, axis=1)) * .5).reshape(-1, 3))), axis=0)
+    reflected = samples.copy()
+    reflected[:, 0] = 2 * center_x - reflected[:, 0]
+    # 2026-09-12: All original samples lie on filled faces. Matching one is
+    # sufficient and avoids repeating exact queries for mirrored tessellation.
+    distances = cKDTree(samples).query(reflected)[0]
+    unresolved = reflected[distances > tolerance]
+    if not len(unresolved):
+        return True
+    tree = cKDTree(centers)
+    radii = np.max(np.linalg.norm(triangles - centers[:, None], axis=2), axis=1)
+    radius = float(radii.max()) + tolerance
+    for point in unresolved:
+        # 2026-09-12: A triangle's bounding sphere contains its entire filled
+        # face. This shortlist cannot discard a surface within the tolerance.
+        candidates = np.asarray(tree.query_ball_point(point, radius), dtype=int)
+        if not len(candidates):
+            return False
+        candidates = candidates[np.linalg.norm(centers[candidates] - point, axis=1) <= radii[candidates] + tolerance]
+        if surface_distance(point, triangles[candidates]) > tolerance:
+            return False
+    return True
+
+
+def cached_surface_symmetry(item, center_x):
+    """2026-09-12: Reuse shape verdicts for both centreline and local-axis checks."""
+    verdicts = item.setdefault("surface_symmetry", {})
+    if center_x not in verdicts:
+        verdicts[center_x] = surface_symmetric(item.get("triangles", ()), center_x)
+    return verdicts[center_x]

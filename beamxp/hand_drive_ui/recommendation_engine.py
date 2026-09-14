@@ -66,6 +66,7 @@ from .recommendation_common import (
     SHIFTER_NAME_PATTERNS,
     SHIFTER_SLOT_TOKENS,
     TEXTURE_GLYPH_PATTERNS,
+    WINDOW_NET_PATTERNS,
     WIPER_NAME_PATTERNS,
     _is_seat_mesh_id,
     assembly_func_role,
@@ -99,6 +100,14 @@ from .recommendation_pairing import (
     handed_pair_family,
     primary_card_surface,
     resolve_side_twin,
+)
+from .recommendation_refinements import (
+    ACCESSORY_PATTERNS,
+    CAGE_PATTERNS,
+    NITROUS_BOTTLE_PATTERNS,
+    SHIFT_LIGHT_PATTERNS,
+    refine_shapes,
+    skip_trim_with_selector,
 )
 from .shared import core
 
@@ -560,7 +569,25 @@ def build_mode_recommendations(
         # reflecting one half on its own only moves it onto its own twin.
         twinned = resolve_side_twin(context, object_id, available, center_x) is not None
         marks = ""
-        if object_id in wheel_mount and cabin and not twinned:
+        # 2026-09-12: A dedicated net slot includes its frame/hardware. For
+        # nets bundled into a cage/door part, use the specific mesh name;
+        # neither the whole cage nor ordinary glazing follows the net.
+        window_net = any(
+            recommendation_matches(slot_family(value, context.vehicle_id), WINDOW_NET_PATTERNS)
+            for value in evidence.slots(object_id)
+        ) or recommendation_matches(text, WINDOW_NET_PATTERNS)
+        shift_light = recommendation_matches(text, SHIFT_LIGHT_PATTERNS) or any(
+            recommendation_matches(slot_family(value, context.vehicle_id), SHIFT_LIGHT_PATTERNS)
+            for value in evidence.slots(object_id))
+        if shift_light and cabin and not twinned:
+            mode, reason = core.MODE_MIRROR, "shift light reflects with the cabin"
+        elif window_net and cabin and not twinned:
+            mode, reason = core.MODE_MIRROR, "window net with no opposite-side twin"
+        elif cabin and not twinned and recommendation_matches(text, CAGE_PATTERNS):
+            mode, reason = core.MODE_MIRROR, "roll cage pending internal symmetry check"
+        elif cabin and not twinned and recommendation_matches(text, ACCESSORY_PATTERNS):
+            mode, reason = core.MODE_MIRROR, "cabin accessory reflects with the interior"
+        elif object_id in wheel_mount and cabin and not twinned:
             mode, reason = core.MODE_TRANSLATE, "bound to the steering wheel's dedicated node mount"
         elif cabin and not inert and not twinned and _warning_cluster(context, evidence, object_id, center_x, side):
             mode, reason = core.MODE_TRANSLATE, "diagnostic indicator materials at the driver's station"
@@ -609,12 +636,17 @@ def build_mode_recommendations(
             "pair_kind": "",
             "marks": marks,
             "pedal_companion": footrest,
+            # 2026-09-12: Nitrous bottles explicitly retain Mirror even when
+            # their geometry passes a symmetry-based Skip check.
+            "keep_reflection": shift_light or recommendation_matches(text, NITROUS_BOTTLE_PATTERNS),
         })
 
+    refine_shapes(context, recommendations, center_x, text_by_id, evidence)
     _suppress_symmetric_reflections(context, recommendations, center_x, evidence)
     _add_move_offsets(
         context, evidence, recommendations, center_x, side, delta, configs_by_mesh
     )
+    skip_trim_with_selector(context, evidence, recommendations)
     _add_texture_rows(recommendations, text_by_id)
     _add_steering_row(reference, recommendations)
     if trigger_boxes:
@@ -646,6 +678,7 @@ def _suppress_symmetric_reflections(context, recommendations, center_x, evidence
     """2026-09-10: Check small component shape; require mapped symmetry for panels."""
     candidates = [row for row in recommendations
                   if row.get("kind") == "single" and row.get("mode") == core.MODE_MIRROR
+                  and not row.get("strict_shape") and not row.get("keep_reflection")
                   and str(row["object_id"]) not in context.variant_dependent_meshes]
     geometry = geometry_for_ids(context, [str(row["object_id"]) for row in candidates])
     symmetric = []
@@ -891,7 +924,12 @@ def _add_trigger_rows(
     """
     hosts = trigger_hosts(context, available, trigger_boxes) if context is not None else {}
     mesh_rows = {}
+    slot_swapped = set()
     for row in recommendations:
+        # 2026-09-13: Equivalent seats move through slot occupancy, so their
+        # absence from the per-mesh transform rows is not an implicit Skip.
+        if row.get("kind") == "equivalent":
+            slot_swapped.update(str(row[key]) for key in ("object_id", "source_id") if row.get(key))
         if row.get("kind") in {"single", "pair"}:
             mesh_rows[str(row["object_id"])] = row
             if row.get("source_id"):
@@ -907,10 +945,13 @@ def _add_trigger_rows(
             continue
         host = hosts.get(index)
         owner = mesh_rows.get(host, {})
-        # 2026-09-10: No mesh row means unknown, not an affirmative Skip.
+        # 2026-09-13: A geometric host in the recommendation scope with no
+        # transform row is an implicit Skip, just like the mesh itself. An
+        # unidentified/out-of-scope host still uses the cabin fallback.
         # A handed door-card control crosses sides with its swapped artwork;
         # ordinary door handles were excluded by the fixed-trigger gate above.
-        mode = str(owner.get("trigger_mode", owner.get("mode", core.MODE_MIRROR)))
+        fallback = core.MODE_SKIP if host in available and host not in slot_swapped else core.MODE_MIRROR
+        mode = str(owner.get("trigger_mode", owner.get("mode", fallback)))
         if mode == core.MODE_MIRROR_STRUCTURAL:
             mode = core.MODE_MIRROR
         if mode == core.MODE_TRANSLATE and owner.get("offset") == 0:
@@ -918,12 +959,20 @@ def _add_trigger_rows(
         inside = _trigger_in_cabin(at, volume, wheel_y)
         if recommendation_matches(lowered, _TRIGGER_PANEL_PATTERNS) and not inside:
             continue
+        # 2026-09-14: Interior hood releases cross sides even when their large
+        # host shell stays put; the clickable release is itself handed.
+        hood_release = bool(inside and host and recommendation_matches(lowered, (r"^hood|^bonnet",))
+                            and recommendation_matches(recommendation_text(context, host),
+                                                       (r"interior|dashboard|(?:^|_)dash(?:_|$)",)))
+        if hood_release:
+            mode = core.MODE_MIRROR
         recommendations.append({
             "kind": "trigger",
             "object_id": str(box.get("label") or box.get("trigger") or ""),
             "source_id": "",
             "mode": mode,
-            "reason": f"follows the surface of {host}" if host else "cabin control; follows the fascia",
+            "reason": (f"interior hood release on {host}; crosses sides independently" if hood_release else
+                       f"follows the surface of {host}" if host else "cabin control; follows the fascia"),
             "confidence": "med",
             "equivalent": False,
             "pair_kind": "",

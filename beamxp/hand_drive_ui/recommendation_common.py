@@ -416,6 +416,10 @@ INERT_NAME_PATTERNS = (
 # The rear wiper is kept out by INERT_NAME_PATTERNS, not here.
 WIPER_NAME_PATTERNS = (r"wiper(?!_?stalk)",)
 
+# 2026-09-12: Window nets are separate parts on Vivace/Ardente, but can
+# share a cage/door part. Match their slot first, then the specific mesh.
+WINDOW_NET_PATTERNS = (r"(?:^|_)window_?net(?:s)?(?:_|$)",)
+
 # Slots holding the gear selector. When nothing in the assembly is wired to a
 # centre-console channel, the selector is on the console beside the driver and
 # travels with them; when something is -- a sequential lever, a gate -- the
@@ -448,6 +452,9 @@ LOW_CONFIDENCE_PATTERNS = (
 # labels. Texture Fix only ever applies to a reflecting mode, so this table
 # only has to separate the lettered cabin parts from the plain ones.
 TEXTURE_GLYPH_PATTERNS = (
+    # 2026-09-12: Manual knob gear patterns and nitrous warning labels also
+    # need correction when their geometry requires a reflection.
+    r"shifter.*knob|(?:^|_)n2o_bottle(?:_|$)|nitrous_bottle",
     r"dash|dashboard|console|fascia|switchpanel",
     r"(?:^|_)buttons?(?:_|$)|(?:^|_)button_",
     r"(?<!wind)screen|display|(?:^|_)nav(?:_|$)|navi|gps|hud",

@@ -140,7 +140,9 @@ class VehicleLoadDefaultsTests(unittest.TestCase):
         app._collect_trigger_boxes.assert_called_once_with(context, ("race", "road"))
         recommend.assert_called_once_with(context, ["dashboard", "race_dashboard"], ("race", "road"),
                                           [{"trigger": "hood_release"}])
-        self.assertEqual(payload[-1], rows[:2])
+        # 2026-09-12: Commit 55c571f deliberately includes low-confidence
+        # recommendations when preparing a new project.
+        self.assertEqual(payload[-1], rows)
 
     def test_saved_project_keeps_choices_even_on_rescan(self):
         for force_reload in (False, True):
