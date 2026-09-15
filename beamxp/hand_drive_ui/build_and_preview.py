@@ -366,6 +366,12 @@ class BuildAndPreviewMixin:
     def _schedule_mesh_scene(self, *, immediate: bool = False) -> None:
         if self.context is None or not self.viewer_supports_scene:
             return
+        # 2026-09-14: Handedness completion populates the output selector and
+        # can choose a different trim. Build only after that selection settles.
+        if not self.variant_detection_complete:
+            return
+        if not self._ensure_trigger_data():
+            return
         snapshot = self._mesh_scene_snapshot()
         if snapshot is None:
             return
@@ -384,6 +390,11 @@ class BuildAndPreviewMixin:
     def _start_mesh_scene(self) -> None:
         self.mesh_scene_after = None
         if self.context is None or not self.viewer_supports_scene or self.viewer is None:
+            return
+        # 2026-09-14: An idle callback may outlive a detection invalidation.
+        if not self.variant_detection_complete:
+            return
+        if not self._ensure_trigger_data():
             return
         snapshot = self._mesh_scene_snapshot()
         config = self._mesh_scene_config()
@@ -406,8 +417,8 @@ class BuildAndPreviewMixin:
         self.viewer.set_message(f"building preview: {config}...")
         self.mesh_scene_running = True
         extra_meshes = tuple(self._selected_extra_preview_ids())
-        # Resolved on this thread: the worker cannot run the attribution
-        # ladder cheaply, but the Triggers table has already cached it.
+        # 2026-09-15: The readiness gate above guarantees attribution was
+        # prepared by the worker; this only overlays current manual choices.
         trigger_actions = self._trigger_actions()
         future = self.part_resolver.submit(
             self._mesh_scene_worker,

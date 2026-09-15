@@ -94,7 +94,7 @@ class TriggerPlacementScopeTests(unittest.TestCase):
         app.conversion = {}
         app._selected_variant_names = lambda: ["raised"]
         with patch.object(core, "trigger_owners_for_config", return_value=([], {}, [])) as owners:
-            app._trigger_auto_owners()
+            app._prepare_trigger_data(context, ("raised",), {})
         self.assertEqual(owners.call_args.args[-1]["ref"], (1.0, 2.0, 0.0))
 
     def test_old_choices_follow_each_resolved_position_without_losing_offsets(self):

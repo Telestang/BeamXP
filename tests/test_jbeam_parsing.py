@@ -1,9 +1,46 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from beamxp import hand_drive_core as core
 from beamxp import transform_helpers as th
+
+
+class SectionCacheTests(unittest.TestCase):
+    def setUp(self):
+        th._cached_named_array.cache_clear()
+        th._cached_part_mesh_names.cache_clear()
+
+    def test_repeated_section_reads_reuse_scan_and_edits_get_new_results(self):
+        text = '{/* "nodes": [bad] */ "nodes":, [["id"], ["a", "\\\" ] //"]]}'
+        expected = '[["id"], ["a", "\\\" ] //"]]'
+        with patch.object(th, "find_matching", wraps=th.find_matching) as scan:
+            self.assertEqual(th.extract_named_array(text, "nodes"), expected)
+            self.assertEqual(th.extract_named_array(text, "nodes"), expected)
+            self.assertEqual(scan.call_count, 1)
+            self.assertEqual(th.extract_named_array(text.replace('"a"', '"b"'), "nodes"),
+                             expected.replace('"a"', '"b"'))
+            self.assertEqual(scan.call_count, 2)
+        th._cached_named_array.cache_clear()
+        self.assertEqual(th.extract_named_array(text, "nodes"), expected)
+
+    def test_mesh_results_are_reused_without_sharing_mutable_sets(self):
+        text = '{"flexbodies": [["mesh", "[group]:"], ["body", ["group"]]], "props": [["func", "mesh"], ["rpm", "needle"]]}'
+        with patch.object(th.sjson, "decode", wraps=th.sjson.decode) as decode:
+            first = th.extract_part_mesh_names(text)
+            first.add("not_in_source")
+            self.assertEqual(th.extract_part_mesh_names(text), {"body", "needle"})
+            self.assertEqual(decode.call_count, 2)
+        self.assertEqual(th.extract_part_mesh_names(text.replace('"body"', '"edited"')), {"edited", "needle"})
+
+    def test_missing_and_malformed_arrays_retain_their_behavior(self):
+        self.assertIsNone(th.extract_named_array('{"nodes": []}', "beams"))
+        self.assertEqual(th._cached_named_array.cache_info().currsize, 0)
+        for _ in range(2):
+            self.assertIsNone(th.extract_named_array('// "nodes": []', "nodes"))
+            with self.assertRaises(ValueError):
+                th.extract_named_array('{"nodes": [', "nodes")
 
 # Stock content ships part keys with a stray comma between the colon and the
 # brace ("bluebuck_bumper_F":, {...}); the game's lenient parser accepts it.

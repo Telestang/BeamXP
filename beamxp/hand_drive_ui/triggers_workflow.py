@@ -34,13 +34,7 @@ class TriggersWorkflowMixin:
     """Per-trigger transform configuration, keyed by authored position."""
 
     def _trigger_boxes(self) -> list[dict[str, object]]:
-        """The distinct trigger boxes for this selection, cached.
-
-        Enumerating them walks each selected trim's part bodies -- about 23 ms
-        across the scintilla's sixteen trims -- and none of it depends on how
-        any part is set, so it is keyed on the vehicle and the trims alone. A
-        filter keystroke or a mode edit must never pay for it again.
-        """
+        """2026-09-15: Read completed boxes or request a background scan."""
         if self.context is None:
             return []
         configs = tuple(self._selected_variant_names())
@@ -51,9 +45,8 @@ class TriggersWorkflowMixin:
         if isinstance(cached, tuple) and cached[0] == key:
             return cached[1]
 
-        boxes = self._collect_trigger_boxes(self.context, configs)
-        self._trigger_box_cache = (key, boxes)
-        return boxes
+        self._ensure_trigger_data()
+        return []
 
     @staticmethod
     def _collect_trigger_boxes(
@@ -156,6 +149,8 @@ class TriggersWorkflowMixin:
         Both are cheap to read off the cached scan, so they are layered on
         here rather than baked into it.
         """
+        if not self._ensure_trigger_data():
+            return []
         boxes = self._trigger_boxes()
         if not boxes:
             return []
@@ -247,37 +242,82 @@ class TriggersWorkflowMixin:
         )
 
     def _trigger_auto_owners(self):
-        """The cheap half of the attribution ladder, cached per selection.
+        """2026-09-15: Read worker-prepared prop/node-group attribution only."""
+        if self._trigger_data_key() is None:
+            return None
+        if not self._ensure_trigger_data():
+            return None
+        return self.trigger_owner_cache[1] if self.trigger_owner_cache else None
 
-        Prop pivots and node-group claims only: the enclosing-bounds rung reads
-        every mesh's vertices, far too much work for a table refresh.
-        """
+    def _trigger_data_key(self):
         if self.context is None:
             return None
         configs = tuple(self._selected_variant_names())
         if not configs:
             return None
         modes = core.active_part_modes(self.conversion)
-        key = (id(self.context), configs, hash(frozenset(modes.items())))
-        cached = getattr(self, "trigger_owner_cache", None)
-        if isinstance(cached, tuple) and cached[0] == key:
-            return cached[1]
+        return (id(self.context), configs, frozenset(modes.items()))
+
+    def _ensure_trigger_data(self) -> bool:
+        """2026-09-15: Coalesce requests; never resolve JBeam on the UI thread."""
+        key = self._trigger_data_key()
+        if key is None:
+            return True
+        owners = self.trigger_owner_cache
+        boxes = self._trigger_box_cache
+        if owners is not None and owners[0] == key and boxes is not None and boxes[0] == key[:2]:
+            return True
+        if self.trigger_data_running:
+            return False
+        self.trigger_data_running = True
+        self.trigger_data_seq += 1
+        seq = self.trigger_data_seq
+        cached_boxes = boxes[1] if boxes is not None and boxes[0] == key[:2] else None
+        future = self.part_resolver.submit(
+            self._prepare_trigger_data, self.context, key[1], dict(key[2]), cached_boxes)
+        future.add_done_callback(lambda completed: self.worker_queue.put(
+            ("trigger_data_done", (seq, key, completed))))
+        return False
+
+    @classmethod
+    def _prepare_trigger_data(cls, context, configs, modes, boxes=None):
+        if boxes is None:
+            boxes = cls._collect_trigger_boxes(context, configs)
         try:
-            selected = core.selected_parts_for_config(self.context, configs[0])
+            selected = core.selected_parts_for_config(context, configs[0])
             owners = core.trigger_owners_for_config(
-                self.context,
+                context,
                 selected,
                 modes,
                 {},
                 core.HAND_RHD,
-                core.selected_node_positions_for_config(self.context, configs[0]),
+                core.selected_node_positions_for_config(context, configs[0]),
             )
         except Exception:
             owners = ([], {}, [])
+        return boxes, owners
+
+    def _handle_trigger_data_done(self, payload):
+        seq, key, completed = payload
+        self.trigger_data_running = False
+        if seq != self.trigger_data_seq or key != self._trigger_data_key():
+            self._ensure_trigger_data()
+            return
+        try:
+            boxes, owners = completed.result()
+        except Exception as exc:
+            boxes, owners = [], ([], {}, [])
+            self.status_var.set(f"Trigger preparation failed: {exc}")
+        self._trigger_box_cache = (key[:2], boxes)
         self.trigger_owner_cache = (key, owners)
-        return owners
+        self._refresh_triggers()
+        self._refresh_viewer()
+        self._schedule_mesh_scene(immediate=True)
 
     def _invalidate_trigger_cache(self) -> None:
+        # 2026-09-15: Keep the running flag until its callback drains; stale
+        # results cannot repopulate caches after a vehicle switch or edit.
+        self.trigger_data_seq += 1
         self.trigger_owner_cache = None
         self._trigger_box_cache = None
 

@@ -12,8 +12,10 @@ of the preview until the app was restarted.
 from __future__ import annotations
 
 import unittest
+from unittest.mock import Mock
 
 from beamxp.hand_drive_ui.build_and_preview import BuildAndPreviewMixin
+from beamxp.hand_drive_ui.variant_workflow import VariantWorkflowMixin
 
 
 class FakeFuture:
@@ -48,6 +50,7 @@ class Harness(BuildAndPreviewMixin):
         self.context = object()
         self.viewer = FakeViewer()
         self.viewer_supports_scene = True
+        self.variant_detection_complete = True
         self.snapshot = snapshot
         self.mesh_scene_hash = None
         self.mesh_scene_seq = 0
@@ -63,6 +66,9 @@ class Harness(BuildAndPreviewMixin):
 
     def _mesh_scene_config(self) -> str:
         return "trim"
+
+    def _ensure_trigger_data(self) -> bool:
+        return True
 
     def _start_mesh_scene(self) -> None:
         """Stands in for the real dispatch, keeping its bookkeeping exactly."""
@@ -85,6 +91,37 @@ class Harness(BuildAndPreviewMixin):
 
 
 class MeshSceneStalenessTests(unittest.TestCase):
+    def test_detection_settles_trim_before_the_first_build_including_failure(self):
+        for error in (None, RuntimeError("detection failed")):
+            with self.subTest(error=error):
+                app = Harness("provisional trim")
+                app.variant_detection_complete = False
+                app.variant_detection_running = True
+                app.variant_detection_pending = False
+                app.variant_detection_seq = 1
+                app._variant_detection_signature = lambda: ()
+                app._refresh_variants = lambda app=app: setattr(app, "snapshot", "final trim")
+                app.status_var = Mock()
+                app._schedule_mesh_scene(immediate=True)
+                app._schedule_mesh_scene()
+                self.assertEqual(app.dispatched, [])
+                VariantWorkflowMixin._handle_variant_hands_done(
+                    app, (1, app.context, (), FakeFuture({"trim": "LHD"}, error)))
+                self.assertEqual(app.dispatched, ["final trim"])
+                self.assertTrue(app.variant_detection_complete)
+                app.complete("final trim")
+                app._schedule_mesh_scene(immediate=True)
+                self.assertEqual(app.dispatched, ["final trim"])
+
+    def test_queued_idle_build_waits_when_detection_was_invalidated(self):
+        app = Harness()
+        app.variant_detection_complete = False
+        app.mesh_scene_after = "queued callback"
+        BuildAndPreviewMixin._start_mesh_scene(app)
+        self.assertIsNone(app.mesh_scene_after)
+        self.assertIsNone(app.mesh_scene_hash)
+        self.assertFalse(app.mesh_scene_running)
+
     def test_an_applied_build_is_recorded_and_not_repeated(self) -> None:
         app = Harness("A")
         app._schedule_mesh_scene(immediate=True)

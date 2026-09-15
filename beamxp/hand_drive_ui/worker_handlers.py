@@ -69,6 +69,9 @@ class WorkerHandlersMixin:
         if kind == "mesh_scene_done":
             self._handle_mesh_scene_done(payload)
             return
+        if kind == "trigger_data_done":
+            self._handle_trigger_data_done(payload)
+            return
         if kind == "part_table_success":
             self._handle_part_table_success(payload)
             return

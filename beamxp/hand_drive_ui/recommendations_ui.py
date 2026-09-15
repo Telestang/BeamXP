@@ -262,14 +262,12 @@ class RecommendationsUIMixin:
         modal.bind("<Escape>", lambda _event: closed())
         self._place_modal_on_app_monitor(modal)
 
-        # Both are read on the UI thread while the worker runs read-only over
-        # them: the trims decide which parts the evidence scan covers, and the
-        # box scan is the Triggers tab's own cache, already warm.
+        # 2026-09-15: Reuse completed boxes; a still-pending scan is performed
+        # by the recommendation worker rather than silently omitting triggers.
         config_names = tuple(self._selected_variant_names())
-        try:
-            boxes = [dict(box) for box in self._trigger_boxes()]
-        except Exception:
-            boxes = []
+        cached = self._trigger_box_cache
+        boxes = ([dict(box) for box in cached[1]]
+                 if cached is not None and cached[0] == (id(self.context), config_names) else None)
         worker = threading.Thread(
             target=self._recommendations_worker,
             args=(seq, self.context, object_ids, config_names, boxes),
@@ -288,6 +286,8 @@ class RecommendationsUIMixin:
         trigger_boxes: list[dict[str, object]] | None = None,
     ) -> None:
         try:
+            if trigger_boxes is None:
+                trigger_boxes = self._collect_trigger_boxes(context, config_names)
             recommendations = build_mode_recommendations(
                 context, object_ids, config_names, trigger_boxes
             )

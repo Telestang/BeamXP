@@ -181,6 +181,8 @@ class HandDriveToolApp(
         self.side_pair_pick_target: dict[str, str] | None = None
         self.trigger_rows_by_iid: dict[str, dict[str, object]] = {}
         self.trigger_owner_cache: tuple[object, object] | None = None
+        self.trigger_data_running = False
+        self.trigger_data_seq = 0
         self._trigger_box_cache: tuple[object, list] | None = None
         # Whether the trigger boxes are drawn in the preview. A view toggle, so
         # it lives here rather than in the conversion, and it survives a vehicle

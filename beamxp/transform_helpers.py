@@ -874,13 +874,13 @@ def find_matching(text: str, open_idx: int, open_char: str, close_char: str) -> 
     raise ValueError(f"Unclosed {open_char}{close_char} block")
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=8192)
 def mask_comments_preserve_offsets(text: str) -> str:
     """Blank out comments while keeping every offset intact.
 
-    Cached: callers re-mask the same part bodies repeatedly (extract_named_array
-    and extract_keyed_object each mask the whole text to locate one key), and
-    roughly a third of calls during a cold load are exact repeats.
+    2026-09-15: Keep a bounded working set large enough for the thousands of
+    common/vehicle part bodies visited across load stages. The former 512-entry
+    cache evicted bodies before placement, trigger and table work reused them.
     """
     out = list(text)
     in_string = False
@@ -954,6 +954,14 @@ def extract_keyed_object(text: str, key: str) -> str | None:
 def extract_named_array(text: str, key: str) -> str | None:
     if f'"{key}"' not in text:
         return None
+    return _cached_named_array(text, key)
+
+
+@lru_cache(maxsize=32768)
+def _cached_named_array(text: str, key: str) -> str | None:
+    # 2026-09-15: Cache the immutable source slice across context construction
+    # and later workers. Exact text keys invalidate naturally after an edit;
+    # absent keys are rejected above without filling this cache.
     pattern = re.compile(rf'"{re.escape(key)}"\s*:[\s,]*\[')
     masked = mask_comments_preserve_offsets(text)
     match = pattern.search(masked)
@@ -965,6 +973,13 @@ def extract_named_array(text: str, key: str) -> str | None:
 
 
 def extract_part_mesh_names(part_body: str) -> set[str]:
+    # 2026-09-15: Consumers may mutate their result. Reuse only an immutable
+    # decoded declaration set and return a fresh set at the public boundary.
+    return set(_cached_part_mesh_names(part_body))
+
+
+@lru_cache(maxsize=8192)
+def _cached_part_mesh_names(part_body: str) -> frozenset[str]:
     meshes: set[str] = set()
     # 2026-09-09: lua/common/jbeam/tableSchema.lua processJbeamTableRow maps
     # header columns to cells; sections/meshs.lua processFlexbodies/processProps
@@ -993,7 +1008,7 @@ def extract_part_mesh_names(part_body: str) -> set[str]:
             mesh = row[mesh_column]
             if isinstance(mesh, str) and mesh and mesh != "mesh":
                 meshes.add(mesh)
-    return meshes
+    return frozenset(meshes)
 
 
 def extract_part_slot_types(part_body: str) -> list[str]:

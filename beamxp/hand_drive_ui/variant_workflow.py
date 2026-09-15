@@ -424,6 +424,9 @@ class VariantWorkflowMixin:
                 self.variant_detection_complete = True
                 self._refresh_variants()
                 self.status_var.set(f"Trim handedness detection failed: {exc}")
+                # 2026-09-14: Release the deferred preview on failure too;
+                # the source-trim fallback remains usable without detection.
+                self._schedule_mesh_scene(immediate=True)
             if self.variant_detection_pending:
                 self._schedule_variant_detection()
             return
