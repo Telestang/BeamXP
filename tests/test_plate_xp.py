@@ -103,6 +103,126 @@ class PlateXpTests(unittest.TestCase):
         self.assertEqual(conversion["variants"]["base"]["build"], core.BUILD_CONVERTED)
         self.assertEqual(conversion["plate"]["mode"], plate_generator.PLATE_MODE_OFF)
 
+    def _add_native_design(self, context, part_id="dealer_design", name="Dealer Plate") -> None:
+        context.part_body_index[part_id] = (json.dumps({
+            "slotType": ["licenseplate_design_2_1", "another_slot"],
+            "information": {"name": name},
+            "licenseplate_path": f"vehicles/common/{part_id}/design.json",
+        }), "vehicles/common/designs.jbeam")
+
+    def test_native_catalog_uses_slot_and_path_not_part_name(self) -> None:
+        context = self._context()
+        self._add_native_design(context, "unrelated_name")
+        context.part_body_index["licenseplate_design_decoy"] = (
+            json.dumps({"slotType": "body", "licenseplate_path": "decoy.json"}), "decoy.jbeam",
+        )
+        context.part_body_index["missing_path"] = (
+            json.dumps({"slotType": "licenseplate_design_2_1"}), "decoy.jbeam",
+        )
+        self.assertEqual(plate_generator.native_plate_designs(context), {"unrelated_name": "Dealer Plate"})
+
+    def test_shared_mod_design_is_discovered_for_another_vehicle(self) -> None:
+        context = self._context()
+        mods = self.root / "mods"
+        mods.mkdir()
+        with zipfile.ZipFile(mods / "dealer.zip", "w") as archive:
+            archive.writestr("vehicles/common/dealer/design.jbeam", json.dumps({"shared_dealer": {
+                "slotType": "licenseplate_design_2_1",
+                "information": {"name": "Shared Dealer"},
+                "licenseplate_path": "vehicles/common/dealer/design.json",
+            }}))
+        plate_generator.prepare_native_plate_designs(context, mods)
+        self.assertEqual(plate_generator.native_plate_designs(context)["shared_dealer"], "Shared Dealer")
+        conversion = core.base_conversion_config(context)
+        conversion["plate"] = {"mode": "native", "partId": "shared_dealer"}
+        core.set_variant_build_mode(conversion["variants"]["base"], core.BUILD_ORIGINAL)
+        result = core.build_batch(context, conversion, write_zip=False)
+        pc = json.loads((result.unpacked_dir / "vehicles/test/base_plates.pc").read_text())
+        self.assertEqual(pc["parts"]["licenseplate_design_2_1"], "shared_dealer")
+        self.assertEqual(pc["licenseName"], "STOCK")
+
+    def test_native_design_and_literal_registration_survive_save_and_export(self) -> None:
+        context = self._context()
+        self._add_native_design(context)
+        conversion = core.base_conversion_config(context)
+        conversion["plate"] = {"mode": "native", "partId": "dealer_design"}
+        settings = conversion["variants"]["base"]
+        core.set_variant_build_mode(settings, core.BUILD_ORIGINAL)
+        settings["registration"] = "MY EV3"
+        core.save_conversion(context, conversion)
+        reloaded, _ = core.load_or_create_conversion(context)
+        self.assertEqual(reloaded["plate"]["partId"], "dealer_design")
+        self.assertEqual(reloaded["variants"]["base"]["registration"], "MY EV3")
+        result = core.build_batch(context, reloaded, write_zip=False)
+        pc = json.loads((result.unpacked_dir / "vehicles/test/base_plates.pc").read_text())
+        self.assertEqual(pc["parts"]["licenseplate_design_2_1"], "dealer_design")
+        self.assertEqual(pc["licenseName"], "MY EV3")
+        self.assertEqual(result.plate_summary["designs"], 0)
+
+    def test_registration_only_is_a_valid_plates_only_build(self) -> None:
+        context = self._context()
+        conversion = core.base_conversion_config(context)
+        settings = conversion["variants"]["base"]
+        core.set_variant_build_mode(settings, core.BUILD_ORIGINAL)
+        settings["registration"] = "JUST REG"
+        result = core.build_batch(context, conversion, write_zip=False)
+        pc = json.loads((result.unpacked_dir / "vehicles/test/base_plates.pc").read_text())
+        self.assertEqual(pc["licenseName"], "JUST REG")
+        self.assertNotIn("licenseplate_design_2_1", pc["parts"])
+
+    def test_trim_native_choice_overrides_vehicle_library_and_blank_keeps_stock_number(self) -> None:
+        context = self._context()
+        self._add_native_design(context)
+        conversion = core.base_conversion_config(context)
+        conversion["plate"] = {"mode": "set", "setId": "missing-library"}
+        settings = conversion["variants"]["base"]
+        core.set_variant_build_mode(settings, core.BUILD_ORIGINAL)
+        settings["plate"] = {"mode": "native", "partId": "dealer_design"}
+        result = core.build_batch(context, conversion, write_zip=False)
+        pc = json.loads((result.unpacked_dir / "vehicles/test/base_plates.pc").read_text())
+        self.assertEqual(pc["parts"]["licenseplate_design_2_1"], "dealer_design")
+        self.assertEqual(pc["licenseName"], "STOCK")
+        self.assertFalse(result.plate_summary["warnings"])
+
+    def test_library_default_registration_and_trim_override(self) -> None:
+        context = self._context()
+        cfg = plate_generator.default_plate_config()
+        cfg["eu"]["pattern"] = "DEFAULT"
+        plate_generator.save_plate_set({"id": "shared", "name": "Shared", "config": cfg})
+        conversion = core.base_conversion_config(context)
+        conversion["plate"] = {"mode": "set", "setId": "shared"}
+        settings = conversion["variants"]["base"]
+        core.set_variant_build_mode(settings, core.BUILD_ORIGINAL)
+        for override, expected in (("", "DEFAULT"), ("  EXACT 42  ", "EXACT 42")):
+            settings["registration"] = override
+            result = core.build_batch(context, conversion, write_zip=False)
+            pc = json.loads((result.unpacked_dir / "vehicles/test/base_plates.pc").read_text())
+            self.assertEqual(pc["licenseName"], expected)
+        self.assertEqual(plate_generator.plate_set_by_id("shared")["config"]["eu"]["pattern"], "DEFAULT")
+
+    def test_inline_migration_preserves_live_trim_references_and_is_idempotent(self) -> None:
+        cfg = plate_generator.default_plate_config()
+        cfg["eu"]["pattern"] = "KEEP ##"
+        other = plate_generator.default_plate_config()
+        other["eu"]["pattern"] = "OTHER ##"
+        conversion = {
+            "plate": {"mode": "custom", "config": cfg},
+            "variants": {
+                "donor": {"plate": {"mode": "custom", "config": other}},
+                "recipient": {"plate": {"mode": "trim", "sourceConfig": "donor"}, "registration": "KEEP ME"},
+                "default": {},
+            },
+        }
+        plate_generator.migrate_custom_plate_sets(conversion, "test")
+        bindings = [conversion["plate"], conversion["variants"]["donor"]["plate"], conversion["variants"]["recipient"]["plate"]]
+        self.assertTrue(all(binding["mode"] == "set" for binding in bindings))
+        self.assertEqual(bindings[1]["setId"], bindings[2]["setId"])
+        self.assertEqual(plate_generator.effective_plate_config(conversion, "default")["eu"]["pattern"], "KEEP ##")
+        self.assertEqual(plate_generator.effective_plate_config(conversion, "recipient")["eu"]["pattern"], "OTHER ##")
+        self.assertEqual(conversion["variants"]["recipient"]["registration"], "KEEP ME")
+        plate_generator.migrate_custom_plate_sets(conversion, "test")
+        self.assertEqual(len(plate_generator.plate_set_records()), 2)
+
     def test_detected_stock_hand_is_cached_across_context_sessions(self) -> None:
         context = self._context()
         conversion = core.base_conversion_config(context)

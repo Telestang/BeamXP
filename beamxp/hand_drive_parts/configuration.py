@@ -114,6 +114,7 @@ VARIANT_SETTING_KEYS = (
     "plate",
     "frontPlate",
     "rearPlate",
+    "registration",
 )
 
 
@@ -440,6 +441,7 @@ def default_variant_settings(context: VehicleContext) -> dict[str, dict[str, obj
             "sourceHandOverride": HAND_AUTO,
             "frontPlate": plate_generator.PLATE_PART_AUTO,
             "rearPlate": plate_generator.PLATE_PART_AUTO,
+            "registration": "",
         }
         for name in sorted(context.variants)
     }
@@ -680,6 +682,7 @@ def load_or_create_conversion(context: VehicleContext) -> tuple[dict[str, object
             document = read_plate_document(context)
             if document is not None:
                 apply_plate_document(merged, document)
+            plate_generator.migrate_custom_plate_sets(merged, context.vehicle_id)
             return merged, True
     return base_conversion_config(context), False
 

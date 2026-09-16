@@ -220,13 +220,14 @@ class LayoutMixin:
         # One column for the trim, holding the name the game shows. The raw
         # config name it is filed under is the row's identity, not something
         # the user picks a trim by, so it no longer takes a column of its own.
-        columns = ("build", "config", "stock_hand", "plate", "front_plate", "rear_plate")
+        columns = ("build", "config", "stock_hand", "plate", "registration", "front_plate", "rear_plate")
         self.variant_tree = ttk.Treeview(frame, columns=columns, show="headings", height=8, selectmode="browse")
         headings = {
             "build": "Build",
             "config": "Config",
             "stock_hand": "Stock drive side",
-            "plate": "Plates",
+            "plate": "Plate design",
+            "registration": "Registration",
             "front_plate": "Front plate",
             "rear_plate": "Rear plate",
         }
@@ -234,7 +235,8 @@ class LayoutMixin:
             "build": 88,
             "config": 260,
             "stock_hand": 110,
-            "plate": 120,
+            "plate": 150,
+            "registration": 110,
             "front_plate": 94,
             "rear_plate": 94,
         }
@@ -603,8 +605,7 @@ class LayoutMixin:
         plate_row = ttk.Frame(controls)
         plate_row.grid(row=2, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=(6, 0))
         plate_row.columnconfigure(0, weight=1)
-        # Picking a plate writes into the loaded vehicle's conversion, so the
-        # dropdown is gated on a vehicle exactly as its Configure button is.
+        # 2026-09-17: The design dropdown sets the loaded vehicle's default.
         self.plate_choice_combo = ttk.Combobox(
             plate_row,
             textvariable=self.plate_choice_var,
@@ -612,12 +613,8 @@ class LayoutMixin:
         )
         self.plate_choice_combo.grid(row=0, column=0, sticky="ew")
         self.plate_choice_combo.bind("<<ComboboxSelected>>", lambda _event: self._main_plate_choice_changed())
-        self.plate_configure_button = ttk.Button(
-            plate_row, text="Configure...", command=lambda: self._open_plate_editor(None), state="disabled"
-        )
-        self.plate_configure_button.grid(row=0, column=1, sticky="e", padx=(6, 0))
         ttk.Button(plate_row, text="Library...", command=self._open_plate_library).grid(
-            row=0, column=2, sticky="e", padx=(6, 0)
+            row=0, column=1, sticky="e", padx=(6, 0)
         )
 
         # The mods folder moved to the top bar as a folder button: it now picks

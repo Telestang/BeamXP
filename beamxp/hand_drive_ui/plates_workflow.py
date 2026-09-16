@@ -1,38 +1,54 @@
 from __future__ import annotations
 
+from tkinter import simpledialog
+
 from .shared import *
 
 
 class PlatesWorkflowMixin:
-    """Per-variant plate choices and plate editor/library integration."""
+    """Shared design selection, trim registrations and library integration."""
 
-    def _variant_plate_choices(self, config_name: str) -> tuple[list[str], dict[str, tuple[str, str, str]]]:
-        mapping: dict[str, tuple[str, str, str]] = {
-            self._vehicle_plate_label(): (plate_generator.PLATE_MODE_GENERAL, "", ""),
-            f"Custom ({config_name})": (plate_generator.PLATE_MODE_CUSTOM, "", config_name),
-        }
-        variants = self.conversion.get("variants", {})
-        if isinstance(variants, dict):
-            for source_name, source_settings in sorted(variants.items()):
-                if source_name == config_name or not isinstance(source_settings, dict):
-                    continue
-                source_binding = plate_generator.normalized_plate_binding(
-                    source_settings.get("plate"), variant=True
-                )
-                if not source_binding.get("customDefined"):
-                    continue
-                mapping[f"Custom ({source_name})"] = (
-                    plate_generator.PLATE_MODE_TRIM,
-                    "",
-                    str(source_name),
-                )
-        for record in plate_generator.plate_set_records():
-            label = f"Set: {record['name']}"
+    def _plate_design_choices(self) -> dict[str, tuple[str, str, str]]:
+        mapping = {"Original design": (plate_generator.PLATE_MODE_OFF, "", "")}
+        records = plate_generator.plate_set_records()
+        library_parts = {plate_generator.library_plate_part_id(str(record["id"])) for record in records}
+        for record in records:
+            label = f"BeamXP: {record['name']}"
             if label in mapping:
                 label = f"{label} ({record['id']})"
             mapping[label] = (plate_generator.PLATE_MODE_SET, str(record["id"]), "")
-        mapping["Off"] = (plate_generator.PLATE_MODE_OFF, "", "")
+        for part_id, name in plate_generator.native_plate_designs(self.context).items():
+            if part_id in library_parts:
+                continue
+            label = name if name not in mapping else f"{name} ({part_id})"
+            mapping[label] = (plate_generator.PLATE_MODE_NATIVE, part_id, "")
+        mapping["New +"] = ("new", "", "")
+        return mapping
+
+    def _plate_binding_label(self, binding: dict[str, object]) -> str:
+        mode = binding["mode"]
+        identity = str(binding.get("partId" if mode == plate_generator.PLATE_MODE_NATIVE else "setId") or "")
+        for label, (choice_mode, choice_id, _) in self._plate_design_choices().items():
+            if choice_mode == mode and (mode == plate_generator.PLATE_MODE_OFF or choice_id == identity):
+                return label
+        return f"Missing design: {identity}"
+
+    def _variant_plate_choices(self, config_name: str) -> tuple[list[str], dict[str, tuple[str, str, str]]]:
+        mapping = {self._vehicle_plate_label(): (plate_generator.PLATE_MODE_GENERAL, "", "")}
+        mapping.update(self._plate_design_choices())
         return list(mapping), mapping
+
+    def _binding_for_plate_choice(self, choice: tuple[str, str, str]) -> dict[str, object]:
+        mode, identity, _ = choice
+        binding = plate_generator.normalized_plate_binding({"mode": mode}, variant=True)
+        if mode == plate_generator.PLATE_MODE_SET:
+            record = plate_generator.plate_set_by_id(identity)
+            binding["setId"] = identity
+            if record is not None:
+                binding["config"] = plate_generator.normalized_plate_config(record.get("config"))
+        elif mode == plate_generator.PLATE_MODE_NATIVE:
+            binding["partId"] = identity
+        return binding
 
     def _set_variant_build_label(self, config_name: str, label: str) -> None:
         mode = next((key for key, value in BUILD_LABELS.items() if value == label), core.BUILD_OFF)
@@ -46,55 +62,29 @@ class PlatesWorkflowMixin:
         self._update_detail()
 
     def _set_variant_plate_choice(self, config_name: str, choice: tuple[str, str, str]) -> None:
-        mode, set_id, source_config = choice
-        settings = self.conversion.setdefault("variants", {}).setdefault(config_name, {})
-        if not isinstance(settings, dict):
+        if choice[0] == "new":
+            self._new_plate_set(config_name)
             return
-        binding = plate_generator.normalized_plate_binding(settings.get("plate"), variant=True)
-        previous_mode = str(binding.get("mode"))
-        if mode == plate_generator.PLATE_MODE_CUSTOM:
-            if previous_mode != plate_generator.PLATE_MODE_CUSTOM and not binding.get("customDefined"):
-                if previous_mode == plate_generator.PLATE_MODE_SET:
-                    record = plate_generator.plate_set_by_id(str(binding.get("setId") or ""))
-                    copy_config = record.get("config") if record is not None else binding.get("config")
-                elif previous_mode == plate_generator.PLATE_MODE_TRIM:
-                    referenced = str(binding.get("sourceConfig") or "")
-                    referenced_settings = self.conversion.get("variants", {}).get(referenced, {})
-                    referenced_binding = plate_generator.normalized_plate_binding(
-                        referenced_settings.get("plate") if isinstance(referenced_settings, dict) else None,
-                        variant=True,
-                    )
-                    copy_config = referenced_binding.get("customConfig")
-                else:
-                    general = plate_generator.normalized_plate_binding(self.conversion.get("plate"))
-                    copy_config = (
-                        general.get("customConfig")
-                        if general.get("mode") == plate_generator.PLATE_MODE_CUSTOM
-                        else general.get("config")
-                    )
-                binding["customConfig"] = plate_generator.normalized_plate_config(copy_config)
-            binding["config"] = plate_generator.normalized_plate_config(binding.get("customConfig"))
-        binding["mode"] = mode
-        binding["setId"] = set_id
-        binding["sourceConfig"] = source_config
-        if mode == plate_generator.PLATE_MODE_CUSTOM:
-            binding["customDefined"] = True
-        elif mode == plate_generator.PLATE_MODE_TRIM:
-            source_settings = self.conversion.get("variants", {}).get(source_config, {})
-            source_binding = plate_generator.normalized_plate_binding(
-                source_settings.get("plate") if isinstance(source_settings, dict) else None,
-                variant=True,
-            )
-            binding["config"] = plate_generator.normalized_plate_config(source_binding.get("customConfig"))
-        if mode == plate_generator.PLATE_MODE_SET:
-            record = plate_generator.plate_set_by_id(set_id)
-            if record is not None:
-                binding["config"] = plate_generator.normalized_plate_config(record.get("config"))
-        settings["plate"] = binding
+        settings = self.conversion.setdefault("variants", {}).setdefault(config_name, {})
+        if isinstance(settings, dict):
+            settings["plate"] = self._binding_for_plate_choice(choice)
         self._refresh_variants()
         self._update_detail()
-        if mode == plate_generator.PLATE_MODE_CUSTOM:
-            self._open_plate_editor(config_name)
+
+    def _new_plate_set(self, variant_name: str | None = None) -> None:
+        name = simpledialog.askstring("New plate design", "Name:", parent=self)
+        if not name or not name.strip():
+            self._refresh_plate_choices()
+            return
+        set_id = plate_generator.unique_plate_set_id(name)
+        plate_generator.save_plate_set({"id": set_id, "name": name.strip(), "config": plate_generator.default_plate_config()})
+        choice = (plate_generator.PLATE_MODE_SET, set_id, "")
+        if variant_name is None:
+            self.conversion["plate"] = self._binding_for_plate_choice(choice)
+        else:
+            self._set_variant_plate_choice(variant_name, choice)
+        self._plate_settings_applied()
+        self._open_plate_editor(None, set_id=set_id)
 
     def _open_plate_library(self) -> None:
         if self.plate_library_modal is not None and self.plate_library_modal.winfo_exists():
@@ -103,50 +93,22 @@ class PlatesWorkflowMixin:
         self.plate_library_modal = PlateLibraryDialog(self)
 
     def _open_plate_editor(self, variant_name: str | None, *, set_id: str | None = None) -> None:
-        if self.context is None and set_id is None:
-            self._show_error("No source", "Open a vehicle zip first.")
-            return
         if self.plate_editor_modal is not None and self.plate_editor_modal.winfo_exists():
             self.plate_editor_modal.lift()
             return
         if set_id is None:
-            if variant_name is None:
-                binding = plate_generator.normalized_plate_binding(self.conversion.get("plate"))
-            else:
-                settings = self.conversion.get("variants", {}).get(variant_name, {})
-                binding = plate_generator.normalized_plate_binding(
-                    settings.get("plate") if isinstance(settings, dict) else None,
-                    variant=True,
-                )
-                if binding.get("mode") == plate_generator.PLATE_MODE_TRIM:
-                    source_config = str(binding.get("sourceConfig") or "")
-                    source_settings = self.conversion.get("variants", {}).get(source_config, {})
-                    if not isinstance(source_settings, dict):
-                        self._show_error(
-                            "Missing custom plate settings",
-                            f"Custom plate source '{source_config}' is no longer available. Choose a new plate option for this trim.",
-                        )
-                        return
-                    variant_name = source_config
-                    binding = plate_generator.normalized_plate_binding(source_settings.get("plate"), variant=True)
-                elif binding.get("mode") == plate_generator.PLATE_MODE_GENERAL:
-                    binding = plate_generator.normalized_plate_binding(self.conversion.get("plate"))
-                    variant_name = None
-                    if binding.get("mode") == plate_generator.PLATE_MODE_OFF:
-                        self._show_error(
-                            "Plates are off",
-                            "Choose a custom or library plate option before configuring it.",
-                        )
-                        return
-            if binding.get("mode") == plate_generator.PLATE_MODE_SET:
-                set_id = str(binding.get("setId") or "")
-        if set_id is not None and plate_generator.plate_set_by_id(set_id) is None:
-            self._show_error(
-                "Missing plate set",
-                f"Plate set '{set_id}' was deleted. The build can still use its saved snapshot; choose Custom to edit that snapshot.",
+            binding = (
+                plate_generator.effective_plate_binding(self.conversion, variant_name)
+                if variant_name is not None
+                else plate_generator.normalized_plate_binding(self.conversion.get("plate"))
             )
+            if binding["mode"] != plate_generator.PLATE_MODE_SET:
+                return
+            set_id = str(binding.get("setId") or "")
+        if plate_generator.plate_set_by_id(set_id) is None:
+            self._show_error("Missing plate design", f"Plate design '{set_id}' was deleted. Its saved snapshot remains available for export.")
             return
-        self.plate_editor_modal = PlateEditorDialog(self, variant_name if set_id is None else None, set_id=set_id)
+        self.plate_editor_modal = PlateEditorDialog(self, set_id=set_id)
 
     def _plate_settings_applied(self) -> None:
         self._sync_plate_to_ui()

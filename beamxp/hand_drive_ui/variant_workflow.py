@@ -47,6 +47,7 @@ class VariantWorkflowMixin:
                     variant.display_name or config_name,
                     stock_hand,
                     self._variant_plate_label(config_name, settings),
+                    str(settings.get("registration") or "").strip() or "Default",
                     plate_generator.plate_part_label_for_config(
                         self.context,
                         config_name,
@@ -70,20 +71,10 @@ class VariantWorkflowMixin:
         self._refresh_preview_outputs()
 
     def _variant_plate_label(self, config_name: str, settings: dict[str, object]) -> str:
-        mode = plate_generator.variant_plate_mode(settings)
-        if mode == plate_generator.PLATE_MODE_CUSTOM:
-            return f"Custom ({config_name})"
-        if mode == plate_generator.PLATE_MODE_TRIM:
-            binding = plate_generator.normalized_plate_binding(settings.get("plate"), variant=True)
-            return f"Custom ({binding.get('sourceConfig') or 'missing'})"
-        if mode == plate_generator.PLATE_MODE_OFF:
-            return "Off"
-        if mode == plate_generator.PLATE_MODE_SET:
-            binding = plate_generator.normalized_plate_binding(settings.get("plate"), variant=True)
-            set_id = str(binding.get("setId") or "")
-            record = plate_generator.plate_set_by_id(set_id)
-            return f"Set: {record['name']}" if record else f"Missing set: {set_id}"
-        return self._vehicle_plate_label()
+        binding = plate_generator.normalized_plate_binding(settings.get("plate"), variant=True)
+        if binding["mode"] == plate_generator.PLATE_MODE_GENERAL:
+            return self._vehicle_plate_label()
+        return self._plate_binding_label(binding)
 
     def _refresh_plate_summary(self) -> None:
         if hasattr(self, "plate_summary_var"):

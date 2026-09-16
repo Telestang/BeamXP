@@ -173,6 +173,7 @@ class VehicleWorkflowMixin:
     ) -> None:
         try:
             context = core.load_vehicle_context(source_zip, vehicle_id, use_cache=not force_reload)
+            plate_generator.prepare_native_plate_designs(context, self._mods_folder())
             if force_reload:
                 core.clear_parts_cache(context)
                 core.clear_variant_hands_cache(context)
@@ -239,17 +240,11 @@ class VehicleWorkflowMixin:
         self._refresh_plate_control_state()
 
     def _refresh_plate_control_state(self) -> None:
-        """The plate row, which needs a vehicle *and* a plate chosen for it.
-
-        Kept apart from the buttons above because it is restated whenever the
-        plate choice changes, not only when a vehicle comes and goes.
-        """
+        """2026-09-17: Choosing a default design requires a loaded, idle vehicle."""
         if not hasattr(self, "plate_choice_combo"):
             return  # _set_busy can run before the layout is built
         enabled = self._vehicle_controls_enabled()
         self.plate_choice_combo.configure(state="readonly" if enabled else "disabled")
-        chosen = enabled and self.plate_choice_var.get() != "Off"
-        self.plate_configure_button.configure(state="normal" if chosen else "disabled")
 
     def _set_load_busy(self, busy: bool) -> None:
         self.open_button.configure(state="disabled" if busy else "normal")
@@ -437,6 +432,7 @@ class VehicleWorkflowMixin:
                             else "Rear-window sticker disabled")
 
     def _sync_plate_to_ui(self) -> None:
+        plate_generator.migrate_custom_plate_sets(self.conversion, self.context.vehicle_id if self.context else "Imported")
         self.conversion["plate"] = plate_generator.normalized_plate_binding(self.conversion.get("plate"))
         self._refresh_plate_choices()
         self._refresh_plate_summary()
@@ -444,67 +440,28 @@ class VehicleWorkflowMixin:
     def _refresh_plate_choices(self) -> None:
         if not hasattr(self, "plate_choice_combo"):
             return
-        records = plate_generator.plate_set_records()
-        custom_label = self._vehicle_custom_label()
-        self.plate_choice_to_id = {"Off": "", custom_label: ""}
-        values = ["Off", custom_label]
-        for record in records:
-            label = str(record["name"])
-            if label in self.plate_choice_to_id:
-                label = f"{label} ({record['id']})"
-            values.append(label)
-            self.plate_choice_to_id[label] = str(record["id"])
-        self.plate_choice_combo.configure(values=values)
-        binding = plate_generator.normalized_plate_binding(self.conversion.get("plate"))
-        if binding["mode"] == plate_generator.PLATE_MODE_SET:
-            set_id = str(binding.get("setId") or "")
-            selected = next((label for label, value in self.plate_choice_to_id.items() if value == set_id), f"Missing set: {set_id}")
-        elif binding["mode"] == plate_generator.PLATE_MODE_CUSTOM:
-            selected = custom_label
-        else:
-            selected = "Off"
-        self.plate_choice_var.set(selected)
+        self.plate_choice_to_id = self._plate_design_choices()
+        self.plate_choice_combo.configure(values=list(self.plate_choice_to_id))
+        self.plate_choice_var.set(self._plate_binding_label(plate_generator.normalized_plate_binding(self.conversion.get("plate"))))
         self._refresh_plate_control_state()
 
     def _main_plate_choice_changed(self) -> None:
-        label = self.plate_choice_var.get()
-        custom_label = self._vehicle_custom_label()
-        binding = plate_generator.normalized_plate_binding(self.conversion.get("plate"))
-        if label == "Off":
-            binding["mode"] = plate_generator.PLATE_MODE_OFF
-            binding["setId"] = ""
-        elif label == custom_label:
-            binding["mode"] = plate_generator.PLATE_MODE_CUSTOM
-            binding["setId"] = ""
-            binding["customDefined"] = True
-            binding["config"] = plate_generator.normalized_plate_config(binding.get("customConfig"))
-        else:
-            set_id = self.plate_choice_to_id.get(label, "")
-            record = plate_generator.plate_set_by_id(set_id)
-            if record is not None:
-                binding["mode"] = plate_generator.PLATE_MODE_SET
-                binding["setId"] = set_id
-                binding["config"] = plate_generator.normalized_plate_config(record.get("config"))
-        self.conversion["plate"] = binding
+        choice = self.plate_choice_to_id.get(self.plate_choice_var.get())
+        if choice is None:
+            return
+        if choice[0] == "new":
+            self._new_plate_set()
+            return
+        self.conversion["plate"] = self._binding_for_plate_choice(choice)
         self._refresh_plate_summary()
         self._refresh_plate_choices()
         self._refresh_variants()
         self._update_detail()
-        self.status_var.set(f"Licence plates: {plate_generator.plate_summary_label(self.conversion)}")
-
-    def _vehicle_custom_label(self) -> str:
-        vehicle_id = self.context.vehicle_id if self.context is not None else "vehicle"
-        return f"Custom ({vehicle_id})"
+        self.status_var.set(f"Licence plates: {self.plate_choice_var.get()}")
 
     def _vehicle_plate_label(self) -> str:
         binding = plate_generator.normalized_plate_binding(self.conversion.get("plate"))
-        if binding["mode"] == plate_generator.PLATE_MODE_CUSTOM:
-            return self._vehicle_custom_label()
-        if binding["mode"] == plate_generator.PLATE_MODE_SET:
-            set_id = str(binding.get("setId") or "")
-            record = plate_generator.plate_set_by_id(set_id)
-            return f"Set: {record['name']} (vehicle)" if record else f"Missing set: {set_id} (vehicle)"
-        return "Off (vehicle)"
+        return f"Vehicle default ({self._plate_binding_label(binding)})"
 
     def _refresh_all(self, *, reset_view: bool = False) -> None:
         self._refresh_variants()

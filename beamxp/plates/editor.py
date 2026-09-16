@@ -127,7 +127,7 @@ class PlateEditorDialog(tk.Toplevel):
         app: HandDriveToolApp,
         variant_name: str | None = None,
         *,
-        set_id: str | None = None,
+        set_id: str,
     ) -> None:
         super().__init__(app)
         self.app = app
@@ -136,40 +136,11 @@ class PlateEditorDialog(tk.Toplevel):
         self._preview_photo = None
         self._preview_job: str | None = None
         self._registration: str | None = None
-        self.vehicle_id = app.context.vehicle_id if app.context is not None else "vehicle"
-        self.plate_mode_labels = {
-            "general": app._vehicle_plate_label(),
-            "custom": f"Custom ({variant_name})" if variant_name else f"Custom ({self.vehicle_id})",
-            "off": "Off",
-        }
-
-        conversion = app.conversion
-        general_binding = plate_generator.normalized_plate_binding(conversion.get("plate"))
-        general_cfg = plate_generator.normalized_plate_config(general_binding.get("customConfig"))
-        if set_id is not None:
-            record = plate_generator.plate_set_by_id(set_id)
-            if record is None:
-                raise RuntimeError(f"Plate set '{set_id}' no longer exists")
-            self.cfg = plate_generator.normalized_plate_config(record.get("config"))
-            self.mode = "set"
-            self.title(f"Licence Plates - {record['name']}")
-        elif variant_name is None:
-            self.mode = "general"
-            self.cfg = general_cfg
-            self.title("Licence Plates")
-        else:
-            settings = conversion.setdefault("variants", {}).setdefault(variant_name, {})
-            self.mode = plate_generator.variant_plate_mode(settings)
-            override = plate_generator.normalized_plate_binding(
-                settings.get("plate") if isinstance(settings, dict) else None,
-                variant=True,
-            )
-            stored = override.get("customConfig")
-            # Start a fresh override from the general settings so "Custom"
-            # begins as a copy the user can tweak.
-            source_cfg = stored if self.mode == plate_generator.PLATE_MODE_CUSTOM and isinstance(stored, dict) else general_cfg
-            self.cfg = plate_generator.normalized_plate_config(source_cfg)
-            self.title(f"Licence Plates - {variant_name}")
+        record = plate_generator.plate_set_by_id(set_id)
+        if record is None:
+            raise RuntimeError(f"Plate design '{set_id}' no longer exists")
+        self.cfg = plate_generator.normalized_plate_config(record.get("config"))
+        self.title(f"Licence Plates - {record['name']}")
 
         self.transient(app)
         self.minsize(760, 540)
@@ -193,29 +164,12 @@ class PlateEditorDialog(tk.Toplevel):
 
         header = ttk.Frame(body)
         header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        if self.set_id is not None:
-            record = plate_generator.plate_set_by_id(self.set_id)
-            name = str(record.get("name")) if record else self.set_id
-            ttk.Label(
-                header,
-                text=f"Editing set '{name}' - changes apply to every conversion that references it",
-            ).pack(side="left")
-        elif self.variant_name is None:
-            ttk.Label(header, text=f"Custom plate settings for {self.vehicle_id}").pack(side="left")
-        else:
-            ttk.Label(header, text="Plate settings for this trim").pack(side="left")
-            self.variant_mode_var = tk.StringVar(
-                value=self.plate_mode_labels.get(self.mode, self.plate_mode_labels["general"])
-            )
-            mode_combo = ttk.Combobox(
-                header,
-                textvariable=self.variant_mode_var,
-                values=list(self.plate_mode_labels.values()),
-                state="readonly",
-                width=24,
-            )
-            mode_combo.pack(side="left", padx=(8, 0))
-            mode_combo.bind("<<ComboboxSelected>>", lambda _event: self._sync_control_states())
+        record = plate_generator.plate_set_by_id(self.set_id)
+        name = str(record.get("name")) if record else self.set_id
+        ttk.Label(
+            header,
+            text=f"Editing design '{name}' - changes apply to every conversion that references it",
+        ).pack(side="left")
 
         self._picker_vars: dict[tuple[str, str], list[tk.StringVar]] = {}
         self.controls_frame = ttk.Frame(body)
@@ -264,7 +218,7 @@ class PlateEditorDialog(tk.Toplevel):
         self.font_links_button = ttk.Button(font_row, text="Links...", command=self._open_font_links)
         self.font_links_button.grid(row=0, column=5, sticky="e", padx=(6, 0))
 
-        ttk.Label(self.controls_frame, text="Registration pattern").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(self.controls_frame, text="Default registration").grid(row=2, column=0, sticky="w", pady=(6, 0))
         pattern_row = ttk.Frame(self.controls_frame)
         pattern_row.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=(6, 0))
         pattern_row.columnconfigure(0, weight=1)
@@ -894,9 +848,7 @@ class PlateEditorDialog(tk.Toplevel):
         self.app._place_modal_on_app_monitor(modal)
 
     def _editing_enabled(self) -> bool:
-        if self.variant_name is None or self.set_id is not None:
-            return True
-        return self.variant_mode_var.get() == self.plate_mode_labels["custom"]
+        return True
 
     def _sync_control_states(self) -> None:
         enabled = self._editing_enabled()
@@ -984,42 +936,16 @@ class PlateEditorDialog(tk.Toplevel):
     # -- apply/close ---------------------------------------------------------
 
     def _apply(self) -> None:
-        will_generate = True if self.variant_name is None else self._editing_enabled()
-        if will_generate:
-            errors = plate_generator.validate_plate_config(self.cfg)
-            if errors:
-                self.app._show_error("Licence plates", "Fix these before applying:\n- " + "\n- ".join(errors), parent=self)
-                return
-        if self.set_id is not None:
-            record = plate_generator.plate_set_by_id(self.set_id)
-            if record is None:
-                self.app._show_error("Licence plates", f"Plate set '{self.set_id}' no longer exists", parent=self)
-                return
-            record["config"] = self.cfg
-            plate_generator.save_plate_set(record)
-        elif self.variant_name is None:
-            binding = plate_generator.normalized_plate_binding(self.app.conversion.get("plate"))
-            binding["mode"] = plate_generator.PLATE_MODE_CUSTOM
-            binding["setId"] = ""
-            binding["config"] = self.cfg
-            binding["customConfig"] = self.cfg
-            binding["customDefined"] = True
-            self.app.conversion["plate"] = binding
-        else:
-            mode = _key_for_label(self.plate_mode_labels, self.variant_mode_var.get(), "general")
-            settings = self.app.conversion.setdefault("variants", {}).setdefault(self.variant_name, {})
-            if isinstance(settings, dict):
-                existing = plate_generator.normalized_plate_binding(settings.get("plate"), variant=True)
-                settings["plate"] = {
-                    "mode": mode,
-                    "setId": "",
-                    "sourceConfig": self.variant_name if mode == plate_generator.PLATE_MODE_CUSTOM else "",
-                    "customDefined": bool(existing.get("customDefined")) or mode == plate_generator.PLATE_MODE_CUSTOM,
-                    "config": self.cfg,
-                    "customConfig": self.cfg
-                    if mode == plate_generator.PLATE_MODE_CUSTOM
-                    else existing.get("customConfig"),
-                }
+        errors = plate_generator.validate_plate_config(self.cfg)
+        if errors:
+            self.app._show_error("Licence plates", "Fix these before applying:\n- " + "\n- ".join(errors), parent=self)
+            return
+        record = plate_generator.plate_set_by_id(self.set_id)
+        if record is None:
+            self.app._show_error("Licence plates", f"Plate design '{self.set_id}' no longer exists", parent=self)
+            return
+        record["config"] = self.cfg
+        plate_generator.save_plate_set(record)
         self.app._plate_settings_applied()
         if self.set_id is not None:
             record = plate_generator.plate_set_by_id(self.set_id)

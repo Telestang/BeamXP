@@ -119,6 +119,7 @@ class VehicleLoadDefaultsTests(unittest.TestCase):
                 {"object_id": "uncertain", "confidence": "low"}]
         with (
             patch("beamxp.hand_drive_ui.vehicle_workflow.core.load_vehicle_context", return_value=context),
+            patch("beamxp.hand_drive_ui.vehicle_workflow.plate_generator.prepare_native_plate_designs") as designs,
             patch("beamxp.hand_drive_ui.vehicle_workflow.core.load_or_create_conversion",
                   return_value=(conversion, loaded)),
             patch("beamxp.hand_drive_ui.vehicle_workflow.core.clear_parts_cache"),
@@ -127,6 +128,7 @@ class VehicleLoadDefaultsTests(unittest.TestCase):
             patch("beamxp.hand_drive_ui.vehicle_workflow.build_mode_recommendations", return_value=rows) as recommend,
         ):
             VehicleWorkflowMixin._vehicle_load_worker(app, Path("vehicle.zip"), "vehicle", force_reload, 1)
+        designs.assert_called_once_with(context, app._mods_folder.return_value)
         message, payload = app.worker_queue.put.call_args.args[0]
         self.assertEqual(message, "vehicle_load_success")
         return app, context, conversion, rows, recommend, payload

@@ -126,7 +126,7 @@ class HandDriveToolApp(
         self.manual_delta_enabled = tk.BooleanVar(value=False)
         self.manual_delta_var = tk.StringVar(value="")
         self.plate_choice_var = tk.StringVar(value="Off")
-        self.plate_choice_to_id: dict[str, str] = {}
+        self.plate_choice_to_id: dict[str, tuple[str, str, str]] = {}
         self.mods_folder_var = tk.StringVar(value=str(self.settings.get("modsFolder") or ""))
         self.folder_hint_var = tk.StringVar(value="")
         # Live widgets of the first-run folder prompt, empty while it is closed.

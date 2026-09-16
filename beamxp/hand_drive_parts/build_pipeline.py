@@ -5264,7 +5264,7 @@ def build_batch(
             "Plates Only output has no plate changes for: "
             + ", ".join(no_op_originals[:8])
             + ("..." if len(no_op_originals) > 8 else "")
-            + ". Choose a plate design, a different physical plate, or None for at least one side."
+            + ". Choose a plate design, enter a registration, or change a physical plate."
         )
 
     object_modes: dict[str, str] = {}

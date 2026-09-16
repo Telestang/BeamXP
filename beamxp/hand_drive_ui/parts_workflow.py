@@ -1339,6 +1339,13 @@ class PartsWorkflowMixin:
                 lambda value: self._set_variant_plate_choice(item, mapping[value]),
             )
             return "break"
+        if name == "registration":
+            self._edit_tree_entry(
+                self.variant_tree, item, column,
+                str(self._get_variant_setting(item, "registration", "") or ""),
+                lambda value: self._set_variant_setting(item, "registration", value.strip()),
+            )
+            return "break"
         if name in {"front_plate", "rear_plate"}:
             side = "front" if name == "front_plate" else "rear"
             key = "frontPlate" if side == "front" else "rearPlate"
@@ -1376,8 +1383,8 @@ class PartsWorkflowMixin:
         if not item:
             return
         name = self._tree_column_name(self.variant_tree, column)
-        if name == "plate":
-            self._open_plate_editor(item)
+        if name in {"plate", "registration"}:
+            return self._variant_click(event)
         elif name == "stock_hand":
             settings = self.conversion.get("variants", {}).get(item, {})
             if core.variant_build_mode(settings) not in {core.BUILD_CONVERTED, core.BUILD_BOTH}:

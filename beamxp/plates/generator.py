@@ -47,6 +47,7 @@ PLATE_MODE_CUSTOM = "custom"
 PLATE_MODE_SET = "set"
 PLATE_MODE_GENERAL = "general"
 PLATE_MODE_TRIM = "trim"
+PLATE_MODE_NATIVE = "native"
 
 BAND_NONE = "none"
 BAND_EU = "eu"
@@ -188,7 +189,7 @@ def default_plate_binding(*, variant: bool = False) -> dict[str, object]:
 
 def normalized_plate_binding(raw: object, *, variant: bool = False) -> dict[str, object]:
     """Normalize the XP plate binding model and migrate the old inline model."""
-    allowed = {PLATE_MODE_GENERAL, PLATE_MODE_OFF, PLATE_MODE_CUSTOM, PLATE_MODE_SET, PLATE_MODE_TRIM}
+    allowed = {PLATE_MODE_GENERAL, PLATE_MODE_OFF, PLATE_MODE_CUSTOM, PLATE_MODE_SET, PLATE_MODE_TRIM, PLATE_MODE_NATIVE}
     if isinstance(raw, dict) and str(raw.get("mode") or "") in allowed:
         mode = str(raw.get("mode"))
         if not variant and mode == PLATE_MODE_GENERAL:
@@ -200,7 +201,7 @@ def normalized_plate_binding(raw: object, *, variant: bool = False) -> dict[str,
         custom_config = normalized_plate_config(custom_source)
         if mode in {PLATE_MODE_CUSTOM, PLATE_MODE_SET}:
             config["enabled"] = True
-        return {
+        binding = {
             "mode": mode,
             "setId": str(raw.get("setId") or ""),
             "sourceConfig": str(raw.get("sourceConfig") or ""),
@@ -208,6 +209,9 @@ def normalized_plate_binding(raw: object, *, variant: bool = False) -> dict[str,
             "config": config,
             "customConfig": custom_config,
         }
+        if mode == PLATE_MODE_NATIVE:
+            binding["partId"] = str(raw.get("partId") or "")
+        return binding
 
     # Before the plate library, the general value was the config itself and
     # trim overrides were {mode: general/custom/off, config: ...}. The latter
@@ -370,6 +374,10 @@ def unique_plate_set_id(name: str) -> str:
     return candidate
 
 
+def library_plate_part_id(set_id: str) -> str:
+    return f"bhdc_plateset_{_safe_set_id(set_id).replace('-', '_')}"
+
+
 def save_plate_set(record: dict[str, object]) -> dict[str, object]:
     set_id = _safe_set_id(str(record.get("id") or record.get("name") or "plate-set"))
     normalized = {
@@ -399,6 +407,108 @@ def delete_plate_set(set_id: str) -> None:
         path.unlink()
 
 
+def migrate_custom_plate_sets(conversion: dict[str, object], vehicle_name: str) -> None:
+    """2026-09-17: Promote legacy inline designs without losing trim references."""
+    records = plate_set_records()
+    variants = conversion.get("variants", {})
+    holders = [(vehicle_name, conversion, False)]
+    if isinstance(variants, dict):
+        holders.extend((str(name), settings, True) for name, settings in variants.items() if isinstance(settings, dict))
+    promoted: dict[str, dict[str, object]] = {}
+
+    def promote(config: object, name: str) -> dict[str, object]:
+        cfg = normalized_plate_config(config)
+        cfg["enabled"] = True
+        record = next((r for r in records if r["config"] == cfg), None)
+        if record is None:
+            record = save_plate_set({"id": unique_plate_set_id(name), "name": name, "config": cfg})
+            records.append(record)
+        return normalized_plate_binding({"mode": PLATE_MODE_SET, "setId": record["id"], "config": cfg})
+
+    for name, holder, variant in holders:
+        binding = normalized_plate_binding(holder.get("plate"), variant=variant)
+        if binding["mode"] == PLATE_MODE_CUSTOM or binding.get("customDefined"):
+            promoted[name] = promote(binding.get("customConfig"), f"{name} plate")
+            if binding["mode"] == PLATE_MODE_CUSTOM:
+                holder["plate"] = copy.deepcopy(promoted[name])
+            else:
+                binding["customDefined"] = False
+                holder["plate"] = binding
+    for name, holder, variant in holders:
+        binding = normalized_plate_binding(holder.get("plate"), variant=variant)
+        if binding["mode"] == PLATE_MODE_TRIM:
+            source = str(binding.get("sourceConfig") or "")
+            holder["plate"] = copy.deepcopy(promoted.get(source) or promote(binding.get("config"), f"{name} plate"))
+
+
+def effective_plate_binding(conversion: dict[str, object], config_name: str) -> dict[str, object]:
+    variants = conversion.get("variants", {})
+    settings = variants.get(config_name, {}) if isinstance(variants, dict) else {}
+    binding = normalized_plate_binding(settings.get("plate") if isinstance(settings, dict) else None, variant=True)
+    return normalized_plate_binding(conversion.get("plate")) if binding["mode"] == PLATE_MODE_GENERAL else binding
+
+
+def prepare_native_plate_designs(context, mods_folder: Path | None = None) -> None:
+    """2026-09-17: Shared mod designs are available outside their source vehicle."""
+    from beamxp import hand_drive_core as core
+    from beamxp.core.files import common_zip_candidates
+    from beamxp.core.inventory import MODS_SCAN_DEPTH, _iter_zips
+
+    paths = common_zip_candidates(context.source_zip)
+    if mods_folder is not None:
+        paths.extend(_iter_zips(mods_folder, MODS_SCAN_DEPTH))
+    shared: dict[str, tuple[str, str]] = {}
+    for path in dict.fromkeys(paths):
+        try:
+            with zipfile.ZipFile(path) as archive:
+                names = archive.namelist()
+                if "handedness_conversion/conversion.json" in names:
+                    continue
+                for name in names:
+                    normalized = name.replace("\\", "/")
+                    if not normalized.startswith("vehicles/common/") or not normalized.endswith(".jbeam"):
+                        continue
+                    text = archive.read(name).decode("utf-8-sig", errors="replace")
+                    if "licenseplate_path" not in text:
+                        continue
+                    for part_id, entry in core.build_part_body_index({normalized: text}).items():
+                        shared.setdefault(part_id, entry)
+        except (OSError, zipfile.BadZipFile):
+            continue
+    shared.update(context.part_body_index)
+    context._beamxp_plate_design_parts = shared
+    context._beamxp_native_plate_designs = None
+    native_plate_designs(context)
+
+
+def native_plate_designs(context) -> dict[str, str]:
+    """2026-09-17: common/jbeam/sections/licenseplatesSkins.lua process() reads
+    licenseplate_path from design-slot parts. Offer parts fitting our design slot.
+    """
+    from beamxp import hand_drive_core as core
+
+    if context is None:
+        return {}
+    cached = getattr(context, "_beamxp_native_plate_designs", None)
+    if cached is not None:
+        return cached
+    designs: dict[str, str] = {}
+    index = getattr(context, "_beamxp_plate_design_parts", context.part_body_index)
+    for part_id, (body, _filename) in index.items():
+        if _DESIGN_SLOT not in transform_helpers.extract_part_slot_types(body):
+            continue
+        text = body.strip()
+        try:
+            parsed = core.parse_beamng_json(text if text.startswith("{") else "{" + text + "}", label=part_id)
+        except (ValueError, TypeError):
+            continue
+        data = parsed.get(part_id, parsed)
+        if isinstance(data, dict) and data.get("licenseplate_path"):
+            designs[part_id] = core.part_information_name(body) or part_id
+    context._beamxp_native_plate_designs = dict(sorted(designs.items(), key=lambda item: (item[1].casefold(), item[0])))
+    return context._beamxp_native_plate_designs
+
+
 def variant_plate_mode(variant_settings: object) -> str:
     """How a trim relates to plate settings: general/set/custom/off."""
     if not isinstance(variant_settings, dict):
@@ -416,7 +526,7 @@ def _resolved_binding_config(
     label: str = "plate settings",
 ) -> tuple[dict[str, object] | None, str | None]:
     mode = str(binding.get("mode") or PLATE_MODE_OFF)
-    if mode in {PLATE_MODE_OFF, PLATE_MODE_GENERAL}:
+    if mode in {PLATE_MODE_OFF, PLATE_MODE_GENERAL, PLATE_MODE_NATIVE}:
         return None, None
     if mode == PLATE_MODE_SET:
         set_id = str(binding.get("setId") or "")
@@ -496,7 +606,9 @@ def plate_summary_label(conversion: dict[str, object]) -> str:
     binding = normalized_plate_binding(conversion.get("plate"))
     mode = str(binding.get("mode"))
     if mode == PLATE_MODE_OFF:
-        return "Off"
+        return "Original design"
+    if mode == PLATE_MODE_NATIVE:
+        return str(binding.get("partId") or "Missing design")
     if mode == PLATE_MODE_SET:
         set_id = str(binding.get("setId") or "")
         record = plate_set_by_id(set_id)
@@ -1927,7 +2039,7 @@ def _emit_design(
         part_id = f"bhdc_plate_design_{design_key}"
     else:
         set_slug = _safe_set_id(set_id).replace("-", "_")
-        part_id = f"bhdc_plateset_{set_slug}" if shared else f"{prefix}_plateset_{set_slug}"
+        part_id = library_plate_part_id(set_id) if shared else f"{prefix}_plateset_{set_slug}"
     out = _DesignOutput(design_key, part_id, rear_formats, rear_differs=rear_differs, bundled=bool(set_id) and not shared)
     out.design_json_rel = f"{design_rel}/licensePlate.json"
     cache[cache_key] = out
@@ -2579,6 +2691,10 @@ def normalized_plate_part_choice(value: object) -> str:
 def variant_has_plate_changes(conversion: dict[str, object], config_name: str, context=None) -> bool:
     variants = conversion.get("variants", {})
     settings = variants.get(config_name) if isinstance(variants, dict) else None
+    if isinstance(settings, dict) and str(settings.get("registration") or "").strip():
+        return True
+    if effective_plate_binding(conversion, config_name)["mode"] == PLATE_MODE_NATIVE:
+        return True
     front = normalized_plate_part_choice(settings.get("frontPlate")) if isinstance(settings, dict) else PLATE_PART_AUTO
     rear = normalized_plate_part_choice(settings.get("rearPlate")) if isinstance(settings, dict) else PLATE_PART_AUTO
     if effective_plate_config(conversion, config_name) is not None:
@@ -3629,7 +3745,9 @@ def apply_to_build(
         settings = variants.get(config_name) if isinstance(variants, dict) else None
         front_choice = normalized_plate_part_choice(settings.get("frontPlate")) if isinstance(settings, dict) else PLATE_PART_AUTO
         rear_choice = normalized_plate_part_choice(settings.get("rearPlate")) if isinstance(settings, dict) else PLATE_PART_AUTO
-        if cfg is None and front_choice == PLATE_PART_AUTO and rear_choice == PLATE_PART_AUTO:
+        native = effective_plate_binding(conversion, config_name)["mode"] == PLATE_MODE_NATIVE
+        registration = str(settings.get("registration") or "").strip() if isinstance(settings, dict) else ""
+        if cfg is None and not native and not registration and front_choice == PLATE_PART_AUTO and rear_choice == PLATE_PART_AUTO:
             continue
         if cfg is None:
             plans.append((config_name, output_config, None, None, front_choice, rear_choice))
@@ -3657,6 +3775,12 @@ def apply_to_build(
             continue
         pc = core.load_beamng_json_file(pc_path)
         parts = dict(pc.get("parts", {}))
+        binding = effective_plate_binding(conversion, config_name)
+        if binding["mode"] == PLATE_MODE_NATIVE:
+            part_id = str(binding.get("partId") or "")
+            if part_id not in native_plate_designs(context):
+                raise PlateError(f"{config_name}: plate design '{part_id}' is unavailable in the loaded vehicle/common parts")
+            parts[_DESIGN_SLOT] = part_id
         physical_changed = _apply_plate_part_choices(
             context,
             config_name,
@@ -3702,7 +3826,11 @@ def apply_to_build(
                     )
 
         pc["parts"] = parts
-        if cfg is not None:
+        settings = variants.get(config_name) if isinstance(variants, dict) else None
+        registration = str(settings.get("registration") or "").strip() if isinstance(settings, dict) else ""
+        if registration:
+            pc["licenseName"] = registration
+        elif cfg is not None:
             pc["licenseName"] = generate_registration(active_pattern(cfg), rng)
         core.write_text_file(pc_path, encode_beamng_json(pc, indent=2), encoding="utf-8")
         summary["configsUpdated"] += 1

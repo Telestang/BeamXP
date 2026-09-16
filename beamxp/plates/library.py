@@ -91,6 +91,7 @@ class PlateLibraryDialog(tk.Toplevel):
             self.tree.selection_set(previous)
             self.tree.focus(previous)
         self.app._refresh_plate_choices()
+        self.app._refresh_variants()
 
     def _selected_record(self) -> dict[str, object] | None:
         selection = self.tree.selection()

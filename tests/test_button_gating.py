@@ -48,7 +48,6 @@ class Harness(VehicleWorkflowMixin, BuildAndPreviewMixin):
             setattr(self, name, FakeWidget())
         self.open_button = FakeWidget()
         self.plate_choice_combo = FakeWidget()
-        self.plate_configure_button = FakeWidget()
         self.plate_choice_var = FakeVar(plate)
 
     def _update_model_combo_state(self) -> None:
@@ -117,34 +116,30 @@ class PlateControlGatingTests(unittest.TestCase):
         app = Harness()
         app._refresh_plate_control_state()
         self.assertEqual(app.plate_choice_combo.state, "disabled")
-        self.assertEqual(app.plate_configure_button.state, "disabled")
 
     def test_a_vehicle_with_no_plate_chosen_offers_the_dropdown_only(self) -> None:
-        # Configure has nothing to configure until a plate is picked, which is
-        # the one vehicle-scoped control with a second condition on it.
-        app = Harness(context=object(), plate="Off")
+        # 2026-09-17: Original design still permits selecting or adding a design.
+        app = Harness(context=object(), plate="Original design")
         app._refresh_plate_control_state()
         self.assertEqual(app.plate_choice_combo.state, "readonly")
-        self.assertEqual(app.plate_configure_button.state, "disabled")
 
-    def test_a_chosen_plate_enables_configure(self) -> None:
+    def test_a_chosen_plate_keeps_dropdown_available(self) -> None:
         app = Harness(context=object(), plate="EU Flat")
         app._refresh_plate_control_state()
         self.assertEqual(app.plate_choice_combo.state, "readonly")
-        self.assertEqual(app.plate_configure_button.state, "normal")
 
     def test_a_chosen_plate_still_needs_a_vehicle(self) -> None:
         app = Harness(context=None, plate="EU Flat")
         app._refresh_plate_control_state()
-        self.assertEqual(app.plate_configure_button.state, "disabled")
+        self.assertEqual(app.plate_choice_combo.state, "disabled")
 
     def test_the_plate_row_follows_the_vehicle_buttons(self) -> None:
         app = Harness(context=object(), plate="EU Flat")
         app._refresh_vehicle_control_state()
-        self.assertEqual(app.plate_configure_button.state, "normal")
+        self.assertEqual(app.plate_choice_combo.state, "readonly")
         app.context = None
         app._refresh_vehicle_control_state()
-        self.assertEqual(app.plate_configure_button.state, "disabled")
+        self.assertEqual(app.plate_choice_combo.state, "disabled")
 
 
 if __name__ == "__main__":
