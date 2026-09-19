@@ -917,22 +917,18 @@ def companion_maps_for_binding(
 ) -> tuple[CompanionMap, ...]:
     """Every non-colour map the binding's material paints on the same layout.
 
-    Read back out of the materials JSON rather than off the binding, which
-    carries the base colour alone.  Every stage is walked, because a layered
+    2026-09-18: Read the indexed material rather than the binding, which
+    carries the base colour alone. Every stage is walked, because a layered
     material names its shared normal and roughness maps once per layer and only
     the first stage carries the base colour.
     """
-    from beamxp.core.beam_json import parse_beamng_json
-
-    try:
-        path = extract_archive_member(archive, binding.materials_member)
-        document = parse_beamng_json(
-            path.read_text(encoding="utf-8-sig"),
-            label=binding.materials_member,
-        )
-    except Exception:
-        return ()
-    material = document.get(binding.material_key) if isinstance(document, dict) else None
+    # 2026-09-18: The scanner normalises both JSON and legacy materials.cs;
+    # reuse that definition so normal/specular companions survive either format.
+    material = next((
+        record.source_material for record in archive.materials
+        if record.materials_member == binding.materials_member
+        and record.key == binding.material_key
+    ), None)
     stages = material.get("Stages") if isinstance(material, dict) else None
     if not isinstance(stages, list):
         return ()
@@ -10714,7 +10710,7 @@ def export_parts_preview(
         }
     if not bindings_by_texture:
         labels = ", ".join(part.label for part in parts)
-        raise ValueError(f"No materials-JSON texture resolved for {labels}")
+        raise ValueError(f"No material texture resolved for {labels}")
     timing = record_phase(
         phase_timings,
         "resolve_materials",

@@ -729,6 +729,7 @@ def scan_vehicle_archive(
     """
     _ensure_repo_root_on_sys_path()
     from beamxp.core.beam_json import parse_beamng_json
+    from beamxp.core.material_script import parse_material_script
 
     ordered_paths: list[Path] = []
     seen_paths: set[str] = set()
@@ -797,25 +798,41 @@ def scan_vehicle_archive(
                 member_source_zips[member] = archive_path
                 member_archive_indices[member] = archive_index
 
-            for member in archive_members:
-                if not member.lower().endswith(".materials.json"):
+            # 2026-09-18: ge/main.lua/loadDirRec loads legacy scripts first,
+            # then JSON definitions replace same-named legacy materials.
+            material_documents = []
+            for member in sorted(
+                archive_members, key=lambda m: not m.lower().endswith("materials.cs")
+            ):
+                if not member.lower().endswith((".materials.json", "materials.cs")):
                     continue
                 try:
                     raw = archive.read(member).decode("utf-8-sig")
-                    # BeamNG material files are SJSON, not strict JSON.  Use
-                    # the engine-compatible parser so valid comments and
-                    # trailing/missing commas do not make an entire material
-                    # file disappear from the archive index.
-                    document = parse_beamng_json(
-                        raw,
-                        label=f"{archive_path.name}:{member}",
-                    )
+                    if member.lower().endswith("materials.cs"):
+                        document = parse_material_script(raw)
+                    else:
+                        # 2026-09-18: JSON material files use BeamNG's SJSON
+                        # syntax, including comments and optional commas.
+                        document = parse_beamng_json(
+                            raw,
+                            label=f"{archive_path.name}:{member}",
+                        )
                 except Exception as exc:
                     errors.append(f"{archive_path.name}:{member}: {type(exc).__name__}: {exc}")
                     continue
                 if not isinstance(document, dict):
                     continue
+                material_documents.append((member, document))
+            json_names = {
+                str(key).lower()
+                for member, document in material_documents
+                if member.lower().endswith(".materials.json")
+                for key in document
+            }
+            for member, document in material_documents:
                 for key, value in document.items():
+                    if member.lower().endswith("materials.cs") and str(key).lower() in json_names:
+                        continue
                     if not isinstance(value, dict):
                         continue
                     name = str(value.get("name") or "").strip()
