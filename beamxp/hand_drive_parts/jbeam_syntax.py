@@ -1537,9 +1537,11 @@ def prop_row_pivot_position(
 
     base_translation = vector_from_row(row, "baseTranslation", variables)
     if base_translation is None:
-        if pivot is None:
-            return None
-        return pos_after_node_transforms(row, pivot, inherited_options, variables)
+        # 2026-09-17: meshs.lua/processProps applies node transforms only
+        # when setting an explicit baseTranslationGlobal (or its variants).
+        # The default DAE pivot is not passed through that branch. Applying
+        # the steering slot's nodeOffset here lowered the EU semi by 0.30 m.
+        return pivot
 
     frame = prop_frame_axes(row, node_positions)
     if frame is None:

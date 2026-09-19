@@ -450,6 +450,34 @@ class VariableTableTests(unittest.TestCase):
 
 
 class MirrorPositionTransformTests(unittest.TestCase):
+    def test_implicit_prop_pivot_ignores_slot_offset_but_export_compensates_it(self):
+        pivot = (.675879, -3.937014, 1.945457)
+        options = ('{"nodeOffset":{"x":0,"y":0,"z":-0.30}}',)
+        row = ('["steering", "wheel", "ref", "x", "y", '
+               '{"x":290,"y":180,"z":0}, {"x":0,"y":1,"z":0}, '
+               '{"x":0,"y":0,"z":0}, -1000,1000,0,1]')
+        self.assertEqual(core.prop_row_pivot_position(row, {}, pivot, options), pivot)
+        rewritten = core.rewrite_prop_meshes_with_globals(
+            '[\n' + row + '\n]', {"wheel": "wheel_rhd"}, {},
+            {"wheel": ("translate", -2 * pivot[0])}, {}, options,
+            mesh_pivots={"wheel": pivot},
+        )
+        generated = core.iter_top_level_rows(rewritten)[0]
+        authored = core.vector_from_row(generated, "baseTranslationGlobal")
+        self.assertAlmostEqual(authored[2], pivot[2] + .30)
+        resolved = core.prop_row_pivot_position(generated, {}, pivot, options)
+        for actual, expected in zip(resolved, (-pivot[0], *pivot[1:])):
+            self.assertAlmostEqual(actual, expected)
+
+    def test_explicit_prop_translations_keep_their_placement_rules(self):
+        options = ('{"nodeOffset":{"z":-0.30}}',)
+        row = '["steering","wheel","ref","x","y",%s]'
+        global_row = row % '{"baseTranslationGlobal":{"x":.6,"y":-4,"z":2}}'
+        self.assertEqual(core.prop_row_pivot_position(global_row, {}, (0, 0, 0), options), (.6, -4., 1.7))
+        local_row = row % '{"baseTranslation":{"x":0,"y":0,"z":0}}'
+        nodes = {"ref": (.6, -4., 1.7), "x": (1.6, -4., 1.7), "y": (.6, -5., 1.7)}
+        self.assertEqual(core.prop_row_pivot_position(local_row, nodes, (0, 0, 0), options), nodes["ref"])
+
     def test_flexbody_mirror_position_preserves_rotation(self) -> None:
         row = (
             '["gearlever", ["grp"], '

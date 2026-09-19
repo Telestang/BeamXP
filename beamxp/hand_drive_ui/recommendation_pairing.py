@@ -126,8 +126,24 @@ def resolve_side_twin(
     return twin_id
 
 
-def _slot_is_wing_mirror(family: str) -> bool:
-    return bool(MIRROR_SLOT_RE.search(family)) and bool(FRONT_SIDE_SLOT_RE.search(family))
+def _combined_slot_side(family: str, mesh: str, plural: str) -> bool:
+    """2026-09-17: Legacy mods put both sides in one doors/mirrors slot.
+
+    With no side in the slot or mirrors rows, use the mesh's side token;
+    resolve_side_twin still requires an opposite mesh across the centreline.
+    """
+    return (
+        bool(re.search(rf"(?:^|_){plural}(?:_|$)", family))
+        and not REAR_SIDE_SLOT_RE.search(family)
+        and not REAR_SIDE_SLOT_RE.search(mesh.lower())
+        and bool(FRONT_SIDE_SLOT_RE.search(mesh.lower()))
+    )
+
+
+def _slot_is_wing_mirror(family: str, mesh: str = "") -> bool:
+    return (
+        bool(MIRROR_SLOT_RE.search(family)) and bool(FRONT_SIDE_SLOT_RE.search(family))
+    ) or _combined_slot_side(family, mesh, "mirrors")
 
 
 def _slot_is_door_card(family: str) -> bool:
@@ -136,10 +152,15 @@ def _slot_is_door_card(family: str) -> bool:
     return bool(DOOR_CARD_SLOT_RE.search(family)) and bool(FRONT_SIDE_SLOT_RE.search(family))
 
 
-def _slot_is_front_door(family: str) -> bool:
+def _slot_is_front_door(family: str, mesh: str = "") -> bool:
     if REAR_SIDE_SLOT_RE.search(family) or DOOR_EXCLUDE_SLOT_RE.search(family):
         return False
-    return bool(DOOR_SLOT_RE.search(family)) and bool(FRONT_SIDE_SLOT_RE.search(family))
+    return (
+        bool(DOOR_SLOT_RE.search(family)) and bool(FRONT_SIDE_SLOT_RE.search(family))
+    ) or (
+        _combined_slot_side(family, mesh, "doors")
+        and not DOOR_EXCLUDE_SLOT_RE.search(mesh.lower())
+    )
 
 
 def handed_mesh_ids(
@@ -182,12 +203,12 @@ def handed_mesh_ids(
             for slot_type in evidence.slot_types.get(mesh, frozenset())
         ]
         if mesh in evidence.mirror_meshes or any(
-            _slot_is_wing_mirror(family) for family in families
+            _slot_is_wing_mirror(family, mesh) for family in families
         ):
             mirror_meshes.add(mesh)
         if any(_slot_is_door_card(family) for family in families):
             card_slot_meshes.add(mesh)
-        elif any(_slot_is_front_door(family) for family in families):
+        elif any(_slot_is_front_door(family, mesh) for family in families):
             door_slot_meshes.add(mesh)
 
     if card_slot_meshes:
@@ -222,11 +243,11 @@ def handed_pair_family(
     ]
     if object_id in evidence.mirror_meshes or twin_id in evidence.mirror_meshes:
         return "mirror", "wing mirror: bound by a mirrors row"
-    if any(_slot_is_wing_mirror(family) for family in families):
+    if any(_slot_is_wing_mirror(family, object_id) for family in families):
         return "mirror", "wing mirror assembly slot"
     if any(_slot_is_door_card(family) for family in families):
         return "door", "front door card slot"
-    if any(_slot_is_front_door(family) for family in families):
+    if any(_slot_is_front_door(family, object_id) for family in families):
         return "door", "front door slot; no separate card"
     return "part", "handed cabin part with an opposite-side twin"
 

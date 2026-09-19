@@ -280,6 +280,33 @@ class CabinFurnitureTests(unittest.TestCase):
 
 
 class HandedFamilyTests(unittest.TestCase):
+    def test_combined_legacy_slots_pair_front_meshes_and_record_equivalents(self):
+        centers = {"veh_steer": (.4, -.3, .95)}
+        parts = {"wheel": part_body("veh_steer", props=(("steering", "veh_steer"),))}
+        for family in ("door", "mirror"):
+            meshes = []
+            for side, x in (("L", .8), ("R", -.8), ("RL", .8), ("RR", -.8)):
+                mesh = f"legacy_{family}_{side}"
+                centers[mesh] = (x, -.2, .8)
+                meshes.append(mesh)
+            if family == "door":
+                for side, x in (("L", .8), ("R", -.8)):
+                    mesh = f"legacy_doorglass_{side}"
+                    centers[mesh] = (x, -.2, 1.1)
+                    meshes.append(mesh)
+            parts[family] = part_body(f"legacy_{family}s", flexbodies=tuple(meshes))
+        recs = recommend(centers, parts)
+        for family in ("door", "mirror"):
+            row = recs[f"legacy_{family}_L"]
+            self.assertEqual(row["mode"], core.MODE_MIRROR_STRUCTURAL)
+            self.assertEqual(row["source_id"], f"legacy_{family}_R")
+            self.assertEqual(row["pair_kind"], family)
+            self.assertTrue(row["equivalent"])
+            for side in ("RL", "RR"):
+                self.assertNotIn(f"legacy_{family}_{side}", recs)
+        for side in ("L", "R"):
+            self.assertNotIn(f"legacy_doorglass_{side}", recs)
+
     def test_door_cards_and_wing_mirrors_swap_meshes(self) -> None:
         recs = recommend(named_cabin())
         card = recs["veh_doorpanel_FL"]

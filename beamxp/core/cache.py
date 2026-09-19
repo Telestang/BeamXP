@@ -31,7 +31,9 @@ from beamxp.core.models import VehicleContext
 # PCs, selections and preview meshes from the old reader must be rebuilt.
 # 2026-09-09: 15 excludes node groups and commented rows from mesh ownership;
 # stale ownership could replace Midsize Drag's racing seats through side pairs.
-CONTEXT_CACHE_VERSION = 15
+# 2026-09-17: 16 keeps implicit prop pivots at their authored positions;
+# cached steering positions previously applied slot nodeOffset to that pivot.
+CONTEXT_CACHE_VERSION = 16
 HAND_DETECTION_CACHE_VERSION = 1
 # Bump when the mesh numbering or the flexbody/prop role split changes shape or
 # meaning, so an existing project stops reusing what the old rule produced.
