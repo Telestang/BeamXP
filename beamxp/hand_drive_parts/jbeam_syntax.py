@@ -704,6 +704,72 @@ _EXPR_NAMESPACE: dict[str, object] = {
     "nil": None,
 }
 
+# 2026-10-19: BeamNG 0.40 picks some meshes at random, e.g. the Percheron's
+# "$=round(random()) == 0 and 'percheron_pto_panel_fill' or 'percheron_dash_storage'"
+# or Miramar's "$='haybale_square_haybits'..(round(random(4)))". The engine's
+# expression context copies Lua's math table (jbeam/expressionParser.lua
+# getContext), so random is math.random: random() is a float in [0, 1),
+# random(m) an integer 1..m, random(m, n) an integer m..n. Outside an
+# enumeration it stays unsupported, so a random value is never invented; inside
+# one, each call walks every outcome (a float takes 0 and just under 1, which
+# lands either side of any threshold and either way under round()).
+_RANDOM_ENUMERATION: list[list[int] | list[list[object]]] = []
+
+
+def _random_outcomes(args: tuple[object, ...]) -> list[object]:
+    if not args:
+        return [0.0, 0.999999]
+    low, high = (1, args[0]) if len(args) == 1 else (args[0], args[1])
+    low, high = math.floor(float(low)), math.floor(float(high))
+    return list(range(low, high + 1)) if high >= low else [low]
+
+
+def _jbeam_random(*args: object) -> object:
+    if not _RANDOM_ENUMERATION:
+        raise ValueError("random() has no single value")
+    path, domains, call = _RANDOM_ENUMERATION[-1]
+    index = call[0]
+    call[0] += 1
+    outcomes = _random_outcomes(args)
+    if index == len(path):
+        path.append(0)
+        domains.append(outcomes)
+    return domains[index][path[index]]
+
+
+_EXPR_NAMESPACE["random"] = _jbeam_random
+
+
+def expression_alternatives(
+    value: str, variables: dict[str, object] | None = None, limit: int = 256,
+) -> list[object]:
+    """Every value a random JBeam expression can take, in a stable order.
+
+    Distinct results only; an expression without random() gives its one value,
+    and an unresolvable one gives none.
+    """
+    path: list[int] = []
+    domains: list[list[object]] = []
+    results: list[object] = []
+    for _ in range(limit):
+        _RANDOM_ENUMERATION.append([path, domains, [0]])
+        try:
+            result = evaluate_jbeam_expression(value, variables)
+        finally:
+            _RANDOM_ENUMERATION.pop()
+        if result is not None and result not in results:
+            results.append(result)
+        # Advance like an odometer: the last call with outcomes left steps on,
+        # and every call after it starts again from its first outcome.
+        while path and path[-1] + 1 >= len(domains[len(path) - 1]):
+            path.pop()
+            domains.pop()
+        if not path:
+            break
+        path[-1] += 1
+        del domains[len(path):]
+    return results
+
 # Matches $variable and dotted $components.path.field references. Variable names
 # may start with a digit (us_semi's $5wheelPos fifth-wheel slide), so the first
 # char after $ allows digits too. The dotted form only occurs for $components in
@@ -921,6 +987,87 @@ def resolve_jbeam_row_strings(
         return encode_beamng_json(resolved)
 
     return _JBEAM_STRING_TOKEN_RE.sub(replace, row)
+
+def _option_depth(row: str, position: int) -> int:
+    """How many ``{`` an index of a row sits inside, strings skipped."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in row[:position]:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+    return depth
+
+
+def resolve_jbeam_row_alternatives(
+    row: str, variables: dict[str, object] | None = None,
+) -> list[str]:
+    """A row resolved once per mesh name its random expressions can give.
+
+    2026-10-19: the display side shows every alternative at once, the way the
+    build keeps the choice random. A random *name* splits the row; a random
+    number (blockwall's random rotations) takes its first outcome, so it does
+    not multiply rows. A row without random() resolves exactly as before.
+    """
+    if "random" not in row:
+        return [resolve_jbeam_row_strings(row, variables)]
+    fixed: dict[tuple[int, int], str] = {}
+    choices: list[tuple[tuple[int, int], list[str]]] = []
+    for match in _JBEAM_STRING_TOKEN_RE.finditer(row):
+        if re.match(r"\s*:", row[match.end():]):
+            continue
+        try:
+            decoded = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            continue
+        if not (isinstance(decoded, str) and decoded.startswith("$=") and "random" in decoded):
+            continue
+        outcomes = expression_alternatives(decoded, variables)
+        if not outcomes:
+            continue
+        names = [value for value in outcomes if isinstance(value, str)]
+        # Only a column of the row itself names a mesh; a random value inside
+        # its options (the fullsize limo's "tv_movie" picture) takes its first
+        # outcome rather than multiplying one flexbody into nine.
+        if names and _option_depth(row, match.start()) == 0:
+            choices.append((match.span(), [encode_beamng_json(name) for name in names]))
+        else:
+            fixed[match.span()] = encode_beamng_json(outcomes[0])
+    rows: list[str] = []
+    combinations: list[dict[tuple[int, int], str]] = [dict(fixed)]
+    for span, encoded in choices:
+        combinations = [{**combo, span: text} for combo in combinations for text in encoded]
+    for combo in combinations:
+        out = row
+        for (start, end), text in sorted(combo.items(), reverse=True):
+            out = out[:start] + text + out[end:]
+        resolved = resolve_jbeam_row_strings(out, variables)
+        if resolved not in rows:
+            rows.append(resolved)
+    return rows
+
+
+def iter_resolved_rows(
+    array_text: str, variables: dict[str, object] | None = None,
+) -> list[str]:
+    """Active rows of a section resolved for an instance, random names expanded."""
+    return [
+        resolved
+        for raw_row in iter_active_top_level_rows(array_text)
+        for resolved in resolve_jbeam_row_alternatives(raw_row, variables)
+    ]
+
 
 def evaluate_jbeam_expression(
     value: str, variables: dict[str, object] | None
@@ -1665,4 +1812,4 @@ def flexbody_row_source_matrix(
         composed = multiply_matrix(composed, next_matrix)
     return composed
 
-__all__ = ['load_resolver_inputs', 'load_common_jbeam_texts', 'slot_demand_types', 'reachable_common_part_index', 'extract_node_positions_from_array', 'build_node_position_index', 'build_part_body_index', 'TOP_LEVEL_STRING_RE', 'iter_top_level_rows', 'iter_active_top_level_rows', 'split_top_level_values', 'quoted_string_value', 'trailing_options_object', 'extract_slot_defs', 'part_fits_slot', 'vector_from_row', 'prop_row_position', 'part_information_name', 'collect_prop_only_objects', 'flexbody_row_mesh', 'NODE_TRANSFORM_KEY_RE', 'approximate_expression_number', '_EXPR_NAMESPACE', '_EXPR_VAR_RE', '_lua_truthy', '_split_top_level_lua_concat', '_safe_jbeam_ast_eval', '_evaluate_lua_expression', 'resolve_jbeam_value', '_JBEAM_STRING_TOKEN_RE', 'resolve_jbeam_row_strings', 'evaluate_jbeam_expression', 'expression_number', 'parse_part_variable_defs', 'parse_slot_variable_overrides', '_deep_merge_into', 'collect_components', 'flatten_component_values', 'build_part_variable_scopes', 'build_part_instance_variable_scopes', 'object_number_property', 'node_transform_kind', 'node_transform_ops', 'node_op_indices', 'node_rotate_matrix3', 'has_node_rotations', 'node_translation_offset', 'matrix4_from_matrix3', 'inverse_affine_matrix', 'node_transform_matrix', 'node_transform_source_texts', 'pos_after_node_transforms', 'pos_before_node_transforms', 'pos_rot_before_node_transforms', 'prop_row_global_rotation_matrix', 'mirrored_prop_global_rotation', 'prop_frame_axes', 'prop_row_pivot_position', 'matrix4_with_rotation_translation', 'prop_row_source_matrix', 'flexbody_row_matrix', 'flexbody_row_source_matrix']
+__all__ = ['load_resolver_inputs', 'load_common_jbeam_texts', 'slot_demand_types', 'reachable_common_part_index', 'extract_node_positions_from_array', 'build_node_position_index', 'build_part_body_index', 'TOP_LEVEL_STRING_RE', 'iter_top_level_rows', 'iter_active_top_level_rows', 'split_top_level_values', 'quoted_string_value', 'trailing_options_object', 'extract_slot_defs', 'part_fits_slot', 'vector_from_row', 'prop_row_position', 'part_information_name', 'collect_prop_only_objects', 'flexbody_row_mesh', 'NODE_TRANSFORM_KEY_RE', 'approximate_expression_number', '_EXPR_NAMESPACE', '_EXPR_VAR_RE', '_lua_truthy', '_split_top_level_lua_concat', '_safe_jbeam_ast_eval', '_evaluate_lua_expression', 'resolve_jbeam_value', '_JBEAM_STRING_TOKEN_RE', 'resolve_jbeam_row_strings', 'expression_alternatives', 'resolve_jbeam_row_alternatives', 'iter_resolved_rows', 'evaluate_jbeam_expression', 'expression_number', 'parse_part_variable_defs', 'parse_slot_variable_overrides', '_deep_merge_into', 'collect_components', 'flatten_component_values', 'build_part_variable_scopes', 'build_part_instance_variable_scopes', 'object_number_property', 'node_transform_kind', 'node_transform_ops', 'node_op_indices', 'node_rotate_matrix3', 'has_node_rotations', 'node_translation_offset', 'matrix4_from_matrix3', 'inverse_affine_matrix', 'node_transform_matrix', 'node_transform_source_texts', 'pos_after_node_transforms', 'pos_before_node_transforms', 'pos_rot_before_node_transforms', 'prop_row_global_rotation_matrix', 'mirrored_prop_global_rotation', 'prop_frame_axes', 'prop_row_pivot_position', 'matrix4_with_rotation_translation', 'prop_row_source_matrix', 'flexbody_row_matrix', 'flexbody_row_source_matrix']

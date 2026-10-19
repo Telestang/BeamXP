@@ -1660,8 +1660,7 @@ def iter_node_rows(
     variables: dict[str, object] | None = None,
 ) -> Iterable[tuple[str, tuple[float, float, float], str]]:
     """Yield active node rows after resolving instance-specific expressions."""
-    for raw_row in iter_active_top_level_rows(node_array):
-        row = resolve_jbeam_row_strings(raw_row, variables)
+    for row in iter_resolved_rows(node_array, variables):
         match = _NODE_ROW_RE.match(row)
         if match is None:
             continue
@@ -1959,8 +1958,7 @@ def selected_prop_mesh_positions(
             continue
         inherited_options = part_instance_options(instance)
         variables = part_instance_variable_scope(selected, instance)
-        for raw_row in iter_active_top_level_rows(props):
-            row = resolve_jbeam_row_strings(raw_row, variables)
+        for row in iter_resolved_rows(props, variables):
             mesh = prop_row_mesh(row)
             if mesh not in mesh_ids:
                 continue
@@ -1997,8 +1995,7 @@ def mesh_roles_for_config(
         variables = part_instance_variable_scope(selected, instance)
         flexbodies = part_named_array_for_context(context, part_id, "flexbodies")
         if flexbodies:
-            for raw_row in iter_active_top_level_rows(flexbodies):
-                row = resolve_jbeam_row_strings(raw_row, variables)
+            for row in iter_resolved_rows(flexbodies, variables):
                 mesh = flexbody_row_mesh(row)
                 if not mesh:
                     continue
@@ -2008,8 +2005,8 @@ def mesh_roles_for_config(
                 all_meshes.add(mesh)
         props = part_named_array_for_context(context, part_id, "props")
         if props:
-            for raw_row in iter_active_top_level_rows(props):
-                mesh = prop_row_mesh(resolve_jbeam_row_strings(raw_row, variables))
+            for row in iter_resolved_rows(props, variables):
+                mesh = prop_row_mesh(row)
                 if mesh:
                     prop_meshes.add(mesh)
                     all_meshes.add(mesh)

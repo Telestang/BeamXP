@@ -569,8 +569,7 @@ def selected_flexbody_mesh_placements(
             continue
         inherited_options = part_instance_options(instance)
         variables = part_instance_variable_scope(selected, instance)
-        for raw_row in iter_active_top_level_rows(flexbodies):
-            row = resolve_jbeam_row_strings(raw_row, variables)
+        for row in iter_resolved_rows(flexbodies, variables):
             mesh = flexbody_row_mesh(row)
             if mesh not in mesh_ids:
                 continue
@@ -647,8 +646,7 @@ def _reused_prop_instances(
             continue
         inherited_options = part_instance_options(part_instance)
         variables = part_instance_variable_scope(selected, part_instance)
-        for raw_row in iter_active_top_level_rows(props):
-            row = resolve_jbeam_row_strings(raw_row, variables)
+        for row in iter_resolved_rows(props, variables):
             mesh = prop_row_mesh(row)
             if not mesh or mesh not in context.objects:
                 continue
@@ -697,8 +695,7 @@ def selected_mesh_transform_instances_for_selection(
         variables = part_instance_variable_scope(selected, part_instance)
         slot_id = str(part_instance.get("slot_id") or "")
         slot_path = str(part_instance.get("slot_path") or "")
-        for raw_row in iter_active_top_level_rows(flexbodies):
-            row = resolve_jbeam_row_strings(raw_row, variables)
+        for row in iter_resolved_rows(flexbodies, variables):
             mesh = flexbody_row_mesh(row)
             if not mesh:
                 continue

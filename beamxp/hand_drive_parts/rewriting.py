@@ -3677,6 +3677,50 @@ def rewrite_light_slot_placements(
     return _rewrite_top_level_rows(array_text, rewrite_row)
 
 
+def rewrite_random_mesh_expressions(array_text: str, mesh_map: dict[str, str]) -> str:
+    """Keep a random mesh choice random, but among the converted meshes.
+
+    2026-10-19: BeamNG 0.40 picks some meshes at spawn -- the Percheron's
+    "$=round(random()) == 0 and 'percheron_pto_panel_fill' or
+    'percheron_dash_storage'". The mesh renames match literal names only, so a
+    cloned part would go on picking the stock meshes. When every outcome the
+    expression can give is converted with the same suffix, the expression is
+    wrapped to append it, so each spawn still chooses but draws a converted
+    mesh. An expression whose outcomes are only partly converted, or converted
+    to different names, is left as authored.
+    """
+    if "random" not in array_text or not mesh_map:
+        return array_text
+
+    def rewrite_row(row: str) -> str:
+        if "random" not in row:
+            return row
+        out = row
+        for match in reversed(list(re.finditer(r'"(?:[^"\\]|\\.)*"', row))):
+            try:
+                decoded = json.loads(match.group(0))
+            except json.JSONDecodeError:
+                continue
+            if not (isinstance(decoded, str) and decoded.startswith("$=") and "random" in decoded):
+                continue
+            names = [v for v in expression_alternatives(decoded, {}) if isinstance(v, str)]
+            if not names or not any(name in mesh_map for name in names):
+                continue
+            suffixes = {
+                mesh_map[name][len(name):] if name in mesh_map and mesh_map[name].startswith(name) else None
+                for name in names
+            }
+            if len(suffixes) != 1 or None in suffixes:
+                continue
+            suffix = suffixes.pop()
+            wrapped = f"$=({decoded[2:].strip()})..'{suffix}'"
+            assert all(isinstance(v, str) for v in expression_alternatives(wrapped, {}))
+            out = out[:match.start()] + json.dumps(wrapped, ensure_ascii=False) + out[match.end():]
+        return out
+
+    return _rewrite_top_level_rows(array_text, rewrite_row)
+
+
 def clone_part_for_target(
     part_body: str,
     source_part_id: str,
@@ -3701,6 +3745,10 @@ def clone_part_for_target(
 ) -> str:
     new_part_id = new_part_id or generated_part_name(source_part_id, target_hand)
     out = transform_helpers.replace_first(part_body, f'"{source_part_id}"', f'"{new_part_id}"')
+    for section in ("flexbodies", "props"):
+        out = transform_helpers.replace_array_region(
+            out, section, lambda text: rewrite_random_mesh_expressions(text, mesh_map)
+        )
     out = transform_helpers.replace_array_region(
         out,
         "flexbodies",
@@ -3803,4 +3851,4 @@ def clone_part_for_target(
     )
     return out
 
-__all__ = ['twinned_trigger_ids', 'trigger_placement_frame', 'trigger_sphere_mesh', 'trigger_shape_mesh', 'trigger_box_centre', 'trigger_box_extents', 'trigger_box_size_vector', '_trigger_row_shape', '_trigger_row_vector', '_trigger_row_size', 'trigger_box_axes', 'trigger_box_corners', 'TRIGGER_BOX_TRIANGLES', '_trigger_row_centre', 'trigger_sections_as_instance', 'iter_trigger_rows', 'target_hand_for', 'suffix_for_hand', 'signed_delta_for_target', 'generated_mesh_name', 'generated_part_name', 'generated_variant_part_name', 'generated_dae_output_path', 'source_object_position', 'target_object_position', 'mirrored_object_position', 'format_inline_vector', 'vector_pattern', 'replace_inline_vector', 'insert_inline_vector_near_key', 'replace_or_append_inline_vector', 'transform_flexbody_row', 'flexbody_row_can_carry_transform', 'rewrite_flexbody_meshes_with_transforms', 'replace_or_append_prop_translation_global', 'replace_or_append_prop_rotation_global', 'rewrite_flexbody_meshes', 'rewrite_prop_meshes_with_globals', 'mirror_row_mesh', 'mirror_row_node_ids', 'rewrite_mirror_rows', 'swap_token_pair', 'mirror_lateral_node_id', 'build_node_mirror_map', 'mirror_camera_reference', 'rewrite_internal_camera_line', 'CAMERA_HAND_FLAG_RE', 'CAMERA_DRIVER_ROW_RE', 'rewrite_internal_cameras', 'part_has_transformable_internal_camera', 'rewrite_child_slot_defaults', 'rewrite_light_pattern_for_target', 'slot_row_part_candidates', 'part_needs_light_pattern', 'apply_light_pattern_to_bulb_slots', '_is_occupant_slot_row', 'part_has_handed_driver_slot', 'rewrite_driver_seat_slots', 'LIGHT_PLACEMENT_KEYS', 'light_slot_placements', 'mirrored_light_placement', 'deform_group_flexbody_meshes', 'rewrite_light_slot_placements', 'clone_part_for_target', 'TRIGGER_SECTIONS', 'trigger_frame', 'mirror_trigger_offset', 'mirror_trigger_vector', 'local_to_world', 'world_to_local', 'trigger_column_names', 'rewrite_triggers', 'rewrite_trigger_meshes', 'triggers_needing_manual_review', 'part_has_relocatable_trigger', 'hydro_driven_nodes', 'frame_axis_anchors', 'generate_trigger_frame_twins', 'note_trigger_frames_in_part', 'build_lateral_name_map', 'relocated_reference', 'mirror_quoted_references', 'mirror_node_rows', 'mirror_flexbody_group_lists', 'relocate_slot_rows', 'relocate_part_for_slot']
+__all__ = ['twinned_trigger_ids', 'trigger_placement_frame', 'trigger_sphere_mesh', 'trigger_shape_mesh', 'trigger_box_centre', 'trigger_box_extents', 'trigger_box_size_vector', '_trigger_row_shape', '_trigger_row_vector', '_trigger_row_size', 'trigger_box_axes', 'trigger_box_corners', 'TRIGGER_BOX_TRIANGLES', '_trigger_row_centre', 'trigger_sections_as_instance', 'iter_trigger_rows', 'target_hand_for', 'suffix_for_hand', 'signed_delta_for_target', 'generated_mesh_name', 'generated_part_name', 'generated_variant_part_name', 'generated_dae_output_path', 'source_object_position', 'target_object_position', 'mirrored_object_position', 'format_inline_vector', 'vector_pattern', 'replace_inline_vector', 'insert_inline_vector_near_key', 'replace_or_append_inline_vector', 'transform_flexbody_row', 'flexbody_row_can_carry_transform', 'rewrite_flexbody_meshes_with_transforms', 'replace_or_append_prop_translation_global', 'replace_or_append_prop_rotation_global', 'rewrite_flexbody_meshes', 'rewrite_prop_meshes_with_globals', 'mirror_row_mesh', 'mirror_row_node_ids', 'rewrite_mirror_rows', 'swap_token_pair', 'mirror_lateral_node_id', 'build_node_mirror_map', 'mirror_camera_reference', 'rewrite_internal_camera_line', 'CAMERA_HAND_FLAG_RE', 'CAMERA_DRIVER_ROW_RE', 'rewrite_internal_cameras', 'part_has_transformable_internal_camera', 'rewrite_child_slot_defaults', 'rewrite_light_pattern_for_target', 'slot_row_part_candidates', 'part_needs_light_pattern', 'apply_light_pattern_to_bulb_slots', '_is_occupant_slot_row', 'part_has_handed_driver_slot', 'rewrite_driver_seat_slots', 'LIGHT_PLACEMENT_KEYS', 'light_slot_placements', 'mirrored_light_placement', 'deform_group_flexbody_meshes', 'rewrite_light_slot_placements', 'rewrite_random_mesh_expressions', 'clone_part_for_target', 'TRIGGER_SECTIONS', 'trigger_frame', 'mirror_trigger_offset', 'mirror_trigger_vector', 'local_to_world', 'world_to_local', 'trigger_column_names', 'rewrite_triggers', 'rewrite_trigger_meshes', 'triggers_needing_manual_review', 'part_has_relocatable_trigger', 'hydro_driven_nodes', 'frame_axis_anchors', 'generate_trigger_frame_twins', 'note_trigger_frames_in_part', 'build_lateral_name_map', 'relocated_reference', 'mirror_quoted_references', 'mirror_node_rows', 'mirror_flexbody_group_lists', 'relocate_slot_rows', 'relocate_part_for_slot']

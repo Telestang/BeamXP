@@ -43,7 +43,9 @@ HAND_DETECTION_CACHE_VERSION = 1
 # multiple bases expose the child slot; old instance numbering used the old side.
 # 2026-10-19: 3 resolves node group names per instance (0.40's occupant torsos
 # were left out as unbound) and numbers prop meshes mounted more than once.
-PART_TABLE_CACHE_VERSION = 3
+# 2026-10-19: 4 lists every mesh a random choice can give (the Percheron's PTO
+# fill panel and dash storage); 3 dropped rows whose name was random().
+PART_TABLE_CACHE_VERSION = 4
 
 
 def context_cache_path(source_zip: Path, vehicle_id: str) -> Path:

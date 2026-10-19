@@ -2364,8 +2364,7 @@ def output_vehicle_preview_payload(
             array_text = transform_helpers.extract_named_array(part_body, array_key)
             if not array_text:
                 continue
-            for raw_row in iter_active_top_level_rows(array_text):
-                row = resolve_jbeam_row_strings(raw_row, variables)
+            for row in iter_resolved_rows(array_text, variables):
                 mesh = flexbody_row_mesh(row) if kind == "flex" else prop_row_mesh(row)
                 if not mesh or mesh in ("SPOTLIGHT", "POINTLIGHT"):
                     continue
@@ -2897,8 +2896,7 @@ def full_vehicle_preview_payload(
                 array_text = preview_part_array(part_id, array_key)
                 if not array_text:
                     continue
-                for raw_row in iter_active_top_level_rows(array_text):
-                    row = resolve_jbeam_row_strings(raw_row, variables)
+                for row in iter_resolved_rows(array_text, variables):
                     mesh = flexbody_row_mesh(row) if kind == "flex" else prop_row_mesh(row)
                     if not mesh or mesh in ("SPOTLIGHT", "POINTLIGHT"):
                         continue

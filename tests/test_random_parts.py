@@ -1,0 +1,76 @@
+"""BeamNG 0.40 random mesh choices: shown all at once, kept random when built.
+
+2026-10-19. The engine's jbeam expression context copies Lua's math table
+(lua/common/jbeam/expressionParser.lua getContext), so random is math.random:
+random() a float in [0, 1), random(m) an integer 1..m, random(m, n) m..n.
+"""
+
+import unittest
+
+from beamxp.core import sjson
+from beamxp.hand_drive_core import (
+    evaluate_jbeam_expression,
+    expression_alternatives,
+    resolve_jbeam_row_alternatives,
+    rewrite_random_mesh_expressions,
+)
+
+PERCHERON = "$=round(random()) == 0 and 'percheron_pto_panel_fill' or 'percheron_dash_storage'"
+
+
+class RandomOutcomesTest(unittest.TestCase):
+    def test_every_outcome_of_each_stock_form(self):
+        self.assertEqual(expression_alternatives(PERCHERON), ["percheron_pto_panel_fill", "percheron_dash_storage"])
+        self.assertEqual(
+            expression_alternatives("$='haybale_square_haybits'..(round(random(4)))"),
+            [f"haybale_square_haybits{n}" for n in range(1, 5)],
+        )
+        self.assertEqual(
+            expression_alternatives("$= 'limo_tv_movie_' .. random(1,9)"),
+            [f"limo_tv_movie_{n}" for n in range(1, 10)],
+        )
+
+    def test_random_has_no_single_value_outside_an_enumeration(self):
+        self.assertIsNone(evaluate_jbeam_expression(PERCHERON, {}))
+        self.assertEqual(expression_alternatives("$= 1 + 2"), [3])
+
+
+class RowAlternativesTest(unittest.TestCase):
+    def test_a_random_mesh_name_splits_the_row(self):
+        row = f'["{PERCHERON}", ["percheron_cab"], []]'
+        meshes = [sjson.decode(r)[0] for r in resolve_jbeam_row_alternatives(row)]
+        self.assertEqual(meshes, ["percheron_pto_panel_fill", "percheron_dash_storage"])
+
+    def test_random_options_and_numbers_take_their_first_outcome(self):
+        limo = """["limo_tv", ["g"], [], {"tv_movie":"$= 'limo_tv_movie_' .. random(1,9)"}]"""
+        self.assertEqual(len(resolve_jbeam_row_alternatives(limo)), 1)
+        block = """["block_a", ["g"], [], {"rot":{"x":"$= round(random())*180", "y":0, "z":0}}]"""
+        rows = resolve_jbeam_row_alternatives(block)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(sjson.decode(rows[0])[3]["rot"]["x"], 0)
+
+    def test_a_row_without_random_is_unchanged(self):
+        row = '["percheron_dashboard", ["percheron_dashboard"]]'
+        self.assertEqual(resolve_jbeam_row_alternatives(row), [row])
+
+
+CONVERTED = {"percheron_pto_panel_fill": "percheron_pto_panel_fill_xp_rhd",
+             "percheron_dash_storage": "percheron_dash_storage_xp_rhd"}
+
+
+class ConvertedRandomChoiceTest(unittest.TestCase):
+    SECTION = f'[["mesh", "[group]:"], ["{PERCHERON}", ["percheron_cab"], []]]'
+    BOTH = CONVERTED
+
+    def test_the_clone_still_chooses_among_converted_meshes(self):
+        row = sjson.decode(rewrite_random_mesh_expressions(self.SECTION, self.BOTH))[1]
+        self.assertEqual(expression_alternatives(row[0]),
+                         ["percheron_pto_panel_fill_xp_rhd", "percheron_dash_storage_xp_rhd"])
+
+    def test_a_partly_converted_choice_is_left_as_authored(self):
+        partial = {"percheron_pto_panel_fill": "percheron_pto_panel_fill_xp_rhd"}
+        self.assertEqual(rewrite_random_mesh_expressions(self.SECTION, partial), self.SECTION)
+
+
+if __name__ == "__main__":
+    unittest.main()
