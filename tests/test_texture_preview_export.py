@@ -378,6 +378,7 @@ def _screens_fixture() -> tuple[object, object]:
         part=selected,
         topology=SimpleNamespace(
             triangles=np.asarray(((0, 1, 2), (3, 4, 5))),
+            edge_faces={},
             source_faces=(
                 SourceFaceRef(0, "screens-mesh", 0, 0),
                 SourceFaceRef(0, "screens-mesh", 1, 0),
@@ -1261,7 +1262,20 @@ class CroppedDetectionTests(unittest.TestCase):
         self.assertEqual(result.regions, [(21, 3, 2, 2)])
 
 
-class MultiPartPreviewTests(unittest.TestCase):
+class FinalMaskPreviewFixture(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        # 2026-09-20: these fixtures supply final masks and mock the sweep;
+        # the real glyph/surgery barrier is covered in test_surgery_glyphs.
+        prepared = patch(
+            "mesh_segmentation_transform.surgery_glyphs.prepare_surgery_glyphs",
+            return_value={},
+        )
+        prepared.start()
+        self.addCleanup(prepared.stop)
+
+
+class MultiPartPreviewTests(FinalMaskPreviewFixture):
     def test_sjson_material_keeps_normal_and_scalar_companions(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -3189,7 +3203,7 @@ class PerMeshCorrectionJobTests(unittest.TestCase):
         self.assertEqual(len(jobs), 1)
 
 
-class PerMeshCorrectionOutputTests(unittest.TestCase):
+class PerMeshCorrectionOutputTests(FinalMaskPreviewFixture):
     """Each job builds its own texture, scoped to its own mesh and material."""
 
     def _record_export(self, _loaded, _sweep, path, **_kwargs):
@@ -3202,6 +3216,7 @@ class PerMeshCorrectionOutputTests(unittest.TestCase):
         return {"rigid_symmetric_nodes": []}
 
     def setUp(self):
+        super().setUp()
         self.exported: list[str] = []
 
     def _preview(self, entries, mirrored_by_part, layouts=None):
@@ -4097,7 +4112,7 @@ class SharedLayerRegionTests(unittest.TestCase):
         self.assertEqual(result.report["shared_layer_regions_added"], 1)
 
 
-class ParallelTextureCorrectionTests(unittest.TestCase):
+class ParallelTextureCorrectionTests(FinalMaskPreviewFixture):
     """Planning every correction before running any must not reorder the log.
 
     Corrections used to follow their texture's heading immediately. They are
@@ -4261,7 +4276,7 @@ class MaterialAliasOrderTests(unittest.TestCase):
             ("m", "m-material"),
         )
 
-class PoolFailureFallbackTests(unittest.TestCase):
+class PoolFailureFallbackTests(FinalMaskPreviewFixture):
     """A correction a worker loses is done again here, and said out loud.
 
     Four workers hold four GL contexts on one card, and a correction that

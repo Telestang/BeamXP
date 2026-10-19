@@ -63,11 +63,9 @@ class TriggersWorkflowMixin:
             except Exception:
                 continue
 
-            for part_id in sorted(str(part) for part in selected.get("parts", ())):
-                found = core.part_body_for_context(context, part_id)
-                if found is None:
-                    continue
-                part_body = found[0]
+            # 2026-10-19: per selected instance, so each seat's occupant
+            # contributes its own enter-seat box (see trigger_part_views).
+            for part_id, part_body in core.trigger_part_views(context, selected):
                 # One read of the part serves the rows, the twinned set and the
                 # authored positions.
                 rows = list(core.iter_trigger_rows(part_body))

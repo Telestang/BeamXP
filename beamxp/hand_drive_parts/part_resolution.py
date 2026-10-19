@@ -1793,6 +1793,14 @@ def node_groups_for_selection(selected: dict[str, object], part_array) -> set[st
         part_id = str(instance.get("part_id") or "")
         nodes = part_array(part_id, "nodes")
         if nodes:
+            # 2026-10-19: a group name can be an expression of the instance's
+            # slot variables -- BeamNG 0.40's occupant_generic groups its nodes
+            # "$='passenger_'..$seatID..'_torso'" -- and the flexbody rows that
+            # bind to it are read resolved, so the names have to be too.
+            if '"$' in nodes:
+                nodes = resolve_jbeam_row_strings(
+                    nodes, part_instance_variable_scope(selected, instance)
+                )
             groups.update(node_group_names(nodes))
         for section in WHEEL_SECTIONS:
             wheels = part_array(part_id, section)

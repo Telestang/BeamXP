@@ -1070,9 +1070,23 @@ def _format_collada_floats(values: list[float]) -> str:
 
 
 def _bake_geometry_transform(geometry: ET.Element, matrix: list[list[float]]) -> None:
+    import numpy as np
+
+    # 2026-09-20: stitching can bake a rigid piece into its source node's frame.
+    # Follow COLLADA's attribute bindings when removing that frame during grouping;
+    # source IDs are arbitrary and need not end in -positions or -normals.
+    semantics = {
+        item.get("source", "").lstrip("#"): item.get("semantic")
+        for item in geometry.findall(".//c:input", NS)
+        if item.get("semantic") in {"POSITION", "NORMAL", "TANGENT", "BINORMAL", "TEXTANGENT", "TEXBINORMAL"}
+    }
+    normal_matrix = None
     for source in geometry.findall(".//c:source", NS):
         source_id = source.get("id", "").lower()
-        if not (source_id.endswith("-positions") or source_id.endswith("-normals")):
+        semantic = semantics.get(source.get("id", ""))
+        if semantic is None:
+            semantic = "POSITION" if source_id.endswith("-positions") else "NORMAL" if source_id.endswith("-normals") else None
+        if semantic is None:
             continue
         array = source.find("c:float_array", NS)
         if array is None or not array.text:
@@ -1081,10 +1095,22 @@ def _bake_geometry_transform(geometry: ET.Element, matrix: list[list[float]]) ->
             values = [float(value) for value in array.text.split()]
         except ValueError:
             continue
-        baked: list[float] = []
-        transform = _transform_direction4 if source_id.endswith("-normals") else _transform_point4
-        for index in range(0, len(values) - 2, 3):
-            baked.extend(transform(matrix, values[index : index + 3]))
+        baked = values.copy()
+        accessor = source.find("c:technique_common/c:accessor", NS)
+        stride = int(accessor.get("stride", "3")) if accessor is not None else 3
+        offset = int(accessor.get("offset", "0")) if accessor is not None else 0
+        count = int(accessor.get("count", str((len(values) - offset) // stride))) if accessor is not None else len(values) // stride
+        if stride < 3:
+            continue
+        direction_matrix = matrix
+        if semantic == "NORMAL":
+            if normal_matrix is None:
+                normal_matrix = np.linalg.inv(np.asarray(matrix)[:3, :3]).T.tolist()
+            direction_matrix = normal_matrix
+        for index in range(offset, min(len(values) - 2, offset + count * stride), stride):
+            value = values[index:index + 3]
+            baked[index:index + 3] = (_transform_point4(matrix, value) if semantic == "POSITION"
+                                       else _transform_direction4(direction_matrix, value))
         array.text = _format_collada_floats(baked)
 
 
@@ -2401,6 +2427,11 @@ def _merge_collada_geometries(
     for child in geometries[0]:
         if child.tag != _collada_q("mesh"):
             merged.append(copy.deepcopy(child))
+    # 2026-09-21: concatenating POSITION pools only groups the pieces. Approved
+    # seam anchors must share indices for the exported mesh to be connected.
+    from mesh_segmentation_transform.stitch_collada import weld_stitched_geometry
+
+    weld_stitched_geometry(merged, geometries, COLLADA_NS)
     return merged
 
 
@@ -2537,6 +2568,10 @@ def _group_texture_correction_dae(
     grouped: list[tuple[ET.Element, list[ET.Element]]] = []
     for group in groups:
         if len(group) == 1:
+            # 2026-09-21: an instance can carry both sides of an approved join.
+            from mesh_segmentation_transform.stitch_collada import weld_stitched_geometry
+
+            weld_stitched_geometry(group[0][1], [group[0][1]], COLLADA_NS)
             grouped.append((group[0][1], [group[0][2]]))
             continue
         merged = _merge_collada_geometries(

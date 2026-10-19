@@ -82,17 +82,36 @@ def region_rectangle_corners(
     )
     if axis_u is None:
         return None
-    axis_v = np.array((-axis_u[1], axis_u[0]))
     # Fit pixel squares, rather than their centres: the result is an envelope
     # even at the one-pixel terminals of a relief glyph.
     pixel_corners = points[:, None, :] + np.asarray((
         (-0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (0.5, 0.5),
     ))
     pixel_corners = pixel_corners.reshape(-1, 2)
-    along = pixel_corners @ axis_u
-    across = pixel_corners @ axis_v
-    u0, u1 = float(along.min()), float(along.max())
-    v0, v1 = float(across.min()), float(across.max())
+
+    def envelope(axis: np.ndarray) -> tuple[np.ndarray, float, float, float, float]:
+        across_axis = np.array((-axis[1], axis[0]))
+        along = pixel_corners @ axis
+        across = pixel_corners @ across_axis
+        return (across_axis, float(along.min()), float(along.max()),
+                float(across.min()), float(across.max()))
+
+    # 2026-10-19: the baseline is only an estimate. A mark that really leans is
+    # enclosed more tightly by a rectangle on its baseline than by one on the
+    # image axes -- a rectangle's axis-aligned box is never smaller than the
+    # rectangle -- so when the image axes give the tighter envelope, the lean
+    # came from the estimate, not the mark. The Ardente dashboard's level
+    # ARDENTE relief had its chain chord at 1.47 degrees (a 134x20 envelope
+    # against a 134x17 box), cleared the export's 1-degree gate, and was
+    # mirrored about that tilt, leaving the legend leaning 3 degrees on the dash.
+    # Snapped rather than declined, so stage 10 still gets its rectangle.
+    axis_v, u0, u1, v0, v1 = envelope(axis_u)
+    image_axis = (np.array((1.0, 0.0)) if abs(float(axis_u[0])) >= abs(float(axis_u[1]))
+                  else np.array((0.0, 1.0)))
+    snapped = envelope(image_axis)
+    if (snapped[2] - snapped[1]) * (snapped[4] - snapped[3]) <= (u1 - u0) * (v1 - v0):
+        axis_u = image_axis
+        axis_v, u0, u1, v0, v1 = snapped
     return np.asarray((
         axis_u * u0 + axis_v * v0,
         axis_u * u1 + axis_v * v0,

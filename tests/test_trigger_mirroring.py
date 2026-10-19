@@ -1721,5 +1721,55 @@ class HopperMisplacedBoxTests(unittest.TestCase):
         self.assertLess(shape_distance(want, engine_shape(row, HOPPER_NODES)), 1e-6)
 
 
+
+_ROOF_NODES = {
+    "rf1": (0.0, -0.35, 1.3), "rf1l": (0.6, -0.35, 1.28),
+    "rf1r": (-0.6, -0.35, 1.28), "rf2": (0.0, 0.3, 1.35),
+}
+
+
+class GlobalAnchorTriggerTest(unittest.TestCase):
+    """2026-10-19: BeamNG 0.40 rows that state their anchor in vehicle space."""
+
+    SECTION = (
+        '[["id", "idRef:", "idX:", "idY:", "type", "size", "baseRotation", "rotation", '
+        '"translation", "baseTranslation"], ["sunvisor_L", "rf1", "rf1l", "rf2", "box", '
+        '{"x":0.401, "y":0.04, "z":0.04}, {"x":0, "y":0, "z":-1}, {"x":0, "y":0, "z":0}, '
+        '{"x":0, "y":0, "z":0}, {"x":0, "y":0, "z":0}, '
+        '{"mesh":"ardente_sunvisor_L", "baseTranslationGlobal":{"x":0.118, "y":-0.328, "z":1.266}}]]'
+    )
+
+    def test_the_global_anchor_places_the_box_not_the_ref_node(self):
+        positions = authored_trigger_positions('{"p":{"triggers2":' + self.SECTION + "}}", _ROOF_NODES)
+        self.assertEqual(positions["sunvisor_L"], (0.118, -0.328, 1.266))
+
+    def test_mirroring_reflects_the_global_anchor_and_keeps_the_options(self):
+        out = rewrite_triggers(
+            self.SECTION, _ROOF_NODES, {"rf1l": "rf1r", "rf1r": "rf1l"},
+            follows={"sunvisor_L": ("mirror", 0.0, None)},
+        )
+        row = sjson.decode(out)[1]
+        self.assertEqual(row[-1]["mesh"], "ardente_sunvisor_L")
+        anchor = row[-1]["baseTranslationGlobal"]
+        self.assertAlmostEqual(anchor["x"], -0.118)
+        self.assertAlmostEqual(anchor["y"], -0.328)
+        self.assertAlmostEqual(anchor["z"], 1.266)
+
+
+    def test_highlight_meshes_follow_the_cloned_part(self):
+        from beamxp.hand_drive_core import rewrite_trigger_meshes
+
+        section = (
+            '[["id", "idRef:"], ["a", "n1", {"mesh":"ardente_sunvisor_L", "color":[1, 0.5, 0, 1]}], '
+            '["b", "n2", {"mesh":["kept", "ardente_hazard"]}]]'
+        )
+        rows = sjson.decode(rewrite_trigger_meshes(section, {
+            "ardente_sunvisor_L": "ardente_sunvisor_L_xp_rhd",
+            "ardente_hazard": "ardente_hazard_xp_rhd",
+        }))
+        self.assertEqual(rows[1][2], {"mesh": "ardente_sunvisor_L_xp_rhd", "color": [1, 0.5, 0, 1]})
+        self.assertEqual(rows[2][2]["mesh"], ["kept", "ardente_hazard_xp_rhd"])
+
+
 if __name__ == "__main__":
     unittest.main()

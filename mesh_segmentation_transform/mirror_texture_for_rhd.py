@@ -8,6 +8,10 @@ untouched.  The husk instead gets a baked X reflection with reversed winding --
 that is the geometry whose texture comes out backwards, and it is the only
 geometry this script has to correct.
 
+2026-09-20: production exports require detected glyphs on a candidate's symmetric
+host faces before accepting its surgery. One original-face detection supplies
+both this decision and the later texture corrections, including across workers.
+
 The correction happens in three passes, each narrower than the last:
 
 1.  Rasterise every husk triangle's UVs into a mirror mask, unioned over all
@@ -7844,6 +7848,8 @@ def build_rhd_texture(
     detect_only: bool = False,
     detect: bool = True,
     detection_size: tuple[int, int] | None = None,
+    prepared_evidence: SharedLayerRegionEvidence | None = None,
+    require_glyph_detection: bool = False,
     log=print,
     progress: ProgressCallback | None = None,
 ) -> RhdTextureResult | None:
@@ -7870,6 +7876,10 @@ def build_rhd_texture(
     correction-only layer records none and reuses its siblings' accepted plan.
     2026-09-08: DETECTION_CORRECTION_TARGETS controls donation routes; local
     detections remain available to their own layer regardless of those routes.
+
+    2026-09-20: ``prepared_evidence`` reuses the original-face glyph pass after
+    surgery has settled the final mirror domain. ``require_glyph_detection``
+    prevents correction shortcuts from being mistaken for glyph evidence.
     """
     started = time.perf_counter()
     phase_timings: list[dict[str, object]] = []
@@ -8053,6 +8063,9 @@ def build_rhd_texture(
         rigid_mask,
         masks.conflict_coverage,
     )
+    # 2026-09-20: a whole-atlas shortcut is a correction, not proof of a glyph.
+    if require_glyph_detection:
+        full_domain_region = None
     if detection_session is None:
         detection_session = ProductionDetectionSession()
 
@@ -8061,7 +8074,7 @@ def build_rhd_texture(
     # cannot differ between them.  Only the glyph_lab detector reads these.
     mesh_seam_extents: np.ndarray | None = None
     seams_reused = False
-    if detect and config.detector == "glyph_lab":
+    if detect and prepared_evidence is None and config.detector == "glyph_lab":
         seam_started = time.perf_counter()
 
         def walk_mesh_seams() -> np.ndarray | None:
@@ -8260,6 +8273,7 @@ def build_rhd_texture(
     direct_normal_edge_data = None
     if (
         detect
+        and prepared_evidence is None
         and layer_kind == "normal"
         and full_domain_region is None
         and not use_authoritative_masks
@@ -8301,6 +8315,7 @@ def build_rhd_texture(
         for normal_map in (
             normal_maps_for_layer_bindings(archive, candidates, texture_member)
             if detect
+            and prepared_evidence is None
             and hybrid_gpu_detection
             and layer_kind != "normal"
             and full_domain_region is None
@@ -8405,6 +8420,14 @@ def build_rhd_texture(
         nonlocal authoritative_shared_evidence
         if not detect:
             return RegionDetection(source="detection_policy_excluded", detected=0)
+        if prepared_evidence is not None and full_domain_region is None:
+            from mesh_segmentation_transform.surgery_glyphs import (
+                evidence_detection,
+                evidence_for_domain,
+            )
+
+            authoritative_shared_evidence = evidence_for_domain(prepared_evidence, mirror_mask, config)
+            return evidence_detection(prepared_evidence, mirror_mask, config)
         if full_domain_region is not None:
             log(
                 "  dedicated mirrored texture domain covers "
@@ -8585,13 +8608,15 @@ def build_rhd_texture(
     )
     detection_reports: list[dict[str, object]] = (
         authoritative_detection_reports
-        if use_authoritative_masks
+        if use_authoritative_masks and prepared_evidence is None
         else [
             {
                 "source": primary_source,
                 "pipeline": (
                     "policy_excluded"
                     if not detect
+                    else "prepared_glyph_evidence"
+                    if prepared_evidence is not None and full_domain_region is None
                     else f"glyph_lab_{layer_kind}"
                     if config.detector == "glyph_lab"
                     else "relief_edge_gpu"
@@ -8845,7 +8870,8 @@ def build_rhd_texture(
     # of them, so a box refused on the relief that carried it is refused
     # everywhere, and the print and the relief cannot fall out of register.
     repeated: list[tuple[int, int, int, int, str, float, int]] = []
-    if config.enable_repeat_filter and not authoritative_mask_regions:
+    if (prepared_evidence is None and config.enable_repeat_filter
+            and not authoritative_mask_regions):
         repeat_image = (
             direct_normal_edge_data.relief_bgr
             if direct_normal_edge_data is not None
@@ -10319,6 +10345,9 @@ class TextureCorrectionTask:
     # finest of them, which is normally the base colour.  None means detect at
     # the layer's own size, which is what a lone layer does.
     detection_size: tuple[int, int] | None = None
+    # 2026-09-20: compact glyph evidence survives worker changes and mask changes.
+    prepared_evidence: SharedLayerRegionEvidence | None = None
+    symbols: frozenset[str] = frozenset()
 
 
 @dataclass(slots=True)
@@ -10457,6 +10486,7 @@ def _run_texture_correction_task(
             shared_layer_regions=shared_layer_regions,
             detect=task.detect,
             detection_size=task.detection_size,
+            prepared_evidence=task.prepared_evidence,
             log=lines.append,
         )
         if result is None:
@@ -10476,6 +10506,25 @@ def _record_texture_task_layer_evidence(
 ) -> str | None:
     """Run only this task's detector, retaining no duplicate pre-pass log."""
     try:
+        if task.prepared_evidence is not None:
+            from mesh_segmentation_transform.surgery_glyphs import evidence_for_domain
+
+            # 2026-09-20: the shared-layer pre-pass needs regions, not another
+            # texture decode or UV walk. Keep the dedicated-atlas correction
+            # shortcut here too, after the surgery gate consumed real glyphs.
+            evidence = task.prepared_evidence
+            height, width = task.masks.mirror.shape
+            full_domain = full_mirrored_texture_region(
+                task.masks.mirror, task.masks.rigid, task.masks.conflict_coverage,
+            )
+            scoped = (
+                replace(evidence, size=(width, height), regions=(full_domain,),
+                        rotations=(None,), masks=(None,))
+                if full_domain is not None
+                else evidence_for_domain(evidence, task.masks.mirror, context["config"])
+            )
+            shared_layer_regions.record_evidence(task.member, scoped)
+            return None
         build_rhd_texture(
             context["archive"],
             context["loaded"],
@@ -10494,6 +10543,7 @@ def _record_texture_task_layer_evidence(
             detect_only=True,
             detect=task.detect,
             detection_size=task.detection_size,
+            prepared_evidence=task.prepared_evidence,
             log=lambda _line: None,
         )
         return None
@@ -10738,6 +10788,22 @@ def export_parts_preview(
     detection_session: ProductionDetectionSession[RegionDetection] = (
         ProductionDetectionSession()
     )
+    # 2026-09-20: final masks and sharing groups depend on glyph-qualified
+    # surgery. Gather evidence once over the original faces before either.
+    from mesh_segmentation_transform.surgery_glyphs import (
+        evidence_key,
+        prepare_surgery_glyphs,
+    )
+
+    for part in parts:
+        sweep_part(loaded, part, config, sweep_cache)
+    prepared_glyphs = prepare_surgery_glyphs(
+        bindings_by_texture,
+        {"archive": archive, "loaded": loaded, "config": config,
+         "mser_config": mser_config, "relief_mser_config": relief_mser_config,
+         "session": detection_session},
+        output_directory, sweep_cache, log, progress,
+    )
     # 2026-09-07: glyph_lab owns its integer-mask context; this warm-up is
     # for the legacy floating-point shaders that detector actually consumes.
     if config.detector != "glyph_lab" and (
@@ -10952,6 +11018,9 @@ def export_parts_preview(
                         part_group_index=index if scoped else 0,
                         material_layer_scope=material_layer_scope,
                         detect=detect,
+                        prepared_evidence=prepared_glyphs.get(
+                            evidence_key(member, material, material_layer_scope)
+                        ),
                     )
                 )
         except Exception as exc:

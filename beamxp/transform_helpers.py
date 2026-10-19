@@ -1034,10 +1034,15 @@ def extract_part_slot_types(part_body: str) -> list[str]:
 
 def replace_array_region(text: str, key: str, transform) -> str:
     pattern = re.compile(rf'"{re.escape(key)}"\s*:[\s,]*\[')
-    match = pattern.search(text)
+    # 2026-10-19: searched with comments masked, as extract_named_array is.
+    # BeamNG 0.40's ardente_dash keeps its retired driver camera as a
+    # //"camerasInternal":[ ... block; matched raw, the bracket opened inside
+    # the comment, find_matching never closed it, and cloning the part raised.
+    masked = mask_comments_preserve_offsets(text)
+    match = pattern.search(masked)
     if match is None:
         return text
-    bracket = text.rfind("[", match.start(), match.end())
+    bracket = masked.rfind("[", match.start(), match.end())
     end = find_matching(text, bracket, "[", "]")
     old = text[bracket:end]
     new = transform(old)

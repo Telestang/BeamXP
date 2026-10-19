@@ -1321,6 +1321,36 @@ def inverse_affine_matrix(matrix: list[list[float]]) -> list[list[float]]:
     return out
 
 
+def node_rotate_matrix3(rotation: dict[str, float]) -> list[list[float]]:
+    """The rotation one ``nodeRotate##`` applies, exactly as the engine builds it.
+
+    2026-10-19: jbeam/utils.lua updateNodeTransformCache makes the quaternion
+    with setQuatFromEuler(q, rad(-x), rad(-y), rad(-z)) and applies it with
+    LuaVec3:setRotate, which turns a vector by the quaternion's conjugate
+    (v - w*t + q x t). That is this matrix to 1e-15, and it is also the
+    flexbody ``rot`` convention flexbody_row_matrix was fitted to in game. The
+    euler_matrix3 of the negated angles used before turned every axis the
+    other way: BeamNG 0.40's seat occupants, reclined -21 degrees on the
+    Ardente's seats, leant 21 degrees forward instead of back.
+    """
+    half_x, half_y, half_z = (
+        math.radians(-float(rotation.get(axis, 0.0))) * 0.5 for axis in ("x", "y", "z")
+    )
+    sx, cx = math.sin(half_x), math.cos(half_x)
+    sy, cy = math.sin(half_y), math.cos(half_y)
+    sz, cz = math.sin(half_z), math.cos(half_z)
+    qx = cz * sx * cy - sz * cx * sy
+    qy = cz * cx * sy + sz * sx * cy
+    qz = sz * cx * cy + cz * sx * sy
+    qw = cz * cx * cy - sz * sx * sy
+    # The transpose of the quaternion's own rotation matrix: its conjugate.
+    return [
+        [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy + qz * qw), 2 * (qx * qz - qy * qw)],
+        [2 * (qx * qy - qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz + qx * qw)],
+        [2 * (qx * qz + qy * qw), 2 * (qy * qz - qx * qw), 1 - 2 * (qx * qx + qy * qy)],
+    ]
+
+
 def node_transform_matrix(
     ops: dict[tuple[str, int], dict[str, float]],
     pos_x: float,
@@ -1330,11 +1360,7 @@ def node_transform_matrix(
     for idx in node_op_indices(ops):
         rotation = ops.get(("nodeRotate", idx))
         if rotation is not None:
-            rotation_matrix = matrix4_from_matrix3(
-                euler_matrix3(
-                    (-rotation.get("x", 0.0), -rotation.get("y", 0.0), -rotation.get("z", 0.0))
-                )
-            )
+            rotation_matrix = matrix4_from_matrix3(node_rotate_matrix3(rotation))
             if any(key in rotation for key in ("px", "py", "pz")):
                 pivot = (
                     rotation.get("px", 0.0),
@@ -1620,6 +1646,23 @@ def flexbody_row_source_matrix(
         dx, dy, dz = node_translation_offset(ops, sign_number(pos[0]))
         return multiply_matrix(translation_matrix((dx, dy, dz)), matrix)
     pos = vector_from_row(row, "pos", variables) or (0.0, 0.0, 0.0)
-    return multiply_matrix(node_transform_matrix(ops, pos[0]), matrix)
+    rot = vector_from_row(row, "rot", variables) or (0.0, 0.0, 0.0)
+    scale = vector_from_row(row, "scale", variables) or (1.0, 1.0, 1.0)
+    node_matrix = node_transform_matrix(ops, pos[0])
+    # 2026-10-19: getFlexbodyPosRotAfterNodeRotateOffsetMove moves the pivot
+    # through the node transform but composes the rotation as
+    # setMul2(cacheRot, rot): under setRotate's conjugate that turns the mesh by
+    # the slot's rotation first and its own ``rot`` second -- R_rot * R_node,
+    # not R_node * R_rot. Checked against an emulation of the Lua to 1e-15.
+    composed = translation_matrix(transform_helpers.transform_point(node_matrix, pos))
+    for next_matrix in (
+        rotation_y_matrix(rot[1]),
+        rotation_x_matrix(rot[0]),
+        rotation_z_matrix(rot[2]),
+        matrix4_from_matrix3([row3[:3] for row3 in node_matrix[:3]]),
+        scale_matrix(scale),
+    ):
+        composed = multiply_matrix(composed, next_matrix)
+    return composed
 
-__all__ = ['load_resolver_inputs', 'load_common_jbeam_texts', 'slot_demand_types', 'reachable_common_part_index', 'extract_node_positions_from_array', 'build_node_position_index', 'build_part_body_index', 'TOP_LEVEL_STRING_RE', 'iter_top_level_rows', 'iter_active_top_level_rows', 'split_top_level_values', 'quoted_string_value', 'trailing_options_object', 'extract_slot_defs', 'part_fits_slot', 'vector_from_row', 'prop_row_position', 'part_information_name', 'collect_prop_only_objects', 'flexbody_row_mesh', 'NODE_TRANSFORM_KEY_RE', 'approximate_expression_number', '_EXPR_NAMESPACE', '_EXPR_VAR_RE', '_lua_truthy', '_split_top_level_lua_concat', '_safe_jbeam_ast_eval', '_evaluate_lua_expression', 'resolve_jbeam_value', '_JBEAM_STRING_TOKEN_RE', 'resolve_jbeam_row_strings', 'evaluate_jbeam_expression', 'expression_number', 'parse_part_variable_defs', 'parse_slot_variable_overrides', '_deep_merge_into', 'collect_components', 'flatten_component_values', 'build_part_variable_scopes', 'build_part_instance_variable_scopes', 'object_number_property', 'node_transform_kind', 'node_transform_ops', 'node_op_indices', 'has_node_rotations', 'node_translation_offset', 'matrix4_from_matrix3', 'inverse_affine_matrix', 'node_transform_matrix', 'node_transform_source_texts', 'pos_after_node_transforms', 'pos_before_node_transforms', 'pos_rot_before_node_transforms', 'prop_row_global_rotation_matrix', 'mirrored_prop_global_rotation', 'prop_frame_axes', 'prop_row_pivot_position', 'matrix4_with_rotation_translation', 'prop_row_source_matrix', 'flexbody_row_matrix', 'flexbody_row_source_matrix']
+__all__ = ['load_resolver_inputs', 'load_common_jbeam_texts', 'slot_demand_types', 'reachable_common_part_index', 'extract_node_positions_from_array', 'build_node_position_index', 'build_part_body_index', 'TOP_LEVEL_STRING_RE', 'iter_top_level_rows', 'iter_active_top_level_rows', 'split_top_level_values', 'quoted_string_value', 'trailing_options_object', 'extract_slot_defs', 'part_fits_slot', 'vector_from_row', 'prop_row_position', 'part_information_name', 'collect_prop_only_objects', 'flexbody_row_mesh', 'NODE_TRANSFORM_KEY_RE', 'approximate_expression_number', '_EXPR_NAMESPACE', '_EXPR_VAR_RE', '_lua_truthy', '_split_top_level_lua_concat', '_safe_jbeam_ast_eval', '_evaluate_lua_expression', 'resolve_jbeam_value', '_JBEAM_STRING_TOKEN_RE', 'resolve_jbeam_row_strings', 'evaluate_jbeam_expression', 'expression_number', 'parse_part_variable_defs', 'parse_slot_variable_overrides', '_deep_merge_into', 'collect_components', 'flatten_component_values', 'build_part_variable_scopes', 'build_part_instance_variable_scopes', 'object_number_property', 'node_transform_kind', 'node_transform_ops', 'node_op_indices', 'node_rotate_matrix3', 'has_node_rotations', 'node_translation_offset', 'matrix4_from_matrix3', 'inverse_affine_matrix', 'node_transform_matrix', 'node_transform_source_texts', 'pos_after_node_transforms', 'pos_before_node_transforms', 'pos_rot_before_node_transforms', 'prop_row_global_rotation_matrix', 'mirrored_prop_global_rotation', 'prop_frame_axes', 'prop_row_pivot_position', 'matrix4_with_rotation_translation', 'prop_row_source_matrix', 'flexbody_row_matrix', 'flexbody_row_source_matrix']

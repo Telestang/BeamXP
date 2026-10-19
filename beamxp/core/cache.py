@@ -33,13 +33,17 @@ from beamxp.core.models import VehicleContext
 # stale ownership could replace Midsize Drag's racing seats through side pairs.
 # 2026-09-17: 16 keeps implicit prop pivots at their authored positions;
 # cached steering positions previously applied slot nodeOffset to that pivot.
-CONTEXT_CACHE_VERSION = 16
+# 2026-10-19: 17 turns nodeRotate the way jbeam/utils.lua does; positions
+# cached under 16 were rotated the opposite way on every axis.
+CONTEXT_CACHE_VERSION = 17
 HAND_DETECTION_CACHE_VERSION = 1
 # Bump when the mesh numbering or the flexbody/prop role split changes shape or
 # meaning, so an existing project stops reusing what the old rule produced.
 # 2026-09-06: Lifted seat pairs now preserve the source base variant when
 # multiple bases expose the child slot; old instance numbering used the old side.
-PART_TABLE_CACHE_VERSION = 2
+# 2026-10-19: 3 resolves node group names per instance (0.40's occupant torsos
+# were left out as unbound) and numbers prop meshes mounted more than once.
+PART_TABLE_CACHE_VERSION = 3
 
 
 def context_cache_path(source_zip: Path, vehicle_id: str) -> Path:

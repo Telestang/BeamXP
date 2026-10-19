@@ -841,7 +841,38 @@ def part_has_transformable_internal_camera(
     cameras = transform_helpers.extract_named_array(part_body, "camerasInternal")
     if not cameras:
         return False
-    return rewrite_internal_cameras(cameras, node_mirror_map) != cameras
+    rewritten = rewrite_internal_cameras(cameras, node_mirror_map)
+    if rewritten == cameras:
+        return False
+    # 2026-10-19: a camera on the centreline whose beams go to a left/right
+    # symmetric set of nodes comes back with the same set in another order.
+    # camera.lua processOnboard adds one beam per id1..id8, so the order is
+    # nothing: BeamNG 0.40's occupant_generic camera (x 0, beams to 4l/4r and
+    # 2l/2r) was cloned for it alone, and every converted trim then shipped a
+    # frozen copy of the game's shared occupant part.
+    return _camera_signature(rewritten) != _camera_signature(cameras)
+
+
+def _camera_signature(array_text: str) -> list[tuple[object, ...]]:
+    """Each camera row as its x, its unordered beam ids and its options."""
+    signature: list[tuple[object, ...]] = []
+    for line in array_text.splitlines():
+        match = re.match(
+            rf'^\s*\[\s*"(?:[^"\\]|\\.)*"\s*,\s*(?P<x>{NUMBER_RE})(?P<rest>\s*,.*)$', line
+        )
+        if match is None:
+            signature.append((line.strip(),))
+            continue
+        rest = match.group("rest")
+        option_start = rest.find("{")
+        ids = rest if option_start < 0 else rest[:option_start]
+        options = "" if option_start < 0 else rest[option_start:]
+        signature.append((
+            round(float(match.group("x")), 9),
+            tuple(sorted(re.findall(r'"((?:[^"\\]|\\.)*)"', ids))),
+            re.sub(r"\s+", "", options),
+        ))
+    return signature
 
 
 # Arrays whose leading columns are node ids. Rewriting them by "any quoted
@@ -1291,6 +1322,18 @@ TRIGGER_SECTIONS = ("triggers2", "triggers")
 _TRIGGER_NODE_COLUMNS = ("idRef", "idX", "idY")
 _TRIGGER_TRANSLATION_COLUMNS = ("baseTranslation", "translation")
 _TRIGGER_ROTATION_COLUMNS = ("baseRotation", "rotation")
+# 2026-10-19: BeamNG 0.40 lets a trigger row place its box at a vehicle-space
+# point instead, from its trailing options -- events.lua processTriggers passes
+# each of these through jbeamUtils.getPosAfterNodeRotateOffsetMove to
+# setBaseTranslationGlobal*, overriding the frame-relative baseTranslation. 103
+# stock rows across 38 vehicles do (the Ardente and Vivace sunvisors among
+# them, whose refs are roof nodes). The row-level nodeOffset/nodeMove the engine
+# adds on top is not modelled, exactly as for a prop's baseTranslationGlobal.
+_TRIGGER_GLOBAL_TRANSLATION_KEYS = (
+    "baseTranslationGlobal",
+    "baseTranslationGlobalElastic",
+    "baseTranslationGlobalRigid",
+)
 _BARE_VECTOR_RE = re.compile(
     rf'\{{\s*"x"\s*:\s*(?P<x>{NUMBER_RE})\s*,'
     rf'\s*"y"\s*:\s*(?P<y>{NUMBER_RE})\s*,'
@@ -1945,13 +1988,77 @@ def _trigger_row_shape(
     return (value or "box").strip().lower()
 
 
+def _trigger_row_global_anchor(row: str) -> tuple[str, Vec3] | None:
+    """The vehicle-space anchor a 0.40 trigger row states outright, if any."""
+    for key in _TRIGGER_GLOBAL_TRANSLATION_KEYS:
+        values = vector_from_row(row, key)
+        if values is not None:
+            return key, values
+    return None
+
+
+def trigger_sections_as_instance(
+    part_body: str,
+    variables: dict[str, object] | None,
+    inherited_options: Iterable[str] = (),
+) -> str:
+    """A part's trigger sections as one selected instance of it reads them.
+
+    2026-10-19: BeamNG 0.40's occupant_generic is mounted once per seat and
+    names its enter-seat box and its ref nodes from that seat's ``$seatID``
+    ("$='enterSeat_'..$seatID"), so read raw it names no node at all. And the
+    box's baseTranslationGlobal is occupant-local: events.lua _globalBaseTranslation
+    passes it through jbeamUtils.getPosAfterNodeRotateOffsetMove, which applies
+    the seat slot's nodeMove/nodeRotate1. Both are resolved here, for the
+    preview and the Triggers table only -- the build rewrites the raw text,
+    which must not have a variable's value baked into it. A part whose rows
+    use neither comes back unchanged.
+    """
+    options = tuple(inherited_options)
+    out = part_body
+    for section in TRIGGER_SECTIONS:
+        array_text = transform_helpers.extract_named_array(out, section)
+        if not array_text:
+            continue
+
+        def resolve(text: str) -> str:
+            if '"$' in text:
+                text = resolve_jbeam_row_strings(text, variables)
+
+            def place(row: str) -> str:
+                stated = _trigger_row_global_anchor(row)
+                if stated is None:
+                    return row
+                key, anchor = stated
+                placed = pos_after_node_transforms(row, anchor, options, variables)
+                if max(abs(a - b) for a, b in zip(placed, anchor)) < 1e-12:
+                    return row
+                match = vector_pattern(key).search(row)
+                if match is None:
+                    return row
+                return row[:match.start()] + format_inline_vector(key, placed) + row[match.end():]
+
+            return _rewrite_top_level_rows(text, place)
+
+        out = transform_helpers.replace_array_region(out, section, resolve)
+    return out
+
+
 def _trigger_row_centre(
     row: str,
     spans: list[tuple[int, int]],
     index_of: dict[str, int],
     authored_frame: tuple[Vec3, Vec3, Vec3, Vec3],
 ) -> Vec3 | None:
-    """Where this row's box sits in vehicle space as authored."""
+    """Where this row's box sits in vehicle space as authored.
+
+    A global anchor is still the corner a box grows from (the Ardente sunvisor
+    pair comes out symmetric to the millimetre read that way), so callers treat
+    it exactly as they treat the frame-relative one.
+    """
+    stated = _trigger_row_global_anchor(row)
+    if stated is not None:
+        return stated[1]
     base_column = index_of.get("baseTranslation")
     if base_column is None or base_column >= len(spans):
         base_column = index_of.get("translation")
@@ -2132,8 +2239,22 @@ def _mirror_trigger_row(
                 edits.append((start, end, updated))
 
     # Exactly one column carries the frame origin -- the one that positions the
-    # box. Everything stacked on top of it is a free vector.
-    carries_origin = True
+    # box. Everything stacked on top of it is a free vector. A global anchor
+    # takes that role from the columns, and moves through world space alone.
+    stated = _trigger_row_global_anchor(row)
+    if stated is not None:
+        key, anchor = stated
+        match = vector_pattern(key).search(row)
+        if match is None:
+            return row, f"{key} is not a literal vector"
+        edits.append((
+            match.start(),
+            match.end(),
+            format_inline_vector(
+                key, _owner_transform_point(anchor, owner_action, owner_delta, owner_matrix)
+            ),
+        ))
+    carries_origin = stated is None
     for column in _TRIGGER_TRANSLATION_COLUMNS:
         position = index_of.get(column)
         if position is None or position >= len(spans):
@@ -2431,6 +2552,31 @@ def twinned_trigger_ids(trigger_ids) -> set[str]:
         for trigger_id in known
         if (swapped := mirror_lateral_node_id(trigger_id)) != trigger_id and swapped in known
     }
+
+
+_TRIGGER_MESH_OPTION_RE = re.compile(r'("mesh"\s*:\s*)(\[[^\]]*\]|"(?:[^"\\]|\\.)*")')
+
+
+def rewrite_trigger_meshes(array_text: str, mesh_map: dict[str, str]) -> str:
+    """Point each trigger's highlight at the mesh the cloned part now draws.
+
+    2026-10-19: BeamNG 0.40 triggers name the meshes they highlight in their
+    trailing options -- events.lua processTriggers reads ``mesh`` as a string
+    or a list and calls setHighlightMeshes with it. A cloned part draws the
+    renamed ``_xp_rhd`` copy, so the stock name would light up nothing.
+    """
+    if not mesh_map:
+        return array_text
+
+    def rename(match: re.Match[str]) -> str:
+        names = re.sub(
+            r'"((?:[^"\\]|\\.)*)"',
+            lambda name: f'"{mesh_map.get(name.group(1), name.group(1))}"',
+            match.group(2),
+        )
+        return match.group(1) + names
+
+    return _TRIGGER_MESH_OPTION_RE.sub(rename, array_text)
 
 
 def rewrite_triggers(
@@ -3168,6 +3314,148 @@ def apply_light_pattern_to_bulb_slots(
     return _rewrite_top_level_rows(array_text, rewrite_row)
 
 
+# 2026-10-19: BeamNG 0.40 seats a driver by a slot variable. Every seat slot
+# fills a shared vehicles/common/passengers/occupant_generic part, whose
+# occupantSlots row reads ``$isDriver`` ("LHD"/"RHD") for its permission mode,
+# its driverSide and the occupant camera's rightHandCamera; with none set,
+# seatOccupants.lua getDriverSeatId falls back to the "FL" seat. Stock declares
+# it three ways, and a hand conversion moves it to the other side in each:
+#
+# - on the slot that MOUNTS a seat, in a parent part (106 of the 118 stock
+#   declarations; the Ardente's dashboards hand ardente_seat_FL
+#   {"variables":{"$isDriver":"LHD"}}) -- moved to that slot's lateral twin;
+# - on an occupant slot of a front-seat or bench part holding both occupants
+#   (atv, bluebuck, burnside, md_series) -- moved to the twin occupant slot in
+#   the same part, which is every case stock has;
+# - as a per-side variable a parent hands down, which the seats read by name
+#   (miramar's interiors pass {"$isDriver_FL":"LHD"} to its front seats, whose
+#   slots read "$= $isDriver_FL or nil") -- renamed to the other side.
+_DRIVER_VARIABLE_RE = re.compile(r'"\$isDriver"\s*:\s*"(LHD|RHD)"')
+_DRIVER_VARIABLE_ENTRY_RE = re.compile(r'"\$isDriver"\s*:\s*"(?:LHD|RHD)"\s*,?\s*')
+_SIDED_DRIVER_VARIABLE_RE = re.compile(r'"(\$isDriver_[A-Za-z]+)"\s*:\s*"(LHD|RHD)"')
+
+
+def _is_occupant_slot_row(row: str) -> bool:
+    spans = _row_element_spans(row)
+    return len(spans) > 1 and '"seat_occupant"' in row[spans[1][0]:spans[1][1]]
+
+
+def part_has_handed_driver_slot(part_body: str) -> bool:
+    """Whether a conversion to either hand would move this part's driver seat."""
+    for section in ("slots2", "slots"):
+        array_text = transform_helpers.extract_named_array(part_body, section)
+        if not array_text or "$isDriver" not in array_text:
+            continue
+        for hand in (HAND_RHD, HAND_LHD):
+            if rewrite_driver_seat_slots(array_text, hand) != array_text:
+                return True
+    return False
+
+
+def _slot_row_name(row: str) -> str | None:
+    spans = _row_element_spans(row)
+    return _row_string_value(row[spans[0][0]:spans[0][1]]) if spans else None
+
+
+def rewrite_driver_seat_slots(array_text: str, target_hand: str) -> str:
+    """Hand the driver's seat to the target side of the car.
+
+    A slot named the driver's for the other hand gives its ``$isDriver`` to its
+    lateral twin in the same section (ardente_seat_FL -> ardente_seat_FR,
+    seat_occupant_FL -> seat_occupant_FR). A mount slot with no twin keeps the
+    seat and just takes the new hand; an occupant slot with no twin is left
+    alone, since handing the right hand to a left occupant would put the
+    driver's camera on the wrong side of his own head. Descriptions swap only
+    where they name the role ("Driver Seat"/"Passenger Seat"): 31 stock pairs
+    label the slots by side instead, and those must keep their labels. A
+    per-side variable is renamed to the other side where it stands. Expressions
+    are left alone: only a literal hand is a claim about a side.
+    """
+    hand = "RHD" if target_hand == HAND_RHD else "LHD"
+    rows = _row_spans(array_text)
+    if not rows:
+        return array_text
+    header_row = array_text[rows[0][0]:rows[0][1]]
+    header = [_row_string_value(header_row[s:e]) for s, e in _row_element_spans(header_row)]
+    description_index = header.index("description") if "description" in header else None
+    names: dict[str, str] = {}
+    for start, end in rows[1:]:
+        row = array_text[start:end]
+        name = _slot_row_name(row)
+        if name:
+            names[name] = row
+    moves: dict[str, str | None] = {}
+    for name, row in names.items():
+        match = _DRIVER_VARIABLE_RE.search(row)
+        if match is None or match.group(1) == hand:
+            continue
+        twin = mirror_lateral_node_id(name)
+        twin = twin if twin != name and twin in names else None
+        if twin is None and _is_occupant_slot_row(row):
+            continue
+        moves[name] = twin
+    receivers = {twin: name for name, twin in moves.items() if twin is not None}
+
+    def description(row: str) -> str | None:
+        spans = _row_element_spans(row)
+        if description_index is None or description_index >= len(spans):
+            return None
+        start, end = spans[description_index]
+        return _row_string_value(row[start:end])
+
+    def with_description(row: str, text: str | None) -> str:
+        spans = _row_element_spans(row)
+        if text is None or description_index is None or description_index >= len(spans):
+            return row
+        start, end = spans[description_index]
+        return f'{row[:start]}"{text}"{row[end:]}'
+
+    def swaps_labels(driver_row: str) -> bool:
+        return "driver" in (description(driver_row) or "").lower()
+
+    def side_swapped(row: str) -> str:
+        def rename(match: re.Match[str]) -> str:
+            if match.group(2) == hand:
+                return match.group(0)
+            return f'"{mirror_lateral_node_id(match.group(1))}":"{hand}"'
+
+        return _SIDED_DRIVER_VARIABLE_RE.sub(rename, row)
+
+    def rewrite_row(row: str) -> str:
+        name = _slot_row_name(row)
+        if name in moves:
+            twin = moves[name]
+            if twin is None:
+                return side_swapped(_DRIVER_VARIABLE_RE.sub(f'"$isDriver":"{hand}"', row, count=1))
+            source = row
+            row = _DRIVER_VARIABLE_ENTRY_RE.sub("", row, count=1)
+            row = re.sub(r",(\s*\})", r"\1", row)
+            if swaps_labels(source):
+                row = with_description(row, description(names[twin]))
+            return side_swapped(row)
+        if name in receivers:
+            source = names[receivers[name]]
+            if swaps_labels(source):
+                row = with_description(row, description(source))
+            entry = f'"$isDriver":"{hand}"'
+            opening = re.search(r'"variables"\s*:\s*\{', row)
+            if opening is not None:
+                closes = row[opening.end():].lstrip().startswith("}")
+                return side_swapped(f"{row[:opening.end()]}{entry}{'' if closes else ', '}{row[opening.end():]}")
+            spans = _row_element_spans(row)
+            last = spans[-1] if spans else None
+            if last is not None and row[last[0]:last[1]].lstrip().startswith("{"):
+                brace = row.index("{", last[0])
+                empty = row[brace + 1:last[1]].strip() == "}"
+                variables = '"variables":{' + entry + '}'
+                return side_swapped(f"{row[:brace + 1]}{variables}{'' if empty else ', '}{row[brace + 1:]}")
+            close = row.rfind("]")
+            return side_swapped(f'{row[:close].rstrip()}, {{"variables":{{{entry}}}}}{row[close:]}')
+        return side_swapped(row)
+
+    return _rewrite_top_level_rows(array_text, rewrite_row)
+
+
 # A turn-signal repeater is not authored in the part that carries it. The lamp
 # is a shared bulb part -- vehicles/common/lightEmitters/incandescentBulbs.jbeam
 # -- holding one SPOTLIGHT prop whose every field is a jbeam variable, and the
@@ -3470,24 +3758,29 @@ def clone_part_for_target(
         out = transform_helpers.replace_array_region(
             out,
             trigger_section,
-            lambda text: rewrite_triggers(
-                text,
-                trigger_node_positions,
-                node_mirror_map,
-                owners,
-                frame_twins,
-                trigger_follows,
+            lambda text: rewrite_trigger_meshes(
+                rewrite_triggers(
+                    text,
+                    trigger_node_positions,
+                    node_mirror_map,
+                    owners,
+                    frame_twins,
+                    trigger_follows,
+                ),
+                mesh_map,
             ),
         )
     out = transform_helpers.replace_array_region(
         out,
         "slots",
-        lambda text: rewrite_child_slot_defaults(text, child_part_map or {}, 1),
+        lambda text: rewrite_driver_seat_slots(
+            rewrite_child_slot_defaults(text, child_part_map or {}, 1), target_hand
+        ),
     )
     out = transform_helpers.replace_array_region(
         out,
         "slots2",
-        lambda text: apply_light_pattern_to_bulb_slots(
+        lambda text: rewrite_driver_seat_slots(apply_light_pattern_to_bulb_slots(
             rewrite_light_slot_placements(
                 rewrite_child_slot_defaults(
                     text,
@@ -3499,7 +3792,7 @@ def clone_part_for_target(
             ),
             target_hand,
             light_pattern_slot_types,
-        ),
+        ), target_hand),
     )
     out = rewrite_light_pattern_for_target(out, target_hand)
     out = re.sub(
@@ -3510,4 +3803,4 @@ def clone_part_for_target(
     )
     return out
 
-__all__ = ['twinned_trigger_ids', 'trigger_placement_frame', 'trigger_sphere_mesh', 'trigger_shape_mesh', 'trigger_box_centre', 'trigger_box_extents', 'trigger_box_size_vector', '_trigger_row_shape', '_trigger_row_vector', '_trigger_row_size', 'trigger_box_axes', 'trigger_box_corners', 'TRIGGER_BOX_TRIANGLES', '_trigger_row_centre', 'iter_trigger_rows', 'target_hand_for', 'suffix_for_hand', 'signed_delta_for_target', 'generated_mesh_name', 'generated_part_name', 'generated_variant_part_name', 'generated_dae_output_path', 'source_object_position', 'target_object_position', 'mirrored_object_position', 'format_inline_vector', 'vector_pattern', 'replace_inline_vector', 'insert_inline_vector_near_key', 'replace_or_append_inline_vector', 'transform_flexbody_row', 'flexbody_row_can_carry_transform', 'rewrite_flexbody_meshes_with_transforms', 'replace_or_append_prop_translation_global', 'replace_or_append_prop_rotation_global', 'rewrite_flexbody_meshes', 'rewrite_prop_meshes_with_globals', 'mirror_row_mesh', 'mirror_row_node_ids', 'rewrite_mirror_rows', 'swap_token_pair', 'mirror_lateral_node_id', 'build_node_mirror_map', 'mirror_camera_reference', 'rewrite_internal_camera_line', 'CAMERA_HAND_FLAG_RE', 'CAMERA_DRIVER_ROW_RE', 'rewrite_internal_cameras', 'part_has_transformable_internal_camera', 'rewrite_child_slot_defaults', 'rewrite_light_pattern_for_target', 'slot_row_part_candidates', 'part_needs_light_pattern', 'apply_light_pattern_to_bulb_slots', 'LIGHT_PLACEMENT_KEYS', 'light_slot_placements', 'mirrored_light_placement', 'deform_group_flexbody_meshes', 'rewrite_light_slot_placements', 'clone_part_for_target', 'TRIGGER_SECTIONS', 'trigger_frame', 'mirror_trigger_offset', 'mirror_trigger_vector', 'local_to_world', 'world_to_local', 'trigger_column_names', 'rewrite_triggers', 'triggers_needing_manual_review', 'part_has_relocatable_trigger', 'hydro_driven_nodes', 'frame_axis_anchors', 'generate_trigger_frame_twins', 'note_trigger_frames_in_part', 'build_lateral_name_map', 'relocated_reference', 'mirror_quoted_references', 'mirror_node_rows', 'mirror_flexbody_group_lists', 'relocate_slot_rows', 'relocate_part_for_slot']
+__all__ = ['twinned_trigger_ids', 'trigger_placement_frame', 'trigger_sphere_mesh', 'trigger_shape_mesh', 'trigger_box_centre', 'trigger_box_extents', 'trigger_box_size_vector', '_trigger_row_shape', '_trigger_row_vector', '_trigger_row_size', 'trigger_box_axes', 'trigger_box_corners', 'TRIGGER_BOX_TRIANGLES', '_trigger_row_centre', 'trigger_sections_as_instance', 'iter_trigger_rows', 'target_hand_for', 'suffix_for_hand', 'signed_delta_for_target', 'generated_mesh_name', 'generated_part_name', 'generated_variant_part_name', 'generated_dae_output_path', 'source_object_position', 'target_object_position', 'mirrored_object_position', 'format_inline_vector', 'vector_pattern', 'replace_inline_vector', 'insert_inline_vector_near_key', 'replace_or_append_inline_vector', 'transform_flexbody_row', 'flexbody_row_can_carry_transform', 'rewrite_flexbody_meshes_with_transforms', 'replace_or_append_prop_translation_global', 'replace_or_append_prop_rotation_global', 'rewrite_flexbody_meshes', 'rewrite_prop_meshes_with_globals', 'mirror_row_mesh', 'mirror_row_node_ids', 'rewrite_mirror_rows', 'swap_token_pair', 'mirror_lateral_node_id', 'build_node_mirror_map', 'mirror_camera_reference', 'rewrite_internal_camera_line', 'CAMERA_HAND_FLAG_RE', 'CAMERA_DRIVER_ROW_RE', 'rewrite_internal_cameras', 'part_has_transformable_internal_camera', 'rewrite_child_slot_defaults', 'rewrite_light_pattern_for_target', 'slot_row_part_candidates', 'part_needs_light_pattern', 'apply_light_pattern_to_bulb_slots', '_is_occupant_slot_row', 'part_has_handed_driver_slot', 'rewrite_driver_seat_slots', 'LIGHT_PLACEMENT_KEYS', 'light_slot_placements', 'mirrored_light_placement', 'deform_group_flexbody_meshes', 'rewrite_light_slot_placements', 'clone_part_for_target', 'TRIGGER_SECTIONS', 'trigger_frame', 'mirror_trigger_offset', 'mirror_trigger_vector', 'local_to_world', 'world_to_local', 'trigger_column_names', 'rewrite_triggers', 'rewrite_trigger_meshes', 'triggers_needing_manual_review', 'part_has_relocatable_trigger', 'hydro_driven_nodes', 'frame_axis_anchors', 'generate_trigger_frame_twins', 'note_trigger_frames_in_part', 'build_lateral_name_map', 'relocated_reference', 'mirror_quoted_references', 'mirror_node_rows', 'mirror_flexbody_group_lists', 'relocate_slot_rows', 'relocate_part_for_slot']

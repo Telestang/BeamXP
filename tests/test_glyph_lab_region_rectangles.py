@@ -9,6 +9,7 @@ import numpy as np
 from glyph_lab.region_rectangles import (
     fit_region_rectangles,
     longest_straight_hull_chain_axis,
+    region_rectangle_corners,
 )
 from glyph_lab.regions import Region
 
@@ -47,3 +48,34 @@ class RegionRectangleTests(unittest.TestCase):
         found = fit_region_rectangles([source], 8.0, 1.25)
 
         self.assertEqual(found, [source])
+
+    def test_level_legend_with_a_stray_terminal_snaps_to_the_image_axis(self) -> None:
+        # 2026-10-19: the Ardente ARDENTE relief. A level band whose hull chain
+        # runs corner to corner over one low terminal pixel, so the chord leans.
+        mask = np.zeros((18, 140), dtype=bool)
+        mask[2:12, 2:136] = True
+        mask[12:16, 135] = True
+        source = Region((0, 0, 140, 18), mask, 3)
+
+        corners = region_rectangle_corners(source, 8.0, 1.25)
+
+        self.assertIsNotNone(corners)
+        edges = np.roll(corners, -1, axis=0) - corners
+        for edge in edges:
+            self.assertTrue(abs(edge[0]) < 1e-9 or abs(edge[1]) < 1e-9, edge)
+
+    def test_genuinely_slanted_legend_keeps_its_baseline(self) -> None:
+        angle = np.deg2rad(6.0)
+        rows, columns = np.mgrid[0:40, 0:160]
+        u = columns * np.cos(angle) + rows * np.sin(angle)
+        v = -columns * np.sin(angle) + rows * np.cos(angle)
+        mask = (u >= 10) & (u <= 140) & (v >= 4) & (v <= 14)
+        source = Region((0, 0, 160, 40), mask, 3)
+
+        corners = region_rectangle_corners(source, 8.0, 1.25)
+
+        self.assertIsNotNone(corners)
+        edges = np.roll(corners, -1, axis=0) - corners
+        long_edge = edges[int(np.argmax(np.linalg.norm(edges, axis=1)))]
+        lean = np.degrees(np.arctan2(abs(long_edge[1]), abs(long_edge[0])))
+        self.assertAlmostEqual(lean, 6.0, delta=1.0)

@@ -623,6 +623,59 @@ def selected_mesh_transform_instances_for_config(
     )
 
 
+def _reused_prop_instances(
+    context: VehicleContext,
+    selected: dict[str, object],
+) -> list[MeshTransformInstance]:
+    """Placements of a prop mesh that more than one part instance mounts.
+
+    2026-10-19: BeamNG 0.40 fills every seat with a copy of the shared
+    occupant_generic part, whose head is a prop: four ``character_head``
+    placements in a four-seat car, one per ``seat_occupant_*`` slot. The
+    preview already draws each as ``mesh@@slot_path``, so without a row per
+    placement here a click on a head named nothing in the mesh table. A prop
+    mounted once keeps its single row, exactly as before.
+    """
+    node_positions = selected_node_positions_for_parts(
+        selected, context.jbeam_texts, context.part_body_index
+    )
+    found: list[MeshTransformInstance] = []
+    for part_instance in selected_part_instances(selected):
+        part_id = str(part_instance.get("part_id") or "")
+        props = part_named_array_for_context(context, part_id, "props") if part_id else None
+        if not props:
+            continue
+        inherited_options = part_instance_options(part_instance)
+        variables = part_instance_variable_scope(selected, part_instance)
+        for raw_row in iter_active_top_level_rows(props):
+            row = resolve_jbeam_row_strings(raw_row, variables)
+            mesh = prop_row_mesh(row)
+            if not mesh or mesh not in context.objects:
+                continue
+            if not prop_row_nodes_present(row, node_positions):
+                continue
+            position = prop_row_pivot_position(
+                row, node_positions, context.mesh_pivots.get(mesh), inherited_options, variables
+            )
+            if position is None or is_far_placement(position):
+                continue
+            slot_path = str(part_instance.get("slot_path") or "")
+            found.append(
+                MeshTransformInstance(
+                    instance_id=mesh_instance_ref(mesh, slot_path),
+                    mesh_id=mesh,
+                    part_id=part_id,
+                    slot_id=str(part_instance.get("slot_id") or ""),
+                    slot_path=slot_path,
+                    position=position,
+                )
+            )
+    paths: dict[str, set[str]] = {}
+    for instance in found:
+        paths.setdefault(instance.mesh_id, set()).add(instance.slot_path)
+    return [instance for instance in found if len(paths[instance.mesh_id]) > 1]
+
+
 def selected_mesh_transform_instances_for_selection(
     context: VehicleContext,
     selected: dict[str, object],
@@ -672,6 +725,7 @@ def selected_mesh_transform_instances_for_selection(
                     matrices=(tuple(tuple(line) for line in matrix),),
                 )
             )
+    instances.extend(_reused_prop_instances(context, selected))
 
     counts: dict[str, int] = {}
     for instance in instances:

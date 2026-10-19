@@ -1293,6 +1293,10 @@ def _generated_clone_excluded(
     """
     if part_has_transformable_internal_camera(part_body, node_mirror_map):
         return False
+    # 2026-10-19: so is a part that names its driver's seat slot (``$isDriver``,
+    # BeamNG 0.40): only a clone can hand that variable to the other seat slot.
+    if part_has_handed_driver_slot(part_body):
+        return False
     tokens = [source_part_id.lower()]
     tokens.extend(slot_type.lower() for slot_type in transform_helpers.extract_part_slot_types(part_body))
     return any("seat" in token for token in tokens)
@@ -1640,6 +1644,7 @@ def _part_needs_generated_clone(
         any(mesh in object_modes for mesh in part_meshes)
         or part_has_transformable_internal_camera(part_body, node_mirror_map)
         or _part_has_handed_light_slots(part_body, pattern_slot_types)
+        or part_has_handed_driver_slot(part_body)
         or part_has_relocatable_trigger(
             part_body, node_positions or {}, owners, trigger_follows
         )
@@ -1654,6 +1659,7 @@ def _part_needs_generated_ancestors(
     return (
         part_has_transformable_internal_camera(part_body, node_mirror_map)
         or _part_has_handed_light_slots(part_body, pattern_slot_types)
+        or part_has_handed_driver_slot(part_body)
     )
 
 
@@ -3063,6 +3069,35 @@ def full_vehicle_preview_payload(
     }
 
 
+def trigger_part_views(
+    context: VehicleContext,
+    selected: dict[str, object],
+) -> list[tuple[str, str]]:
+    """(part id, its trigger sections as the instance reads them) per selected instance.
+
+    2026-10-19: one row per INSTANCE rather than per part id: a part mounted
+    once per seat -- BeamNG 0.40's occupants -- holds a different trigger for
+    every seat. Identical views of one part collapse, so a part mounted once,
+    or with nothing per-instance about its triggers, reads exactly as before.
+    """
+    views: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for instance in selected_part_instances(selected):
+        part_id = str(instance.get("part_id") or "")
+        found = part_body_for_context(context, part_id) if part_id else None
+        if found is None or not any(f'"{section}"' in found[0] for section in TRIGGER_SECTIONS):
+            continue
+        view = trigger_sections_as_instance(
+            found[0],
+            part_instance_variable_scope(selected, instance),
+            part_instance_options(instance),
+        )
+        if (part_id, view) not in seen:
+            seen.add((part_id, view))
+            views.append((part_id, view))
+    return views
+
+
 def converted_trigger_corners(
     corners: list[tuple[float, float, float]],
     action: str,
@@ -3124,11 +3159,7 @@ def preview_trigger_boxes(
     }
     boxes: list[dict[str, object]] = []
     seen: set[tuple] = set()
-    for part_id in sorted({str(part) for part in selected.get("parts", ())}):
-        found = part_body_for_context(context, part_id)
-        if found is None:
-            continue
-        part_body = found[0]
+    for part_id, part_body in trigger_part_views(context, selected):
         twinned = twinned_trigger_ids(
             entry[0] for entry in iter_trigger_rows(part_body)
         )
@@ -3194,4 +3225,4 @@ def preview_trigger_boxes(
     boxes.sort(key=lambda box: (str(box["id"]), tuple(box["at"])))
     return boxes
 
-__all__ = ['converted_trigger_corners', 'preview_trigger_boxes', 'authored_trigger_placements', 'authored_trigger_positions', 'trigger_modes_for_part', 'trigger_owners_for_config', 'trigger_owners_for_part', 'generate_daes', 'variant_output_name', 'original_plate_output_name', 'append_hand_label', 'generated_info_display_name', 'generated_info_description', 'apply_hand_authored_group', 'relocated_part_name', 'write_converted_config', 'write_generated_jbeam_and_configs', 'write_original_plate_configs', 'variant_target_hand', 'output_config_sources', 'load_beamng_json_file', 'prop_row_world_matrix', 'preview_node_names', 'extract_preview_dae', 'output_vehicle_preview_payload', '_changed_selected_slot_paths', 'full_vehicle_preview_payload', 'mirror_plane_sources_for_meshes', 'swapped_beam_options', 'rewrite_beam_options', 'swapped_light_slot_placements', 'light_pattern_bulb_slot_types']
+__all__ = ['trigger_part_views', 'converted_trigger_corners', 'preview_trigger_boxes', 'authored_trigger_placements', 'authored_trigger_positions', 'trigger_modes_for_part', 'trigger_owners_for_config', 'trigger_owners_for_part', 'generate_daes', 'variant_output_name', 'original_plate_output_name', 'append_hand_label', 'generated_info_display_name', 'generated_info_description', 'apply_hand_authored_group', 'relocated_part_name', 'write_converted_config', 'write_generated_jbeam_and_configs', 'write_original_plate_configs', 'variant_target_hand', 'output_config_sources', 'load_beamng_json_file', 'prop_row_world_matrix', 'preview_node_names', 'extract_preview_dae', 'output_vehicle_preview_payload', '_changed_selected_slot_paths', 'full_vehicle_preview_payload', 'mirror_plane_sources_for_meshes', 'swapped_beam_options', 'rewrite_beam_options', 'swapped_light_slot_placements', 'light_pattern_bulb_slot_types']

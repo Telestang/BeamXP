@@ -4053,6 +4053,16 @@ def _subset_geometry(
         if attributes.get("semantic") == "NORMAL"
         and attributes.get("source", "").startswith("#")
     }
+    # 2026-09-20: stitched rigid placements are baked too; bundled normals
+    # and tangent frames must follow the same placement as their positions.
+    attribute_inputs = [attributes for primitive in raw.primitives for attributes in primitive.input_attributes]
+    attribute_inputs.extend(dict(item.attrib) for vertices in vertices_elements.values()
+                            for item in vertices.findall(qname(namespace, "input")))
+    normal_source_ids.update(item["source"][1:] for item in attribute_inputs
+                             if item.get("semantic") == "NORMAL" and item.get("source", "").startswith("#"))
+    tangent_source_ids = {item["source"][1:] for item in attribute_inputs
+                          if item.get("semantic") in {"TANGENT", "BINORMAL", "TEXTANGENT", "TEXBINORMAL"}
+                          and item.get("source", "").startswith("#")}
 
     # Collect the source indices actually used by the selected triangles. VERTEX
     # indices address a <vertices> element, whose child inputs share that index.
@@ -4113,6 +4123,10 @@ def _subset_geometry(
                 normal_transform,
                 point=False,
                 normalise=True,
+            )
+        if position_transform is not None and source_id in tangent_source_ids:
+            _transform_compact_source_xyz(
+                compact_source, namespace, position_transform[:3, :3], point=False, normalise=True,
             )
         compact_sources.append(compact_source)
 
@@ -4967,6 +4981,7 @@ def export_transformed_part_dae(
     blender_base_colour: Path | None = None,
     blender_base_colours: dict[str, Path] | None = None,
     runtime_display_uv_flip_materials: set[str] | None = None,
+    stitch_boundaries: bool = True,
 ) -> dict[str, object]:
     """Export only the selected part, already converted to its opposite hand.
 
@@ -4974,9 +4989,9 @@ def export_transformed_part_dae(
     by baking the reflection into their positions and normal vectors, with reversed
     triangle winding. The carrier node itself retains a positive determinant so
     Blender does not need to interpret custom normals under a negative object scale.
-    Each perimeter-symmetric candidate remains an independent mesh and receives
-    the equivalent proper rotation+translation G*L, where L is reflection in the
-    candidate's own symmetry plane. No stitching or node snapping is performed.
+    2026-09-20: candidates retain their proper G*L placement. Shared cut rims
+    receive matching subdivisions and the husk rim follows the rigid perimeter.
+    Piece containers retain their material roles until production grouping.
     """
     source_root = loaded.tree.getroot()
     namespace = loaded.namespace
@@ -5054,6 +5069,11 @@ def export_transformed_part_dae(
     source_value_cache: dict[int, tuple[np.ndarray, int, int]] = {}
     base_node_name = result.part.node_name or result.part.node_id or "beamxp_part"
 
+    from mesh_segmentation_transform.stitch_collada import apply_stitches
+    from mesh_segmentation_transform.surgery_stitching import StitchPlan, plan_stitches
+
+    stitching = plan_stitches(result) if stitch_boundaries else StitchPlan()
+
     mirror_world = _global_x_reflection()
     # Bake the world-X reflection into carrier-local geometry. Keeping the original
     # positive-determinant part matrix avoids Blender's inconsistent custom-normal
@@ -5092,6 +5112,10 @@ def export_transformed_part_dae(
             normal_transform=carrier_normal_transform,
             source_value_cache=source_value_cache,
         )
+        triangle_count = apply_stitches(
+            geometry, namespace, selected, stitching.patches, -1, instance_index,
+            carrier_matrix, loaded.unit_scale, True,
+        )
         uv_flip = _flip_material_texcoord_islands(
             geometry,
             namespace,
@@ -5121,6 +5145,13 @@ def export_transformed_part_dae(
             loaded.unit_scale,
         )
         node_matrix = proper_transform @ result.part.matrix
+        # 2026-09-20: stitched pieces share the carrier's coordinate frame so
+        # their common rim serializes identically. The rigid placement is baked
+        # into geometry; the role/name still drives material correction policy.
+        bake_rigid = candidate_id in stitching.stitched_candidates
+        candidate_local_transform = np.linalg.inv(part_matrix) @ proper_transform @ part_matrix
+        if bake_rigid:
+            node_matrix = part_matrix.copy()
         node_id = _unique_id(f"{base_node_name}__beamxp_rigid_{candidate_id:03d}", used_ids)  # type: ignore[arg-type]
         node = _new_preview_node(namespace, node_id, node_id, node_matrix)
         instance_geometry_ids: list[str] = []
@@ -5142,7 +5173,13 @@ def export_transformed_part_dae(
                 namespace,
                 used_ids,
                 reverse_winding=False,
+                position_transform=candidate_local_transform if bake_rigid else None,
+                normal_transform=np.linalg.inv(candidate_local_transform[:3, :3]).T if bake_rigid else None,
                 source_value_cache=source_value_cache,
+            )
+            stitched_triangle_count = apply_stitches(
+                geometry, namespace, primitive_selection, stitching.patches, candidate_id,
+                instance_index, node_matrix, loaded.unit_scale, False,
             )
             # No UV flip here.  The flip exists to undo a reflection the
             # carrier applies to a live display's texture coordinates, and a
@@ -5156,7 +5193,7 @@ def export_transformed_part_dae(
             generated_geometries.append(geometry)
             generated_geometry_ids.append(geometry_id)
             instance_geometry_ids.append(geometry_id)
-            triangle_count += sum(len(indices) for indices in primitive_selection.values())
+            triangle_count += stitched_triangle_count
             instance_geometry = copy.deepcopy(original_instance)
             instance_geometry.set("url", f"#{geometry_id}")
             node.append(instance_geometry)
@@ -5182,6 +5219,7 @@ def export_transformed_part_dae(
                 "rigid_translation_world_metres": [float(value) for value in translation_metres],
                 "rigid_rotation_matrix_world": rotation.tolist(),
                 "node_matrix_dae_units": node_matrix.tolist(),
+                "rigid_transform_baked": bake_rigid,
             }
         )
 
@@ -5214,7 +5252,8 @@ def export_transformed_part_dae(
     return {
         "output_dae": str(output_path),
         "selected_node": result.part.node_id or result.part.node_name,
-        "scope": "selected part only; meshes remain separate; no stitching",
+        "scope": "selected part only; cut boundaries stitched before production grouping" if stitch_boundaries else "selected part only; unstitched diagnostic export",
+        "stitching": {"enabled": stitch_boundaries, "candidates": stitching.report},
         "global_mirror_plane": "world X = 0",
         "carrier": {
             "node_id": carrier_id if residual_triangle_count else None,
