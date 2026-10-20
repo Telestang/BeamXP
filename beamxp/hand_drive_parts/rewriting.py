@@ -2013,6 +2013,12 @@ def trigger_sections_as_instance(
     preview and the Triggers table only -- the build rewrites the raw text,
     which must not have a variable's value baked into it. A part whose rows
     use neither comes back unchanged.
+
+    2026-10-20: rows the engine disables for this instance are cut out of the
+    view (drop_disabled_rows), so a switch the trim does not fit -- the
+    Percheron's PTO and diff-lock boxes, the pickup's lockers -- is neither
+    drawn nor listed. The build still rewrites every row: one part serves
+    every trim that selects it, and another trim may enable the box.
     """
     options = tuple(inherited_options)
     out = part_body
@@ -2022,6 +2028,7 @@ def trigger_sections_as_instance(
             continue
 
         def resolve(text: str) -> str:
+            text = drop_disabled_rows(text, variables)
             if '"$' in text:
                 text = resolve_jbeam_row_strings(text, variables)
 

@@ -332,7 +332,17 @@ def iter_active_top_level_rows(array_text: str) -> list[str]:
     slot resolution (commented-out slot rows must not select parts); the
     build path keeps iter_top_level_rows so commented text is preserved
     verbatim in rewritten jbeam."""
-    rows: list[str] = []
+    return [
+        array_text[start:end]
+        for start, end in _active_top_level_spans(array_text, modifiers=False)
+    ]
+
+
+def _active_top_level_spans(array_text: str, modifiers: bool) -> list[tuple[int, int]]:
+    """Spans of the uncommented top-level rows, and with ``modifiers`` of the
+    ``{...}`` option dicts between them too, each skipped whole rather than
+    scanned for rows."""
+    rows: list[tuple[int, int]] = []
     idx = 1 if array_text.startswith("[") else 0
     length = len(array_text)
     while idx < length:
@@ -355,7 +365,16 @@ def iter_active_top_level_rows(array_text: str) -> list[str]:
             except ValueError:
                 idx += 1
                 continue
-            rows.append(array_text[idx:end])
+            rows.append((idx, end))
+            idx = end
+            continue
+        if ch == "{" and modifiers:
+            try:
+                end = transform_helpers.find_matching(array_text, idx, "{", "}")
+            except ValueError:
+                idx += 1
+                continue
+            rows.append((idx, end))
             idx = end
             continue
         idx += 1
@@ -1058,15 +1077,109 @@ def resolve_jbeam_row_alternatives(
     return rows
 
 
+def _row_gate_options(text: str) -> dict[str, object]:
+    """The keys of an option dict that can disable a row."""
+    try:
+        parsed = parse_beamng_json(text, label="row options")
+    except Exception:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {key: parsed[key] for key in ("disable", "variables") if key in parsed}
+
+
+def _disable_is_true(value: object, variables: dict[str, object] | None) -> bool:
+    """Whether a row's ``disable`` value is exactly true for this instance.
+
+    An expression is only trusted when every name it reads is known: a
+    ``$components`` path the trim does not define is nil, as in the engine,
+    but any other variable BeamXP failed to resolve leaves the row standing
+    rather than letting nil decide it.
+    """
+    if isinstance(value, bool):
+        return value
+    if variables is None or not isinstance(value, str) or not value.strip().startswith("$"):
+        return False
+    for name in _EXPR_VAR_RE.findall(value):
+        if name not in variables and not name.startswith("$components."):
+            return False
+    return resolve_jbeam_value(value, variables) is True
+
+
 def iter_resolved_rows(
     array_text: str, variables: dict[str, object] | None = None,
 ) -> list[str]:
-    """Active rows of a section resolved for an instance, random names expanded."""
-    return [
-        resolved
-        for raw_row in iter_active_top_level_rows(array_text)
-        for resolved in resolve_jbeam_row_alternatives(raw_row, variables)
-    ]
+    """Active rows of a section resolved for an instance, random names expanded.
+
+    2026-10-20: rows the engine drops are dropped here too. tableSchema.lua
+    processJbeamTableRow merges a row's inline options over the modifier dicts
+    before it (tableMerge, shallow, so a later ``{"disable":false}`` resets
+    one) and skips the row when ``disable`` or ``variables.disable`` is exactly
+    true. The Percheron's PTO panels carry
+    ``"$= $components.enableHydraulicPump ~= true or ..."``, so on a truck
+    without the hydraulic pump they are not on the vehicle.
+    """
+    rows: list[str] = []
+    for start, end, enabled in _gated_row_spans(array_text, variables):
+        if enabled:
+            rows.extend(resolve_jbeam_row_alternatives(array_text[start:end], variables))
+    return rows
+
+
+def _gated_row_spans(
+    array_text: str, variables: dict[str, object] | None,
+) -> list[tuple[int, int, bool]]:
+    """Each active row's span, and whether the engine keeps it for this instance."""
+    rows: list[tuple[int, int, bool]] = []
+    modifier: dict[str, object] = {}
+    header_size: int | None = None
+    for start, end in _active_top_level_spans(array_text, modifiers=True):
+        entry = array_text[start:end]
+        if entry.startswith("{"):
+            if "disable" in entry or "variables" in entry:
+                modifier.update(_row_gate_options(entry))
+            continue
+        if header_size is None:
+            header_size = len(split_top_level_values(entry))
+            rows.append((start, end, True))
+            continue
+        enabled = True
+        if modifier or "disable" in entry:
+            options = dict(modifier)
+            if "disable" in entry or "variables" in entry:
+                # 2026-10-20: inline options are the first dict PAST the
+                # header's columns (tableSchema.lua: rk = ctx.headerSize1 ..),
+                # so a trigger's own {"x":..} vector cells are not read as them.
+                for value in split_top_level_values(entry)[header_size:]:
+                    if value.strip().startswith("{"):
+                        options.update(_row_gate_options(value.strip()))
+                        break
+            nested = options.get("variables")
+            enabled = not (
+                _disable_is_true(options.get("disable"), variables)
+                or (isinstance(nested, dict) and _disable_is_true(nested.get("disable"), variables))
+            )
+        rows.append((start, end, enabled))
+    return rows
+
+
+def drop_disabled_rows(array_text: str, variables: dict[str, object] | None) -> str:
+    """A section with the rows the engine disables for this instance cut out.
+
+    2026-10-20: for readers that walk a section's text rather than
+    iter_resolved_rows -- the trigger views, whose rows the Percheron gates
+    per switch ("$=$components.enableHydraulicPump~=true" on its PTO boxes).
+    Everything else, comments and modifier dicts included, is kept as written.
+    """
+    if "disable" not in array_text:
+        return array_text
+    out = array_text
+    for start, end, enabled in reversed(_gated_row_spans(array_text, variables)):
+        if enabled:
+            continue
+        comma = re.match(r"\s*,", out[end:])
+        out = out[:start] + out[end + (comma.end() if comma else 0):]
+    return out
 
 
 def evaluate_jbeam_expression(
@@ -1197,20 +1310,27 @@ def collect_components(
 
 def flatten_component_values(
     components: dict[str, object], variables: dict[str, float]
-) -> dict[str, float]:
-    """Flatten the components tree to ``$components.a.b.c -> number`` entries,
-    evaluating expression-valued leaves against ``variables``. Non-numeric,
-    unresolvable leaves are dropped (callers fall back to the approximation)."""
-    out: dict[str, float] = {}
+) -> dict[str, object]:
+    """Flatten the components tree to ``$components.a.b.c -> value`` entries,
+    evaluating expression-valued leaves against ``variables``. Unresolvable
+    expressions are dropped (callers fall back to the approximation).
+
+    2026-10-20: booleans and plain strings are kept. Row ``disable`` gates
+    read them -- the Percheron's hydraulic pump parts set
+    ``enableHydraulicPump: true`` and its beacons test ``cab.size == 'XL'``.
+    """
+    out: dict[str, object] = {}
 
     def walk(prefix: str, value: object) -> None:
         if isinstance(value, dict):
             for key, child in value.items():
                 walk(f"{prefix}.{key}", child)
         elif isinstance(value, bool):
-            return
+            out[prefix] = value
         elif isinstance(value, (int, float)):
             out[prefix] = float(value)
+        elif isinstance(value, str) and not value.strip().startswith("$"):
+            out[prefix] = value
         elif isinstance(value, str):
             resolved = expression_number(value, variables)
             if resolved is not None:
@@ -1812,4 +1932,4 @@ def flexbody_row_source_matrix(
         composed = multiply_matrix(composed, next_matrix)
     return composed
 
-__all__ = ['load_resolver_inputs', 'load_common_jbeam_texts', 'slot_demand_types', 'reachable_common_part_index', 'extract_node_positions_from_array', 'build_node_position_index', 'build_part_body_index', 'TOP_LEVEL_STRING_RE', 'iter_top_level_rows', 'iter_active_top_level_rows', 'split_top_level_values', 'quoted_string_value', 'trailing_options_object', 'extract_slot_defs', 'part_fits_slot', 'vector_from_row', 'prop_row_position', 'part_information_name', 'collect_prop_only_objects', 'flexbody_row_mesh', 'NODE_TRANSFORM_KEY_RE', 'approximate_expression_number', '_EXPR_NAMESPACE', '_EXPR_VAR_RE', '_lua_truthy', '_split_top_level_lua_concat', '_safe_jbeam_ast_eval', '_evaluate_lua_expression', 'resolve_jbeam_value', '_JBEAM_STRING_TOKEN_RE', 'resolve_jbeam_row_strings', 'expression_alternatives', 'resolve_jbeam_row_alternatives', 'iter_resolved_rows', 'evaluate_jbeam_expression', 'expression_number', 'parse_part_variable_defs', 'parse_slot_variable_overrides', '_deep_merge_into', 'collect_components', 'flatten_component_values', 'build_part_variable_scopes', 'build_part_instance_variable_scopes', 'object_number_property', 'node_transform_kind', 'node_transform_ops', 'node_op_indices', 'node_rotate_matrix3', 'has_node_rotations', 'node_translation_offset', 'matrix4_from_matrix3', 'inverse_affine_matrix', 'node_transform_matrix', 'node_transform_source_texts', 'pos_after_node_transforms', 'pos_before_node_transforms', 'pos_rot_before_node_transforms', 'prop_row_global_rotation_matrix', 'mirrored_prop_global_rotation', 'prop_frame_axes', 'prop_row_pivot_position', 'matrix4_with_rotation_translation', 'prop_row_source_matrix', 'flexbody_row_matrix', 'flexbody_row_source_matrix']
+__all__ = ['load_resolver_inputs', 'load_common_jbeam_texts', 'slot_demand_types', 'reachable_common_part_index', 'extract_node_positions_from_array', 'build_node_position_index', 'build_part_body_index', 'TOP_LEVEL_STRING_RE', 'iter_top_level_rows', 'iter_active_top_level_rows', 'split_top_level_values', 'quoted_string_value', 'trailing_options_object', 'extract_slot_defs', 'part_fits_slot', 'vector_from_row', 'prop_row_position', 'part_information_name', 'collect_prop_only_objects', 'flexbody_row_mesh', 'NODE_TRANSFORM_KEY_RE', 'approximate_expression_number', '_EXPR_NAMESPACE', '_EXPR_VAR_RE', '_lua_truthy', '_split_top_level_lua_concat', '_safe_jbeam_ast_eval', '_evaluate_lua_expression', 'resolve_jbeam_value', '_JBEAM_STRING_TOKEN_RE', 'resolve_jbeam_row_strings', 'expression_alternatives', 'resolve_jbeam_row_alternatives', 'iter_resolved_rows', 'drop_disabled_rows', 'evaluate_jbeam_expression', 'expression_number', 'parse_part_variable_defs', 'parse_slot_variable_overrides', '_deep_merge_into', 'collect_components', 'flatten_component_values', 'build_part_variable_scopes', 'build_part_instance_variable_scopes', 'object_number_property', 'node_transform_kind', 'node_transform_ops', 'node_op_indices', 'node_rotate_matrix3', 'has_node_rotations', 'node_translation_offset', 'matrix4_from_matrix3', 'inverse_affine_matrix', 'node_transform_matrix', 'node_transform_source_texts', 'pos_after_node_transforms', 'pos_before_node_transforms', 'pos_rot_before_node_transforms', 'prop_row_global_rotation_matrix', 'mirrored_prop_global_rotation', 'prop_frame_axes', 'prop_row_pivot_position', 'matrix4_with_rotation_translation', 'prop_row_source_matrix', 'flexbody_row_matrix', 'flexbody_row_source_matrix']

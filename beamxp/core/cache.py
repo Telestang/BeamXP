@@ -35,7 +35,9 @@ from beamxp.core.models import VehicleContext
 # cached steering positions previously applied slot nodeOffset to that pivot.
 # 2026-10-19: 17 turns nodeRotate the way jbeam/utils.lua does; positions
 # cached under 16 were rotated the opposite way on every axis.
-CONTEXT_CACHE_VERSION = 17
+# 2026-10-20: 18 drops rows whose jbeam "disable" is true for the trim;
+# placements cached under 17 still held the Percheron's pump-less PTO panels.
+CONTEXT_CACHE_VERSION = 18
 HAND_DETECTION_CACHE_VERSION = 1
 # Bump when the mesh numbering or the flexbody/prop role split changes shape or
 # meaning, so an existing project stops reusing what the old rule produced.
@@ -45,7 +47,9 @@ HAND_DETECTION_CACHE_VERSION = 1
 # were left out as unbound) and numbers prop meshes mounted more than once.
 # 2026-10-19: 4 lists every mesh a random choice can give (the Percheron's PTO
 # fill panel and dash storage); 3 dropped rows whose name was random().
-PART_TABLE_CACHE_VERSION = 4
+# 2026-10-20: 5 leaves out rows the engine disables (tableSchema.lua), so a
+# trim without the hydraulic pump no longer lists the Percheron's PTO panels.
+PART_TABLE_CACHE_VERSION = 5
 
 
 def context_cache_path(source_zip: Path, vehicle_id: str) -> Path:
