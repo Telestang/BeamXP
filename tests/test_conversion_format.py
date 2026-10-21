@@ -120,6 +120,40 @@ class ConversionFormatTests(unittest.TestCase):
         core.save_conversion(self.context, reloaded)
         self.assertEqual(json.dumps(reloaded, sort_keys=True, default=str), first)
 
+    def test_jbeam_structure_fixes_need_an_explicit_boolean_opt_in(self) -> None:
+        conversion, _ = core.load_or_create_conversion(self.context)
+        self.assertIs(conversion["fixJbeamStructures"], False)
+        for saved in ({}, {"fixJbeamStructures": "true"}, {"fixJbeamStructures": 1}):
+            with self.subTest(saved=saved):
+                (self.project / "conversion.json").write_text(json.dumps(saved), encoding="utf-8")
+                reloaded, loaded = core.load_or_create_conversion(self.context)
+                self.assertTrue(loaded)
+                self.assertIs(reloaded["fixJbeamStructures"], False)
+
+    def test_jbeam_structure_fixes_round_trip_when_enabled_and_disabled(self) -> None:
+        conversion, _ = core.load_or_create_conversion(self.context)
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                conversion["fixJbeamStructures"] = enabled
+                core.save_conversion(self.context, conversion)
+                self.assertIs(self.saved()["fixJbeamStructures"], enabled)
+                reloaded, loaded = core.load_or_create_conversion(self.context)
+                self.assertTrue(loaded)
+                self.assertIs(reloaded["fixJbeamStructures"], enabled)
+
+    def test_import_carries_jbeam_opt_in_and_preserves_it_for_older_configs(self) -> None:
+        conversion, _ = core.load_or_create_conversion(self.context)
+        for imported, expected in (
+            ({"fixJbeamStructures": True}, True),
+            ({}, True),
+            ({"fixJbeamStructures": "true"}, False),
+            ({"fixJbeamStructures": True}, True),
+            ({"fixJbeamStructures": False}, False),
+        ):
+            with self.subTest(imported=imported):
+                conversion, _ = core.import_matching_conversion(self.context, conversion, imported)
+                self.assertIs(conversion["fixJbeamStructures"], expected)
+
     # ---- nothing names the user ------------------------------------------
 
     def test_the_source_block_carries_no_path(self) -> None:

@@ -130,6 +130,7 @@ The upcoming v0.4.0 focuses primarily on conversion quality, reliability and per
 - **Smoother workflow.** Build progress is clearer and several selection, state and output issues have been fixed.
 - **Smaller, more portable saves.** Conversion files now store deviations from defaults and exported reports no longer contain machine-specific paths.
 - **Experimental rear-window stickers.** Projects can optionally add a small BeamXP sticker which follows supported rear glass surfaces.
+- **Experimental JBeam structure fixes.** The optional **Fix JBeam structures** setting follows mesh transforms with compatible physical assemblies, including supported steering actuators, column adjustment couplers and attachments to moving parts such as doors. It checks ownership, attachment geometry and control relationships, compensates animated props and triggers, and records any remounted beams. Unsupported or ambiguous assemblies retain their visual conversion. Export decisions are recorded in `vehicles/<vehicle>/jbeam/structure_fixes.report.json`; initial validation covers the Percheron `l310_6x4_flatbed_M` export and synthetic mechanisms, with in-game dynamics still to verify.
 
 ---
 

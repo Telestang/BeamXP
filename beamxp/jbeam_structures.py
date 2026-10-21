@@ -1,0 +1,591 @@
+"""Conservative, configuration-specific physical counterparts to mesh transforms."""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+
+from beamxp import transform_helpers
+from beamxp.core import sjson
+from beamxp.jbeam_structure_motion import (
+    MOTION_SECTIONS,
+    motion_option_updates,
+    option_replacements,
+)
+
+# 2026-10-20: Experimental attachment tolerance is 1 mm in vehicle space.
+# It is deliberately independent of the visual converter's fuzzy node map.
+ATTACHMENT_TOLERANCE = 0.001
+PASSIVE_SECTIONS = {"beams", "triangles", "quads"}
+PHYSICAL_SECTIONS = PASSIVE_SECTIONS | MOTION_SECTIONS
+VISUAL_SECTIONS = {"flexbodies", "props"}
+FRAME_SECTIONS = {"props", "mirrors", "triggers", "triggers2"}
+SEMANTIC_GROUPS = ("breakGroup", "deformGroup")
+
+
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _strings(item)
+
+
+def _distance(a, b):
+    return math.dist(a, b)
+
+
+def _apply(transform, point):
+    scale, delta = transform
+    return (scale * point[0] + delta, point[1], point[2])
+
+
+def _table_rows(table, inherited=()):
+    """Keep vector-valued header cells separate from trailing row options."""
+    if not isinstance(table, list) or not table or not isinstance(table[0], list):
+        return
+    header = table[0]
+    if not all(isinstance(key, str) for key in header):
+        return
+    options = {}
+    for text in inherited:
+        decoded = sjson.decode(text)
+        if isinstance(decoded, dict):
+            options.update(decoded)
+    for index, values in enumerate(table[1:], 1):
+        if isinstance(values, dict):
+            options.update(values)
+        elif isinstance(values, list):
+            effective = dict(options)
+            for extra in values[len(header):]:
+                if isinstance(extra, dict):
+                    effective.update(extra)
+            # 2026-10-20: tableSchema.lua processJbeamTableRow merges inline
+            # options first; authored header cells overwrite matching options.
+            effective.update(zip(header, values))
+            yield index, header, values, effective
+
+
+def _node_links(effective):
+    # 2026-10-20: common/jbeam/links.lua prepareLinksDestructive treats an
+    # empty link suffix (or :nodes) as nodes; [group]: is a group link instead.
+    result = {}
+    for key, value in effective.items():
+        if ":" in key and "[" not in key and key.split(":", 1)[1] in ("", "nodes"):
+            result[key] = tuple(_strings(value))
+    return result
+
+
+@dataclass
+class StructureRow:
+    part: str
+    section: str
+    index: int
+    header: list
+    values: list
+    effective: dict
+    refs: tuple[str, ...]
+    raw: dict = field(default_factory=dict)
+
+    @property
+    def key(self):
+        return self.part, self.section, self.index
+
+
+@dataclass
+class StructureNode:
+    part: str
+    index: int
+    position: tuple
+    groups: tuple
+    effective: dict
+    raw: dict
+    inherited: tuple
+    variables: dict
+    editable: bool
+
+
+@dataclass
+class StructurePlan:
+    positions: dict = field(default_factory=dict)
+    edits: dict = field(default_factory=dict)
+    decisions: list = field(default_factory=list)
+    before_positions: dict = field(default_factory=dict)
+    visual_parts: set = field(default_factory=set)
+
+    @property
+    def required_parts(self):
+        return {key[0] for key in self.edits} | self.visual_parts
+
+    def report(self):
+        return {
+            "movedNodes": sorted(self.positions),
+            "changedParts": sorted(self.required_parts),
+            "candidates": self.decisions,
+        }
+
+    def rewrite(self, part, body):
+        sections = {key[1] for key in self.edits if key[0] == part}
+        for section in sorted(sections):
+            def rewrite_array(text, section=section):
+                table = sjson.decode(text)
+                for (owner, name, index), replacements in self.edits.items():
+                    if owner == part and name == section:
+                        row = table[index]
+                        for column, value in replacements.items():
+                            if column == len(row):
+                                row.append(copy.deepcopy(value))
+                            else:
+                                row[column] = copy.deepcopy(value)
+                return sjson.encode_beamng_json(table, indent=2)
+            body = transform_helpers.replace_array_region(body, section, rewrite_array)
+        return body
+
+
+def _read_graph(core, context, selected, positions):
+    nodes = {}
+    rows = []
+    documents = {}
+    repeated = Counter(str(i.get("part_id")) for i in core.selected_part_instances(selected))
+    counts = Counter()
+    unreadable = []
+    for instance in core.selected_part_instances(selected):
+        part = str(instance.get("part_id") or "")
+        found = core.part_body_for_context(context, part)
+        if not found:
+            unreadable.append(part)
+            continue
+        inherited = core.part_instance_options(instance)
+        variables = core.part_instance_variable_scope(selected, instance)
+        try:
+            document = sjson.decode(found[0])[part]
+        except (ValueError, KeyError, TypeError):
+            unreadable.append(part)
+            continue
+        documents[part] = document
+        for section, table in document.items():
+            for index, header, values, raw in _table_rows(table, inherited):
+                effective = sjson.decode(core.resolve_jbeam_row_strings(json.dumps(raw), variables))
+                if effective.get("disable") is True or (
+                    isinstance(effective.get("variables"), dict)
+                    and effective["variables"].get("disable") is True
+                ):
+                    continue
+                refs = tuple(ref for values_ in _node_links(effective).values() for ref in values_)
+                row = StructureRow(part, section, index, header, values, effective, refs, raw)
+                rows.append(row)
+                if section != "nodes":
+                    continue
+                node_id = effective.get("id")
+                if node_id not in positions:
+                    unreadable.append(part)
+                    continue
+                counts[node_id] += 1
+                numeric = all(type(raw.get(key)) in (float, int) for key in ("posX", "posY", "posZ"))
+                transform_options = {k: v for k, v in raw.items() if core.node_transform_kind(k)}
+                fixed_transform = not any("$" in text for text in _strings(transform_options))
+                point = tuple(positions[node_id])
+                own_point = tuple(effective.get(key, float("nan")) for key in ("posX", "posY", "posZ"))
+                try:
+                    resolved = core.pos_after_node_transforms(json.dumps(raw), own_point, (), variables)
+                    consistent = _distance(resolved, point) < 1e-7
+                except (ValueError, TypeError):
+                    consistent = False
+                nodes[node_id] = StructureNode(
+                    part, index, point, core.jbeam_group_names(effective.get("group")),
+                    effective, raw, inherited, variables,
+                    numeric and fixed_transform and consistent and repeated[part] == 1,
+                )
+    for name, count in counts.items():
+        if count != 1:
+            nodes[name].editable = False
+    return nodes, rows, documents, repeated, unreadable
+
+
+def _mesh_transform(core, context, config_name, mesh, modes, magnitudes, hand):
+    mode = modes.get(mesh)
+    delta = core.signed_delta_for_target(hand, magnitudes.get(mesh, 0.0))
+    if mode == core.MODE_MIRROR:
+        return (-1.0, delta)
+    if mode == core.MODE_TRANSLATE:
+        return (1.0, delta)
+    if mode == core.MODE_MIRROR_POSITION:
+        point = core.source_object_position(context, mesh, config_name)
+        if point is not None:
+            return (1.0, -2 * point[0] + delta)
+    return None
+
+
+def _seed_candidates(core, context, config_name, nodes, rows, modes, magnitudes, hand):
+    groups = defaultdict(set)
+    for name, node in nodes.items():
+        for group in node.groups:
+            groups[group].add(name)
+    consumers = defaultdict(list)
+    seeds = []
+    decisions = []
+    for row in rows:
+        if row.section not in VISUAL_SECTIONS:
+            continue
+        mesh = row.effective.get("mesh")
+        if not isinstance(mesh, str):
+            continue
+        transform = _mesh_transform(core, context, config_name, mesh, modes, magnitudes, hand)
+        bindings = []
+        if row.section == "flexbodies":
+            for group in core.jbeam_group_names(row.effective.get("[group]:")):
+                if group in groups:
+                    bindings.append(groups[group])
+        else:
+            # 2026-10-20: A prop's frame can include chassis anchors. Only its
+            # own part's nodes seed ownership; every referenced node still
+            # records this mesh as a consumer to detect conflicting transforms.
+            bindings = [{name for name in row.refs if name in nodes and nodes[name].part == row.part}]
+        all_bound = set().union(*bindings) if bindings else set()
+        if row.section == "props":
+            all_bound.update(name for name in row.refs if name in nodes)
+        for name in all_bound:
+            consumers[name].append((mesh, transform))
+        if transform is not None:
+            for binding in bindings:
+                if binding:
+                    seeds.append((mesh, set(binding), transform))
+        elif mesh in modes:
+            decisions.append({"meshes": [mesh], "status": "visual-only", "reason": "Mesh replacement has no unambiguous physical ownership transform."})
+    safe_seeds = []
+    for mesh, names, transform in seeds:
+        # 2026-10-20: A broad chassis binding is independent of a dedicated
+        # subassembly group on the same mesh. Reject that group, not both.
+        if any(any(other is None or _distance(_apply(other, nodes[name].position), _apply(transform, nodes[name].position)) > 1e-7
+                   for _, other in consumers[name]) for name in names):
+            decisions.append({"meshes": [mesh], "status": "visual-only", "reason": "Binding is shared with an unchanged or differently transformed mesh."})
+            continue
+        safe_seeds.append(({mesh}, names, transform))
+    # 2026-10-20: Merge compatible ownership and connected groups so validation
+    # is atomic for an assembly, including its ungrouped prop-frame nodes.
+    changed = True
+    connections = [set(row.refs) for row in rows if row.section in PASSIVE_SECTIONS | {"hydros", "torsionbars", "torsionHydros"}]
+    while changed:
+        changed = False
+        for i, (meshes, names, transform) in enumerate(safe_seeds):
+            for j in range(i + 1, len(safe_seeds)):
+                other_meshes, other_names, other_transform = safe_seeds[j]
+                if transform != other_transform:
+                    continue
+                if names & other_names or any(edge & names and edge & other_names for edge in connections):
+                    safe_seeds[i] = meshes | other_meshes, names | other_names, transform
+                    safe_seeds.pop(j)
+                    changed = True
+                    break
+            if changed:
+                break
+    return safe_seeds, decisions, consumers
+
+
+def _coupler_dependencies(rows, documents):
+    """Identify the controller implementation before interpreting its node fields."""
+    dependencies = []
+    for row in rows:
+        if row.section != "controller" or row.effective.get("fileName") != "advancedCouplerControl":
+            continue
+        name = row.effective.get("name", "advancedCouplerControl")
+        sections = [(part, document[name]) for part, document in documents.items()
+                    if isinstance(document.get(name), dict)]
+        if len(sections) != 1:
+            continue
+        part, config = sections[0]
+        # 2026-10-21: controller.lua/init merges the named section into the
+        # controller row. advancedCouplerControl.lua/init consumes cid1/cid2
+        # and forceCid1/forceCid2 as node names; applyForceTime derives its
+        # direction from those nodes. A rigidly moved complete latch needs no
+        # control rewrite. Split/merged controller definitions remain opaque.
+        config = {**row.effective, **config}
+        refs = set()
+        valid = True
+        pairs = list(_table_rows(config.get("couplerNodes")))
+        if not pairs:
+            continue
+        for _, _, _, pair in pairs:
+            if not pair.get("cid1") or not pair.get("cid2"):
+                valid = False
+            for key in ("cid1", "cid2", "forceCid1", "forceCid2"):
+                refs.update(_strings(pair.get(key)))
+            if pair.get("breakGroup"):
+                valid = False
+        refs.update(_strings(config.get("soundNode:")))
+        refs.update(_strings(config.get("soundNode:nodes")))
+        dependencies.append((part, name, refs, valid))
+    return dependencies
+
+
+def _assembly_closure(nodes, rows, names, transform, consumers, couplers):
+    names = set(names)
+    changed = True
+    while changed:
+        added = set()
+        owners = {nodes[name].part for name in names}
+        for row in rows:
+            # 2026-10-21: stage2.lua/processTorsionhydros uses the first node
+            # as the moving arm. Adopt an unbound arm only when all three
+            # remaining references already belong to this moving assembly.
+            if row.section in {"torsionbars", "torsionHydros"} and len(row.refs) == 4 and set(row.refs[1:]) <= names:
+                added.add(row.refs[0])
+        for _, _, refs, valid in couplers:
+            if valid and refs & names:
+                added.update(refs)
+        changed = False
+        for name in sorted(added - names):
+            node = nodes.get(name)
+            if node is None or node.part not in owners or node.groups:
+                continue
+            if any(other is None or _distance(_apply(other, node.position), _apply(transform, node.position)) > 1e-7
+                   for _, other in consumers[name]):
+                continue
+            names.add(name)
+            changed = True
+    return names
+
+
+def _damage_group_updates(nodes, rows, physical, names, transform):
+    """Match damage relationships by their fixed physical rows, never labels."""
+    physical_keys = {row.key for row in physical}
+    updates = defaultdict(dict)
+    for key in SEMANTIC_GROUPS:
+        fixed = defaultdict(list)
+        for row in rows:
+            if row.key not in physical_keys and row.section not in VISUAL_SECTIONS:
+                for group in set(_strings(row.effective.get(key))) - {""}:
+                    fixed[group].append(row)
+        groups = set().union(*(set(_strings(row.effective.get(key))) for row in physical)) - {""}
+        remap = {}
+
+        def fingerprint(group, reflected, fixed=fixed):
+            result = []
+            for row in fixed[group]:
+                if row.section not in PHYSICAL_SECTIONS or not row.refs or any(ref not in nodes for ref in row.refs):
+                    return None
+                points = [(_apply(transform, nodes[ref].position) if reflected else nodes[ref].position) for ref in row.refs]
+                properties = {k: v for k, v in row.effective.items()
+                              if k not in _node_links(row.effective) and k not in SEMANTIC_GROUPS and k != "name"}
+                # 2026-10-21: beamstate.lua/beamBroken uses breakGroupType
+                # to distinguish initiating and receiving beams. Include it,
+                # along with all physical coefficients, in the counterpart.
+                # Beam names identify individual rows, not their force law.
+                result.append((row.section, tuple(sorted(tuple(round(v, 6) for v in p) for p in points)),
+                               json.dumps(properties, sort_keys=True)))
+            return Counter(result)
+
+        for group in groups & fixed.keys():
+            expected = fingerprint(group, True)
+            matches = [other for other in fixed if expected is not None and fingerprint(other, False) == expected]
+            if len(matches) != 1:
+                return None, f"Shared {key} requires a verified damage-group counterpart."
+            remap[group] = matches[0]
+        for row in physical:
+            value = row.effective.get(key)
+            if isinstance(value, str) and value in remap:
+                updates[row.key][key] = remap[value]
+            elif isinstance(value, list) and any(item in remap for item in value if isinstance(item, str)):
+                updates[row.key][key] = [remap.get(item, item) for item in value]
+    return updates, ""
+
+
+def _anchor_signature(node):
+    keys = ("nodeWeight", "nodeMaterial", "collision", "selfCollision", "fixed")
+    return node.part, tuple(repr(node.effective.get(key)) for key in keys)
+
+
+def _equivalent_owners(nodes, rows, source_part, target_part, transform):
+    """Establish opposite mounts from complete physical parts, without names."""
+    source = {name for name, node in nodes.items() if node.part == source_part}
+    target = {name for name, node in nodes.items() if node.part == target_part}
+    if not source or len(source) != len(target):
+        return False
+    mapping = {}
+    for name in source:
+        expected = _apply(transform, nodes[name].position)
+        matches = [other for other in target if _anchor_signature(nodes[name])[1] == _anchor_signature(nodes[other])[1]
+                   and _distance(expected, nodes[other].position) <= ATTACHMENT_TOLERANCE]
+        if len(matches) != 1:
+            return False
+        mapping[name] = matches[0]
+    if len(set(mapping.values())) != len(mapping):
+        return False
+    physical_keys = ("beamType", "beamSpring", "beamDamp", "beamDeform", "beamStrength", "beamPrecompression", "beamLongBound", "beamShortBound")
+    def connections(part, member_nodes, remap):
+        return Counter((tuple(sorted(remap.get(name, name) for name in row.refs)), tuple(repr(row.effective.get(key)) for key in physical_keys))
+                       for row in rows if row.part == part and row.section == "beams" and row.refs and set(row.refs) <= member_nodes)
+    left = connections(source_part, source, mapping)
+    return bool(left) and left == connections(target_part, target, {})
+
+
+def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, excluded_parts, couplers):
+    if any(not nodes[name].editable or nodes[name].part in excluded_parts for name in names):
+        return None, "Node ownership, coordinates or inherited transforms are unresolved."
+    targets = {name: _apply(transform, nodes[name].position) for name in names}
+    if all(_distance(nodes[name].position, targets[name]) < 1e-7 for name in names):
+        return None, "Structure already occupies the requested position."
+    if all(any(_distance(nodes[other].position, target) < 1e-7 for other in names) for target in targets.values()):
+        return None, "Existing structure already covers the transformed geometry."
+    touched = [row for row in rows if names.intersection(row.refs)]
+    positions = {name: node.position for name, node in nodes.items()}
+    for row in touched:
+        if row.part in excluded_parts or repeated[row.part] != 1:
+            return None, "A dependent part is relocated, authored separately or instanced more than once."
+        if row.section not in PHYSICAL_SECTIONS | FRAME_SECTIONS | {"soundscape"}:
+            return None, f"Unsupported physical or positional dependency: {row.section}."
+        if row.section in FRAME_SECTIONS:
+            from beamxp.jbeam_structure_visuals import supported_structure_visual_frame
+            if not supported_structure_visual_frame(core, row.section, row.header, row.effective, positions, {**positions, **targets}):
+                return None, "Specialised, degenerate or unresolved visual frame requires unsupported compensation."
+        if row.section == "mirrors" and not set(row.refs) <= names:
+            return None, "A mirror frame mixes moving nodes and stationary anchors."
+    supported_couplers = set()
+    for part, section, refs, valid in couplers:
+        if names & refs:
+            if not valid or not refs <= names or part in excluded_parts or repeated[part] != 1:
+                return None, "Coupler controller does not have a complete, supported moving frame."
+            supported_couplers.add((part, section))
+    # 2026-10-21: Unknown controllers remain opaque. The known complete
+    # advancedCouplerControl frame retains IDs, ranges and node-derived forces.
+    # sounds.lua/createSoundscapeSound attaches sound to its live node ID.
+    known_sections = PHYSICAL_SECTIONS | VISUAL_SECTIONS | FRAME_SECTIONS | {"nodes", "soundscape"}
+    for part, document in documents.items():
+        for section, value in document.items():
+            if section in known_sections or (part, section) in supported_couplers:
+                continue
+            if isinstance(value, list) and value and isinstance(value[0], list):
+                continue
+            if names.intersection(_strings(value)):
+                return None, f"Unsupported node consumer: {section}."
+    for row in rows:
+        if row.section not in known_sections and names.intersection(_strings(row.effective)):
+            return None, f"Unsupported node consumer: {row.section}."
+    physical = [row for row in touched if row.section in PHYSICAL_SECTIONS]
+    if not physical:
+        return None, "No supported physical connections."
+    from beamxp.jbeam_structure_attachments import attachment_mapping
+    mapping, reason, evidence = attachment_mapping(
+        nodes, rows, names, transform, excluded_parts,
+        lambda a, b, t: _equivalent_owners(nodes, rows, a, b, t),
+    )
+    if mapping is None:
+        return None, reason
+    damage_updates, reason = _damage_group_updates(nodes, rows, physical, names, transform)
+    if damage_updates is None:
+        return None, reason
+    changed_mounts = {tuple(key) for key in evidence.get("changedMountingRows", [])}
+    edits = {}
+    constraint_changes = []
+    for row in physical:
+        if any(name not in mapping for name in row.refs):
+            return None, "Physical row contains an unresolved node reference."
+        old_points = [nodes[name].position for name in row.refs]
+        new_points = [targets.get(name, nodes[mapping[name]].position) for name in row.refs]
+        for i in range(len(old_points)):
+            for j in range(i):
+                old_length = _distance(old_points[i], old_points[j])
+                new_length = _distance(new_points[i], new_points[j])
+                if old_length < 1e-8 or new_length < 1e-8:
+                    return None, "Attachment contains a degenerate constraint."
+                if row.key not in changed_mounts and abs(old_length - new_length) > min(ATTACHMENT_TOLERANCE, old_length * 0.002):
+                    return None, "Attachment would change a constraint's rest geometry."
+        replacements = {}
+        for index, key in enumerate(row.header):
+            if key in _node_links(row.effective):
+                if index >= len(row.values) or not isinstance(row.values[index], str) or row.values[index] not in mapping:
+                    return None, "Physical link is not a direct authored node reference."
+                replacements[index] = mapping[row.values[index]]
+        if set(row.refs) != {row.values[i] for i in replacements}:
+            return None, "Physical links in row options require unsupported rewriting."
+        option_updates = dict(damage_updates.get(row.key, {}))
+        if row.section in MOTION_SECTIONS:
+            motion_updates, reason = motion_option_updates(row.section, row.effective, transform[0] < 0)
+            if motion_updates is None:
+                return None, reason
+            # 2026-10-21: Preserve tunable expressions; baking their resolved
+            # value would only be correct for this one configuration setting.
+            if any("$" in str(row.raw.get(key, "")) for key in motion_updates):
+                return None, "Reflected actuator options contain tunable expressions."
+            option_updates.update(motion_updates)
+        try:
+            replacements.update(option_replacements(row.header, row.values, option_updates))
+        except ValueError as error:
+            return None, str(error)
+        if transform[0] < 0 and row.section in {"triangles", "quads"}:
+            # 2026-10-20: stage2.lua processTriangles passes ordered nodes to C;
+            # nodeBeam.lua processQuads emits (1,2,3),(3,4,1). Reverse winding.
+            columns = {key.split(":", 1)[0]: index for index, key in enumerate(row.header) if key in _node_links(row.effective)}
+            expected = [f"id{i}" for i in range(1, 4 if row.section == "triangles" else 5)]
+            if any(key not in columns for key in expected):
+                return None, "Collision surface has unsupported node columns."
+            ids = [columns[key] for key in expected]
+            order = [ids[0], *reversed(ids[1:])]
+            old = dict(replacements)
+            for destination, source in zip(ids, order):
+                replacements[destination] = old[source]
+        edits[row.key] = replacements
+        constraint_changes.append({"part": row.part, "section": row.section, "index": row.index,
+                                   "sourceNodes": list(row.refs),
+                                   "targetNodes": [replacements[i] for i, key in enumerate(row.header)
+                                                   if key in _node_links(row.effective)],
+                                   "optionUpdates": option_updates})
+    for name in sorted(names):
+        node = nodes[name]
+        text = json.dumps(node.raw)
+        local = core.pos_before_node_transforms(text, targets[name], (), node.variables)
+        round_trip = core.pos_after_node_transforms(text, local, (), node.variables)
+        if _distance(round_trip, targets[name]) > 1e-7 or not all(math.isfinite(v) for v in local):
+            return None, "Target cannot be represented through the inherited node transforms."
+        node_row = next(row for row in rows if row.part == node.part and row.section == "nodes" and row.index == node.index)
+        edits[(node.part, "nodes", node.index)] = {node_row.header.index(key): round(value, 9) for key, value in zip(("posX", "posY", "posZ"), local)}
+    evidence["visualParts"] = sorted({row.part for row in touched if row.section in FRAME_SECTIONS})
+    evidence["controllers"] = sorted(section for _, section in supported_couplers)
+    evidence["constraints"] = constraint_changes
+    return (targets, edits, mapping, evidence), "Verified attachments with intact moving mechanisms and compensated visual frames."
+
+
+def plan_jbeam_structures(core, context, config_name, selected, modes, magnitudes, hand, excluded_parts=()):
+    """Plan atomic, evidenced node/constraint changes; rejected candidates no-op."""
+    positions = core.selected_node_positions_for_config(context, config_name)
+    nodes, rows, documents, repeated, unreadable = _read_graph(core, context, selected, positions)
+    if unreadable:
+        return StructurePlan(before_positions=dict(positions), decisions=[{
+            "meshes": sorted(modes), "status": "visual-only",
+            "reason": "Selected JBeam graph could not be fully read.", "parts": sorted(unreadable),
+        }])
+    seeds, decisions, consumers = _seed_candidates(core, context, config_name, nodes, rows, modes, magnitudes, hand)
+    couplers = _coupler_dependencies(rows, documents)
+    plan = StructurePlan(decisions=decisions, before_positions=dict(positions))
+    accepted = []
+    for meshes, names, transform in seeds:
+        names = _assembly_closure(nodes, rows, names, transform, consumers, couplers)
+        result, reason = _candidate_edits(core, nodes, rows, documents, repeated, names, transform, set(excluded_parts), couplers)
+        decision = {"meshes": sorted(meshes), "nodes": sorted(names), "status": "fixed" if result else "visual-only", "reason": reason}
+        plan.decisions.append(decision)
+        if result:
+            decision["attachments"] = result[3]
+            accepted.append((result, decision))
+    # 2026-10-20: Independent candidates cannot rely on anchors another
+    # candidate moves, or issue different edits to the same physical row.
+    conflicts = set()
+    for i, ((targets, edits, mapping, _), _) in enumerate(accepted):
+        for j, ((other_targets, other_edits, other_mapping, _), _) in enumerate(accepted[i + 1:], i + 1):
+            anchors = set(mapping.values()) - set(targets)
+            other_anchors = set(other_mapping.values()) - set(other_targets)
+            if anchors & other_targets.keys() or other_anchors & targets.keys() or any(edits[key] != other_edits[key] for key in edits.keys() & other_edits.keys()):
+                conflicts.update((i, j))
+    for i, ((targets, edits, _, evidence), decision) in enumerate(accepted):
+        if i in conflicts:
+            decision.update(status="visual-only", reason="Candidate conflicts with another physical transformation.")
+        else:
+            plan.positions.update(targets)
+            plan.edits.update(edits)
+            plan.visual_parts.update(evidence["visualParts"])
+    return plan

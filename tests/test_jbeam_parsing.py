@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from beamxp import hand_drive_core as core
 from beamxp import transform_helpers as th
+from beamxp.core import sjson
 
 
 class SectionCacheTests(unittest.TestCase):
@@ -450,6 +451,29 @@ class VariableTableTests(unittest.TestCase):
 
 
 class MirrorPositionTransformTests(unittest.TestCase):
+    def test_multiline_prop_conversion_preserves_modifiers_comments_and_following_row(self):
+        props = '''[
+            ["func", "mesh", "idRef:", "idX:", "idY:", "baseRotation", "rotation", "translation"],
+            // ["speed", "needle", "ref"] remains a comment.
+            {"deformGroup":"dash", "tagList":["needle","unchanged"]},
+            ["speed", "needle", "ref", "axisX", "axisY",
+                {"x":0,"y":0,"z":0},
+                {"x":0,"y":1,"z":0}, {"x":0,"y":0,"z":0},
+                {"baseTranslationGlobal":{"x":0.4,"y":1,"z":2}}
+            ],
+            ["rpm", "other", "ref", "axisX", "axisY", {"x":0,"y":0,"z":0}]
+        ]'''
+        rewritten = core.rewrite_prop_meshes_with_globals(
+            props, {"needle": "needle_rhd"}, {},
+            {"needle": ("mirrorPosition", 0.0)}, {},
+        )
+        parsed = sjson.decode(rewritten)
+        self.assertEqual(parsed[2][1], "needle_rhd")
+        self.assertEqual(parsed[2][-1]["baseTranslationGlobal"], {"x": -.4, "y": 1, "z": 2})
+        self.assertEqual(parsed[1], {"deformGroup": "dash", "tagList": ["needle", "unchanged"]})
+        self.assertIn('// ["speed", "needle", "ref"] remains a comment.', rewritten)
+        self.assertEqual(parsed[3], sjson.decode(props)[3])
+
     def test_implicit_prop_pivot_ignores_slot_offset_but_export_compensates_it(self):
         pivot = (.675879, -3.937014, 1.945457)
         options = ('{"nodeOffset":{"x":0,"y":0,"z":-0.30}}',)

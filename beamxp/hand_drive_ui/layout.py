@@ -660,6 +660,16 @@ class LayoutMixin:
             command=self._rear_window_sticker_changed,
         ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
+        self.fix_jbeam_structures_check = ttk.Checkbutton(
+            controls, text="Fix JBeam structures (experimental)",
+            variable=self.fix_jbeam_structures_var,
+            command=self._fix_jbeam_structures_changed,
+            state="disabled",
+        )
+        self.fix_jbeam_structures_check.grid(
+            row=7, column=0, columnspan=3, sticky="w", pady=(6, 0)
+        )
+
         buttons = ttk.Frame(parent)
         buttons.grid(row=2, column=0, sticky="ew", pady=(8, 0))
         buttons.columnconfigure((0, 1), weight=1)

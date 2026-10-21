@@ -96,6 +96,7 @@ class BuildAndPreviewMixin:
             )
             self._sync_delta_to_ui()
             self._sync_plate_to_ui()
+            self._sync_fix_jbeam_structures_to_ui()
             self._invalidate_variant_detection()
             self._refresh_all(reset_view=True)
             self._schedule_variant_detection()

@@ -556,6 +556,13 @@ class TriggerFrameTwinTest(unittest.TestCase):
     def test_the_driven_node_is_read_from_the_hydro_section(self):
         self.assertEqual(hydro_driven_nodes(ARDENTE_STALK_PART), {"int_stalk"})
 
+    def test_physically_converted_actuator_does_not_generate_a_second_mechanism(self):
+        result = generate_trigger_frame_twins(
+            ARDENTE_STALK_PART, STALK_NODES, build_node_mirror_map(STALK_NODES),
+            STALK_OWNERS, HAND_RHD, physical_nodes={"int_strw", "int_stalk"},
+        )
+        self.assertEqual(result, (ARDENTE_STALK_PART, {}, {}, []))
+
     def test_only_the_animated_frame_gets_twins(self):
         _body, twins, positions, notes = build_twins()
         self.assertEqual(set(twins), {"int_strw", "int_stalk"})  # not dsh2l/dshl

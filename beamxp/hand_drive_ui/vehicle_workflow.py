@@ -224,6 +224,7 @@ class VehicleWorkflowMixin:
         "clear_solo_parts_button",
         "install_button",
         "blender_button",
+        "fix_jbeam_structures_check",
     )
 
     def _vehicle_controls_enabled(self) -> bool:
@@ -281,6 +282,7 @@ class VehicleWorkflowMixin:
         self._sync_plate_to_ui()
         self._sync_texture_quality_to_ui()
         self.rear_window_sticker_var.set(self.conversion.get("rearWindowSticker") is True)
+        self._sync_fix_jbeam_structures_to_ui()
         self._replace_viewer()
         self._refresh_all(reset_view=True)
         if not self.variant_detection_complete:
@@ -430,6 +432,17 @@ class VehicleWorkflowMixin:
         self.conversion["rearWindowSticker"] = self.rear_window_sticker_var.get()
         self.status_var.set("Rear-window sticker enabled for converted exports" if self.rear_window_sticker_var.get()
                             else "Rear-window sticker disabled")
+
+    def _sync_fix_jbeam_structures_to_ui(self) -> None:
+        self.fix_jbeam_structures_var.set(self.conversion.get("fixJbeamStructures") is True)
+
+    def _fix_jbeam_structures_changed(self) -> None:
+        enabled = self.fix_jbeam_structures_var.get()
+        self.conversion["fixJbeamStructures"] = enabled
+        self.status_var.set(
+            "Experimental JBeam fixes enabled for compatible structures"
+            if enabled else "Experimental JBeam fixes disabled"
+        )
 
     def _sync_plate_to_ui(self) -> None:
         plate_generator.migrate_custom_plate_sets(self.conversion, self.context.vehicle_id if self.context else "Imported")

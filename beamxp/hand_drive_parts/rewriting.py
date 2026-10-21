@@ -425,14 +425,13 @@ def rewrite_prop_meshes_with_globals(
     shared_bake: SharedBakeContext | None = None,
     mesh_pivots: dict[str, tuple[float, float, float]] | None = None,
 ) -> str:
+    # 2026-10-20: Mod props can span lines; scan complete rows so inline
+    # placement options are appended inside the row's closing bracket.
     out_lines: list[str] = []
-    for line in array_text.splitlines(keepends=True):
-        line_ending = ""
-        content = line
-        if content.endswith("\r\n"):
-            content, line_ending = content[:-2], "\r\n"
-        elif content.endswith("\n"):
-            content, line_ending = content[:-1], "\n"
+    cursor = 0
+    for start, end in _row_spans(array_text):
+        out_lines.append(array_text[cursor:start])
+        content = array_text[start:end]
 
         matched_old_mesh: str | None = None
         baked_mesh: str | None = None
@@ -514,7 +513,9 @@ def rewrite_prop_meshes_with_globals(
                 content,
                 jbeam_position,
             )
-        out_lines.append(content + line_ending)
+        out_lines.append(content)
+        cursor = end
+    out_lines.append(array_text[cursor:])
     return "".join(out_lines)
 
 
@@ -2963,6 +2964,7 @@ def generate_trigger_frame_twins(
     node_mirror_map: dict[str, str],
     owners: TriggerOwners | None,
     target_hand: str,
+    physical_nodes: Iterable[str] = (),
 ) -> tuple[str, dict[str, str], dict[str, Vec3], list[tuple[str, str]]]:
     """Rebuild animated trigger ref frames on the converted side.
 
@@ -2972,7 +2974,9 @@ def generate_trigger_frame_twins(
     holds or drives the nodes it needs can be repointed: half a frame is worse
     than none, and there is no guess available to fill the gap.
     """
-    driven = hydro_driven_nodes(part_body)
+    # 2026-10-21: A physically converted actuator already supplies its live
+    # trigger frame; only visual-only mechanisms still need synthetic twins.
+    driven = hydro_driven_nodes(part_body) - set(physical_nodes)
     if not driven or not owners:
         return part_body, {}, {}, []
     # The frame is the one place the conversion INVENTS a position rather than
@@ -3749,6 +3753,7 @@ def clone_part_for_target(
     light_slot_placements_map: dict[str, dict[str, object]] | None = None,
     light_pattern_slot_types: frozenset[str] = frozenset(),
     beam_options: dict[tuple[str, str], str] | None = None,
+    physical_nodes: Iterable[str] = (),
 ) -> str:
     new_part_id = new_part_id or generated_part_name(source_part_id, target_hand)
     out = transform_helpers.replace_first(part_body, f'"{source_part_id}"', f'"{new_part_id}"')
@@ -3805,7 +3810,7 @@ def clone_part_for_target(
     # move" decision: a trigger lives inside a part, so an untouched part keeps
     # its triggers exactly where they were.
     out, frame_twins, twin_positions, frame_notes = generate_trigger_frame_twins(
-        out, node_positions, node_mirror_map, owners, target_hand
+        out, node_positions, node_mirror_map, owners, target_hand, physical_nodes
     )
     out = note_trigger_frames_in_part(out, frame_notes)
     trigger_node_positions = {**node_positions, **twin_positions}

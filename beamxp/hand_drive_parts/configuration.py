@@ -503,6 +503,7 @@ def base_conversion_config(context: VehicleContext) -> dict[str, object]:
         "plate": plate_generator.default_plate_binding(),
         "textureQuality": DEFAULT_BC7_QUALITY,
         "rearWindowSticker": False,
+        "fixJbeamStructures": False,
         "delta": {
             "manual": False,
             "magnitude": None,
@@ -798,6 +799,7 @@ def merge_with_current_inventory(context: VehicleContext, data: dict[str, object
 
     merged["textureQuality"] = normalized_texture_quality(data.get("textureQuality"))
     merged["rearWindowSticker"] = data.get("rearWindowSticker") is True
+    merged["fixJbeamStructures"] = data.get("fixJbeamStructures") is True
 
     old_delta = data.get("delta", {})
     if isinstance(old_delta, dict):
@@ -888,6 +890,8 @@ def import_matching_conversion(
         counts["triggerModeImported"] = len(imported_triggers)
     if isinstance(imported.get("plate"), dict):
         out["plate"] = plate_generator.normalized_plate_binding(imported["plate"])
+    if "fixJbeamStructures" in imported:
+        out["fixJbeamStructures"] = imported["fixJbeamStructures"] is True
     return out, counts
 
 
@@ -898,6 +902,7 @@ def save_conversion(context: VehicleContext, conversion: dict[str, object]) -> P
     conversion["slotPairs"] = normalized_slot_pairs(conversion.get("slotPairs"))
     conversion["sidePairs"] = normalized_side_pairs(conversion.get("sidePairs"))
     conversion["triggers"] = normalized_trigger_modes(conversion.get("triggers"))
+    conversion["fixJbeamStructures"] = conversion.get("fixJbeamStructures") is True
     variants = conversion.get("variants", {})
     if isinstance(variants, dict):
         for settings in variants.values():

@@ -1674,6 +1674,7 @@ def _generated_clone_plan(
     node_positions: dict[str, tuple[float, float, float]] | None = None,
     owners: TriggerOwners | None = None,
     conversion: dict[str, object] | None = None,
+    required_structure_parts: set[str] | None = None,
 ) -> dict[str, str]:
     """Generated source part -> output part id for one config.
 
@@ -1688,6 +1689,7 @@ def _generated_clone_plan(
     clone decision or it never reaches the output.
     """
     pattern_slot_types = light_pattern_bulb_slot_types(context)
+    required_structure_parts = required_structure_parts or set()
     generated_parts: dict[str, str] = {}
     bridge_required_parts: set[str] = set()
     parts_with_child_slots: set[str] = set()
@@ -1756,7 +1758,7 @@ def _generated_clone_plan(
             if conversion is not None and in_trim
             else None
         )
-        if _part_needs_generated_clone(
+        if source_part_id in required_structure_parts or _part_needs_generated_clone(
             context,
             source_part_id,
             part_body,
@@ -1771,7 +1773,7 @@ def _generated_clone_plan(
             generated_parts[source_part_id] = generated_variant_part_name(
                 source_part_id, target_hand, config_name
             )
-            if _part_needs_generated_ancestors(
+            if source_part_id in required_structure_parts or _part_needs_generated_ancestors(
                 part_body, node_mirror_map, pattern_slot_types
             ):
                 bridge_required_parts.add(source_part_id)
@@ -1793,6 +1795,22 @@ def _generated_clone_plan(
                 )
                 bridge_required_parts.add(source_part_id)
                 changed = True
+    if required_structure_parts:
+        from hashlib import sha256
+
+        # 2026-10-21: Physical plans resolve against a trim's variables and
+        # attachments. Scope those clones and their parent defaults to that
+        # trim; otherwise the shared visual clone cache reuses the first
+        # trim's physical edits for every later trim selecting the same part.
+        scoped = set(required_structure_parts)
+        changed = True
+        while changed:
+            parents = {part for part in generated_parts if part_children.get(part, set()) & scoped}
+            changed = not parents <= scoped
+            scoped.update(parents)
+        suffix = sha256(config_name.encode("utf-8")).hexdigest()[:12]
+        for part in scoped & generated_parts.keys():
+            generated_parts[part] += f"_physics_{suffix}"
     return generated_parts
 
 
@@ -1833,6 +1851,7 @@ def write_generated_jbeam_and_configs(
     cloned_bodies: list[str] = []
     cloned_part_ids: set[str] = set()
     generated_configs: list[str] = []
+    structure_reports: dict[str, object] = {}
     mirror_rows = authored_mirror_rows(context)
     relocation_context = (
         _relocation_rewrite_context(context) if slot_pair_plans else None
@@ -1859,6 +1878,25 @@ def write_generated_jbeam_and_configs(
         main_update: str | None = None
         suffix = suffix_for_hand(target_hand)
         selected_part_ids = {str(part_id) for part_id in selected["parts"]}
+        structure_plan = None
+        if conversion.get("fixJbeamStructures") is True:
+            # 2026-10-20: Plan against the selected physical graph before any
+            # visual rewrites. Authored/slot-relocated parts already have an
+            # independent physical conversion and are excluded from this pass.
+            from beamxp import hand_drive_core as core
+            from beamxp.jbeam_structures import plan_jbeam_structures
+            excluded_structure_parts = set(authored_parts)
+            for candidate_part in selected_part_ids:
+                candidate_body = part_body_for_context(context, candidate_part)
+                if candidate_body is None or _generated_clone_excluded(
+                    candidate_part, candidate_body[0], node_mirror_map
+                ):
+                    excluded_structure_parts.add(candidate_part)
+            structure_plan = plan_jbeam_structures(
+                core, context, config_name, selected, object_modes,
+                translate_magnitudes, target_hand, excluded_structure_parts,
+            )
+            structure_reports[config_name] = structure_plan.report()
         # Built once for the whole trim: a trigger names a control, not the part
         # it happens to be filed under, so attribution has to see every mesh the
         # config selected rather than only the declaring part's.
@@ -1881,7 +1919,10 @@ def write_generated_jbeam_and_configs(
             prop_node_positions,
             config_trigger_owners,
             conversion,
+            structure_plan.required_parts if structure_plan is not None else None,
         )
+        if structure_plan is not None:
+            structure_reports[config_name]["generatedParts"] = generated_parts_for_source
 
         clone_source_part_ids = selected_part_ids | set(generated_parts_for_source)
         for source_part_id in sorted(clone_source_part_ids):
@@ -2043,9 +2084,15 @@ def write_generated_jbeam_and_configs(
                 target_hand,
             )
 
-            cloned_bodies.append(
-                clone_part_for_target(
-                    part_body,
+            # 2026-10-20: Physical edits address authored table rows. Apply
+            # before cloning can insert synthetic trigger-frame rows; visual
+            # decisions above still use the original geometry and references.
+            physical_body = (
+                structure_plan.rewrite(str(source_part_id), part_body)
+                if structure_plan is not None else part_body
+            )
+            cloned_body = clone_part_for_target(
+                    physical_body,
                     str(source_part_id),
                     target_hand,
                     new_part_id,
@@ -2065,8 +2112,19 @@ def write_generated_jbeam_and_configs(
                     part_light_placements,
                     light_pattern_bulb_slot_types(context),
                     part_beam_options,
+                    structure_plan.positions if structure_plan is not None else (),
                 )
-            )
+            if structure_plan is not None and structure_plan.positions:
+                from beamxp.jbeam_structure_visuals import preserve_structure_visuals
+                cloned_body = preserve_structure_visuals(
+                    core, cloned_body, prop_node_positions,
+                    {**prop_node_positions, **structure_plan.positions}, inherited_options,
+                    next((part_instance_variable_scope(selected, instance)
+                          for instance in selected_part_instances(selected)
+                          if str(instance.get("part_id")) == str(source_part_id)), {}),
+                    source_body=part_body,
+                )
+            cloned_bodies.append(cloned_body)
 
         for relocation in slot_pair_plan_relocations(slot_plan):
             source_part_id = str(relocation.get("partId") or "")
@@ -2140,6 +2198,12 @@ def write_generated_jbeam_and_configs(
         ]
         contents = "\n".join(header) + "\n" + ",".join(repaired_bodies) + "\n}\n"
         write_text_file(jbeam_dir / "handdrive_visual_conversion.jbeam", contents, encoding="utf-8")
+    if structure_reports:
+        write_text_file(
+            output_vehicle_dir / "jbeam" / "structure_fixes.report.json",
+            json.dumps({"experimental": True, "configs": structure_reports}, indent=2),
+            encoding="utf-8",
+        )
     return generated_configs
 
 
