@@ -1629,7 +1629,7 @@ class MultiPartPreviewTests(FinalMaskPreviewFixture):
             (),
         )
 
-    def test_masked_layer_uses_only_opacity_detection_regions(self) -> None:
+    def test_masked_layer_falls_back_to_opacity_after_empty_ordinary_checks(self) -> None:
         dash = part("dash")
         materials_member = "vehicles/lc500/main.materials.json"
         base_member = "vehicles/lc500/textures/intemis.dds"
@@ -1717,7 +1717,10 @@ class MultiPartPreviewTests(FinalMaskPreviewFixture):
                 patch.object(
                     rhd,
                     "scoped_parts_using_material",
-                    return_value=[(dash, binding)],
+                    side_effect=lambda _archive, _loaded, member, _scope: [(dash,
+                        replace(binding, stage_key="opacityMap", kind="scalar",
+                                texture_member=mask_member)
+                        if member == mask_member else binding)],
                 ),
                 patch.object(
                     rhd,
@@ -1725,6 +1728,9 @@ class MultiPartPreviewTests(FinalMaskPreviewFixture):
                     return_value=("lc500_intemissive-material",),
                 ),
                 patch.object(rhd, "extract_archive_member", side_effect=extracted),
+                patch.object(rhd, "material_mesh_seam_extents", return_value=None),
+                patch.object(rhd, "detect_layer_regions_with_glyph_lab",
+                             return_value=rhd.RegionDetection(source="colour", detected=0)) as ordinary,
                 patch.object(
                     rhd,
                     "detect_flip_regions_by_uv_island",
@@ -1741,8 +1747,8 @@ class MultiPartPreviewTests(FinalMaskPreviewFixture):
                 patch.object(
                     rhd,
                     "normal_maps_for_layer_bindings",
-                    side_effect=AssertionError("masked layers must not inspect normals"),
-                ),
+                    return_value=(),
+                ) as normals,
             ):
                 result = rhd.build_rhd_texture(
                     archive,
@@ -1757,9 +1763,12 @@ class MultiPartPreviewTests(FinalMaskPreviewFixture):
                     masks=masks,
                     log=lambda *_a: None,
                 )
+                ordinary.assert_called_once()
+                self.assertTrue(normals.called)
 
         self.assertEqual(planned_regions, [(0, 1, 4, 3)])
         self.assertEqual(result.report["detection_authority"], "opacity_mask")
+        self.assertTrue(result.report["opacity_fallback_used"])
         self.assertFalse(result.report["skewed_region_filter_applied"])
         self.assertEqual(
             [(step["x"], step["y"], step["w"], step["h"])
@@ -2684,6 +2693,10 @@ class MultiPartPreviewTests(FinalMaskPreviewFixture):
         self.assertIn("preview_export", phases)
         self.assertIn("resolve_materials", phases)
         self.assertIn("build_domain_masks", phases)
+        for phase in ("sweep_parts", "export_part_dae"):
+            updates = [event for event in events if event["phase"] == phase]
+            self.assertEqual([event["current"] for event in updates], [0, 1, 1, 2])
+            self.assertTrue(all(event["total"] == 2 for event in updates))
         correction_updates = [
             event for event in events
             if event["phase"] == "correct_textures" and event["event"] == "progress"

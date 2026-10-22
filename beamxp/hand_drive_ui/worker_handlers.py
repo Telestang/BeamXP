@@ -24,20 +24,23 @@ def _stage_span(stage: int, stage_total: int) -> tuple[float, float]:
     return sum(weights[: stage - 1]) / total, sum(weights[:stage]) / total
 
 
-# Where a stage's phases sit inside it, as (start, end) of that stage's share.
-#
-# Only stage five needs this, and it needs it badly: on an lc500 build it is
-# 89 of the 114 seconds, and it runs three phases back to back, each counting
-# something different. Masks count textures (34 of them, 30 s), corrections
-# count groups (28 of them, 54 s), and the export around them counts nothing.
-# Given the whole stage, each would drive the bar from its start to its end
-# and the next would drag it back; given a slice, they hand over.
-#
-# 2026-09-07: measured off a recorded build, not guessed -- the phases are
-# sequential, and the split is roughly where the time goes.
+# 2026-10-22: detection now runs before final masks and correction. Each
+# sequential phase needs its own slice; treating detection as a whole stage
+# either hides its work or fills the bar before correction even starts.
+# The Percheron replay (4 workers, 142 s) spent 52 s on symmetry, 4 s preparing
+# masks, 37 s detecting, 19 s on final masks and 27 s correcting. Rounded
+# shares reserve a little room for material resolution and final output.
 STAGE_PHASE_SPANS: dict[tuple[int, str], tuple[float, float]] = {
-    (5, "build_domain_masks"): (0.05, 0.40),
-    (5, "correct_textures"): (0.40, 0.92),
+    (5, "resolve_materials"): (0.00, 0.01),
+    (5, "sweep_parts"): (0.01, 0.36),
+    (5, "prepare_surgery_masks"): (0.36, 0.39),
+    (5, "detect_surgery_glyphs"): (0.39, 0.64),
+    (5, "qualify_surgery"): (0.64, 0.65),
+    (5, "build_domain_masks"): (0.65, 0.78),
+    (5, "correct_textures"): (0.78, 0.94),
+    (5, "write_blender_preview_assets"): (0.94, 0.95),
+    (5, "export_part_dae"): (0.95, 0.99),
+    (5, "write_preview_report"): (0.99, 1.00),
 }
 
 
@@ -85,7 +88,7 @@ class WorkerHandlersMixin:
             self.status_var.set(str(payload))
             return
 
-        self._set_busy(False)
+        self._set_busy(False, complete=kind == "build_success")
         if kind == "build_success":
             result: core.BuildResult = payload
             plate_note = ""
@@ -143,7 +146,12 @@ class WorkerHandlersMixin:
         except (TypeError, ValueError):
             current = total = None
 
-        if phase == "build_domain_masks" and total and current is not None:
+        if phase == "prepare_surgery_masks" and total and current is not None:
+            message = f"Glyph detection masks — {current}/{total} atlas files"
+        elif phase == "detect_surgery_glyphs" and total and current is not None:
+            workers = int(payload.get("workers") or 1)
+            message = f"Glyph detection — {current}/{total} material groups checked ({workers} worker(s))"
+        elif phase == "build_domain_masks" and total and current is not None:
             message = f"UV masks — {current}/{total} atlas files"
         elif phase == "correct_textures" and total and current is not None:
             remaining = int(payload.get("remaining_corrections") or 0)
@@ -165,6 +173,10 @@ class WorkerHandlersMixin:
         within = 0.0
         if current is not None and total is not None and total > 0:
             within = max(0.0, min(1.0, current / total))
+        elif (stage, phase) in STAGE_PHASE_SPANS and payload.get("event") == "end":
+            # 2026-10-22: uncounted phases (and empty detection sets) finish
+            # their own slice, without claiming the rest of texture export.
+            within = 1.0
         phase_start, phase_end = STAGE_PHASE_SPANS.get((stage, phase), (0.0, 1.0))
         within = phase_start + within * (phase_end - phase_start)
         stage_start, stage_end = _stage_span(stage, stage_total)

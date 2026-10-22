@@ -25,6 +25,39 @@ import numpy as np
 Bounds = tuple[int, int, int, int]
 
 
+def regions_share_texels(first: Bounds, first_mask, second: Bounds, second_mask) -> bool:
+    """2026-10-22: Test mark support, excluding contact between empty margins."""
+    ax, ay, aw, ah = first
+    bx, by, bw, bh = second
+    x0, y0 = max(ax, bx), max(ay, by)
+    x1, y1 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    if x1 <= x0 or y1 <= y0:
+        return False
+    left = True if first_mask is None else first_mask[y0 - ay:y1 - ay, x0 - ax:x1 - ax]
+    right = True if second_mask is None else second_mask[y0 - by:y1 - by, x0 - bx:x1 - bx]
+    return bool(np.any(left & right))
+
+
+def opacity_region_masks(image, domain, unpadded, padded, threshold):
+    """2026-10-22: Carry each opacity mark, including its faint edge pixels.
+
+    Padding may include another label; only components seeded by this mark's
+    unpadded detection belong to it. scipy labels the authored foreground so
+    the same support can survive rescaling, deduplication and flip planning.
+    """
+    from scipy import ndimage
+
+    intensity = np.max(image[:, :, :3], axis=2)
+    labels, _count = ndimage.label(intensity > 0, structure=np.ones((3, 3), dtype=bool))
+    seeds = (intensity > max(int(threshold), 0)) & domain
+    masks = []
+    for (x, y, w, h), (px, py, pw, ph) in zip(unpadded, padded):
+        owned = np.unique(labels[y:y + h, x:x + w][seeds[y:y + h, x:x + w]])
+        owned = owned[owned != 0]
+        masks.append(np.isin(labels[py:py + ph, px:px + pw], owned))
+    return masks
+
+
 def paint_region_mask(
     target: np.ndarray,
     bounds: Bounds,

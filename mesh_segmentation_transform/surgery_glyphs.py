@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
+from functools import partial
+from threading import Lock
 
 import numpy as np
 from PIL import Image
@@ -71,25 +73,48 @@ def _detect_group(tasks, output_directory, context, *, log=None):
 
     ledger = rhd.SharedLayerRegionLedger()
     results = []
-    for task in tasks:
-        if not task.detect:
-            continue
+
+    def detect(task, opacity_fallback):
+        rhd.build_rhd_texture(
+            context["archive"], context["loaded"], task.member, output_directory,
+            context["config"], context["mser_config"], context["relief_mser_config"],
+            part_scope=list(task.part_scope), material_scope=(task.material,),
+            material_layer_scope=(task.material_layer_scope,), masks=task.masks,
+            detection_session=context["session"], detection_size=task.detection_size,
+            shared_layer_regions=ledger, detect_only=True, require_glyph_detection=True,
+            opacity_fallback=opacity_fallback, log=lambda _line: None,
+        )
+
+    sources = [task for task in tasks if task.detect]
+    completed = []
+    for task in sources:
         try:
-            rhd.build_rhd_texture(
-                context["archive"], context["loaded"], task.member, output_directory,
-                context["config"], context["mser_config"], context["relief_mser_config"],
-                part_scope=list(task.part_scope), material_scope=(task.material,),
-                material_layer_scope=(task.material_layer_scope,), masks=task.masks,
-                detection_session=context["session"], detection_size=task.detection_size,
-                shared_layer_regions=ledger, detect_only=True, require_glyph_detection=True,
-                log=lambda _line: None,
-            )
+            detect(task, False)
         except Exception as exc:
             if log is None:
                 raise
             # 2026-09-20: failed detection supplies no surgery evidence. The
             # ordinary correction task retains its existing retry/report path.
             log(f"  ! no surgery glyph evidence for {task.member}: {type(exc).__name__}: {exc}")
+            continue
+        completed.append(task)
+
+    # 2026-10-22: opacity is a fallback for this material and exact part scope,
+    # never an additional donor alongside resolved ordinary glyphs. A failed
+    # ordinary check is not evidence of absence and must not enable fallback.
+    if len(completed) == len(sources) and not any(e.regions for e in ledger.layers.values()):
+        for task in completed:
+            if not ledger.layers[task.member.lower()].opacity_sources:
+                continue
+            try:
+                detect(task, True)
+            except Exception as exc:
+                if log is None:
+                    raise
+                ledger.layers.pop(task.member.lower(), None)
+                log(f"  ! no opacity fallback evidence for {task.member}: {type(exc).__name__}: {exc}")
+    for task in completed:
+        if task.member.lower() not in ledger.layers:
             continue
         results.append((
             evidence_key(task.member, task.material, task.material_layer_scope),
@@ -106,6 +131,12 @@ def _detect_group_worker(tasks, output_directory):
     return results, rhd.TIMINGS.snapshot()
 
 
+def _note_detection_done(group_index, report, future):
+    # 2026-10-22: failed workers count only after their serial retry finishes.
+    if not future.cancelled() and future.exception() is None:
+        report(group_index)
+
+
 def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log, progress=None):
     """2026-09-20: Detect every source once, before choosing any rigid faces.
 
@@ -119,7 +150,12 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
     tasks = []
     sizes = {}
     mask_cache = {}
-    for member, entries in bindings.items():
+    for texture_index, (member, entries) in enumerate(bindings.items(), 1):
+        rhd.emit_progress(
+            progress, "begin", "prepare_surgery_masks",
+            f"Preparing glyph detection masks for {member}",
+            current=texture_index - 1, total=len(bindings),
+        )
         grouped = {}
         for job in rhd.correction_jobs_for_texture(loaded, entries):
             grouped.setdefault((job.material, job.materials_member, job.material_key), []).append(job)
@@ -150,19 +186,41 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
                 member, material, tuple(parts), mask_cache[key], 0,
                 (materials_member, material_key), symbols=frozenset(symbols),
             ))
+        rhd.emit_progress(
+            progress, "end", "prepare_surgery_masks",
+            f"Prepared glyph detection masks for {texture_index}/{len(bindings)} atlas files",
+            current=texture_index, total=len(bindings),
+        )
     rhd.assign_group_detection_size(tasks, sizes.get)
     groups = rhd.shared_layer_task_groups(tasks)
     workers = rhd.texture_correction_worker_count(config, len(groups))
     evidence = {}
+    completed = set()
+    completed_lock = Lock()
+
+    def report_completed(index):
+        # 2026-10-22: callbacks report completion immediately while evidence
+        # stays in submission order. Keep counts and events ordered together.
+        with completed_lock:
+            if index in completed:
+                return
+            completed.add(index)
+            rhd.emit_progress(
+                progress, "progress", "detect_surgery_glyphs",
+                f"Checked glyphs for {len(completed)}/{len(groups)} material groups",
+                current=len(completed), total=len(groups), workers=workers,
+            )
 
     def record(values, index):
         evidence.update(values)
-        rhd.emit_progress(
-            progress, "progress", "detect_surgery_glyphs",
-            f"Detected glyphs for {index}/{len(groups)} material groups",
-        )
+        report_completed(index)
 
     log(f"Detecting glyphs for mesh surgery and texture correction ({len(groups)} material groups)")
+    rhd.emit_progress(
+        progress, "begin", "detect_surgery_glyphs",
+        f"Checking glyphs for {len(groups)} material groups on {workers} worker(s)",
+        current=0, total=len(groups), workers=workers,
+    )
     if workers > 1:
         with ProcessPoolExecutor(
             max_workers=workers, initializer=rhd._texture_worker_init,
@@ -170,6 +228,8 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
         ) as pool:
             futures = [pool.submit(_detect_group_worker, tuple(t for _, t in group), output_directory)
                        for group in groups]
+            for index, future in enumerate(futures, 1):
+                future.add_done_callback(partial(_note_detection_done, index, report_completed))
             failed = []
             for index, future in enumerate(futures, 1):
                 try:
@@ -187,7 +247,20 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
     else:
         for index, group in enumerate(groups, 1):
             record(_detect_group(tuple(t for _, t in group), output_directory, context, log=log), index)
+    rhd.emit_progress(
+        progress, "end", "detect_surgery_glyphs",
+        f"Checked glyphs for {len(completed)}/{len(groups)} material groups",
+        current=len(completed), total=len(groups), workers=workers,
+    )
+    rhd.emit_progress(
+        progress, "begin", "qualify_surgery",
+        "Matching detected glyphs to mesh faces", current=0, total=1,
+    )
     gate_surgery_candidates(loaded, tasks, evidence, sweep_cache, config, log)
+    rhd.emit_progress(
+        progress, "end", "qualify_surgery",
+        "Matched detected glyphs to mesh faces", current=1, total=1,
+    )
     return evidence
 
 

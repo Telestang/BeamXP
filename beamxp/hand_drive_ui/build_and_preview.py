@@ -25,6 +25,9 @@ PROGRESS_EASE_SHARE = 0.18
 # worth another twenty ticks, and it lets the loop stop rather than idle.
 PROGRESS_EASE_EPSILON = 0.001
 
+# 2026-10-22: let a successful build visibly reach the right edge before hiding.
+PROGRESS_COMPLETE_HOLD_MS = 400
+
 
 class BuildAndPreviewMixin:
     """Settings persistence, build launch, Blender preview, mesh-scene generation, and worker polling."""
@@ -108,7 +111,7 @@ class BuildAndPreviewMixin:
         except Exception as exc:
             self._show_error("Import failed", str(exc))
 
-    def _set_busy(self, busy: bool) -> None:
+    def _set_busy(self, busy: bool, *, determinate: bool = False, complete: bool = False) -> None:
         self.worker_running = busy
         # Build + Install and Blender Preview are vehicle-scoped like the rest,
         # so finishing a build must not re-enable them over an empty window.
@@ -117,12 +120,28 @@ class BuildAndPreviewMixin:
             if busy:
                 self._reset_progress()
                 self.busy_progress.grid()
-                self._sweep_progress()
+                if determinate:
+                    self._advance_progress(0.0)
+                else:
+                    self._sweep_progress()
             else:
                 self._cancel_progress_ease()
+                self._cancel_progress_hide()
                 self.busy_progress.stop()
                 self._progress_sweeping = False
-                self.busy_progress.grid_remove()
+                if complete:
+                    # 2026-10-22: the queue may deliver the final stage and
+                    # success together, before an easing frame can be drawn.
+                    self._progress_fraction = self._progress_target = 1.0
+                    self.busy_progress.configure(
+                        mode="determinate", maximum=PROGRESS_RESOLUTION,
+                        value=PROGRESS_RESOLUTION,
+                    )
+                    self._progress_hide_after = self.after(
+                        PROGRESS_COMPLETE_HOLD_MS, self._hide_progress,
+                    )
+                else:
+                    self.busy_progress.grid_remove()
         if hasattr(self, "preview_output_combo"):
             if busy or not self.preview_output_to_config:
                 self.preview_output_combo.configure(state="disabled")
@@ -138,10 +157,24 @@ class BuildAndPreviewMixin:
     # ------------------------------------------------------------------
 
     def _reset_progress(self) -> None:
+        self._cancel_progress_ease()
+        self._cancel_progress_hide()
+        self.busy_progress.stop()
+        self.busy_progress.configure(mode="determinate", maximum=PROGRESS_RESOLUTION, value=0)
         self._progress_fraction = 0.0
         self._progress_target = 0.0
         self._progress_sweeping = False
-        self._cancel_progress_ease()
+        self._progress_determinate = False
+
+    def _cancel_progress_hide(self) -> None:
+        handle = getattr(self, "_progress_hide_after", None)
+        if handle is not None:
+            self.after_cancel(handle)
+        self._progress_hide_after = None
+
+    def _hide_progress(self) -> None:
+        self._progress_hide_after = None
+        self.busy_progress.grid_remove()
 
     def _cancel_progress_ease(self) -> None:
         handle = getattr(self, "_progress_ease_after", None)
@@ -163,7 +196,10 @@ class BuildAndPreviewMixin:
         default: fast enough to read as agitation rather than activity.
         """
         bar = getattr(self, "busy_progress", None)
-        if bar is None or getattr(self, "_progress_sweeping", False):
+        # 2026-10-22: a status-only event during a build must keep the fill;
+        # indeterminate animation is only for operations with no progress total.
+        if (bar is None or getattr(self, "_progress_sweeping", False)
+                or getattr(self, "_progress_determinate", False)):
             return
         self._cancel_progress_ease()
         bar.configure(mode="indeterminate", maximum=PROGRESS_RESOLUTION, value=0)
@@ -186,6 +222,7 @@ class BuildAndPreviewMixin:
             return
         fraction = max(0.0, min(1.0, fraction))
         fraction = max(fraction, getattr(self, "_progress_target", 0.0))
+        self._progress_determinate = True
         if getattr(self, "_progress_sweeping", False):
             bar.stop()
             self._progress_sweeping = False
@@ -265,7 +302,7 @@ class BuildAndPreviewMixin:
             return
         self._commit_delta_from_ui()
         self._save_app_settings_from_ui()
-        self._set_busy(True)
+        self._set_busy(True, determinate=True)
         self.status_var.set("Building XP conversion zip...")
         worker = threading.Thread(target=self._build_worker, args=(install,), daemon=True)
         worker.start()

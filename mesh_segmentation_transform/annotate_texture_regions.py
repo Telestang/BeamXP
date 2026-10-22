@@ -4656,6 +4656,16 @@ def _merge_region_group_candidates(
     cell_size = max(distance + int(np.sqrt(min_union_area)), 16)
     parent = list(range(len(box_tuples)))
     bounds = [(x, y, x + w, y + h) for x, y, w, h in box_tuples]
+    # 2026-10-22: opacity boxes already represent foreground components.
+    # Empty corners of their rectangles cannot establish a shared mark, even
+    # after a union grows over another box (Percheron AC/trailer controls).
+    opacity_ink = (
+        np.max(image[:, :, :3], axis=2) > max(int(config.opacity_mask_threshold), 0)
+        if config.box_source == "opacity_mask" else None
+    )
+    if opacity_ink is not None and uv_mask is not None:
+        opacity_ink &= uv_mask
+    support_boxes = [list(candidate.members) for candidate in seed_candidates]
 
     island = [0] * len(box_tuples)
     if uv_mask is not None and config.enable_island_bounded_grouping:
@@ -4724,6 +4734,18 @@ def _merge_region_group_candidates(
         """Attach one resolved root to another, growing the surviving bounds."""
         parent[other_root] = root
         bounds[root] = rect
+        support_boxes[root].extend(support_boxes[other_root])
+
+    def overlap_has_shared_ink(root: int, other_root: int) -> bool:
+        if opacity_ink is None:
+            return True
+        for ax, ay, aw, ah in support_boxes[root]:
+            for bx, by, bw, bh in support_boxes[other_root]:
+                x0, y0 = max(ax, bx, 0), max(ay, by, 0)
+                x1, y1 = min(ax + aw, bx + bw, width), min(ay + ah, by + bh, height)
+                if x1 > x0 and y1 > y0 and opacity_ink[y0:y1, x0:x1].any():
+                    return True
+        return False
 
     def root_box(root: int) -> tuple[int, int, int, int]:
         x0, y0, x1, y1 = bounds[root]
@@ -5006,6 +5028,8 @@ def _merge_region_group_candidates(
         other_root = find(other)
         if root == other_root:
             continue
+        if not overlap_has_shared_ink(root, other_root):
+            continue
         rect = merged_bounds(root, other_root)
         if not merged_pre_domain_ok(rect) or not merged_strict_region_ok(rect):
             continue
@@ -5042,6 +5066,8 @@ def _merge_region_group_candidates(
                 root = find(root)
                 other_root = find(other_root)
                 if root == other_root:
+                    continue
+                if not overlap_has_shared_ink(root, other_root):
                     continue
                 rect = merged_bounds(root, other_root)
                 if not merged_pre_domain_ok(rect) or not merged_strict_region_ok(rect):
@@ -6024,7 +6050,18 @@ def _step_fitted_region_domain(
     worst_kept = 1.0
     for index, group in enumerate(groups):
         outline = rotations[index] if index < len(rotations) else None
-        if outline:
+        if config.box_source == "opacity_mask":
+            # 2026-10-22: an authored mark's empty box corners are not part of
+            # its surface. Keep the same coverage gate, measured on visible
+            # texels (the Percheron defrost icon fits despite its box overhang).
+            x, y, w, h = group
+            ink = np.max(image[y:y + h, x:x + w, :3], axis=2) > max(
+                int(config.opacity_mask_threshold), 0
+            )
+            coverage = np.count_nonzero(ink & uv_mask[y:y + h, x:x + w]) / max(
+                np.count_nonzero(ink), 1
+            )
+        elif outline:
             coverage = outline_uv_coverage(uv_mask, outline, domain)
             measured_outline += 1
         else:
@@ -6056,6 +6093,9 @@ def _step_fitted_region_domain(
         rejected=tuple(rejected),
         rotations=tuple(_rotations_for_subset(rotations, groups, kept)),
         detail=(
+            "opacity coverage measured on visible texels; "
+            if config.box_source == "opacity_mask" else ""
+        ) + (
             f"keep >= {minimum:.0%} of the fitted shape on one UV island, with "
             f"no recovery; measured {measured_outline} rotated outline"
             f"{'s' if measured_outline != 1 else ''} and {measured_circle} "
@@ -7458,8 +7498,19 @@ def _step_overlap_group(
     groups = list(state.groups)
     domain = state.domain or build_uv_domain_index(uv_mask)
 
+    def collapse_overlaps(items):
+        # 2026-10-22: the post-fit pass must use the same opacity ownership
+        # rule as the raw-box pass, or it silently recreates the rejected join.
+        if config.box_source == "opacity_mask":
+            candidates = overlap_region_group_candidates(
+                np.asarray(items, dtype=np.int32).reshape(-1, 4),
+                image, config, uv_mask, domain, defer_domain_validation=True,
+            )
+            return [candidate.bounds for candidate in candidates], len(items) - len(candidates)
+        return force_overlapping_groups(items)
+
     if not config.enable_circular_groups or len(groups) < 2:
-        groups, forced = force_overlapping_groups(groups)
+        groups, forced = collapse_overlaps(groups)
         groups.sort(key=lambda group: (group[1], group[0]))
         return DetectionState(
             state.boxes, groups, domain=domain,
@@ -7606,7 +7657,7 @@ def _step_overlap_group(
     # The circle merge is selective by design -- it only reconnects a control
     # whose cardinal arms earned a UV-valid inscribed circle.  Whatever it
     # leaves behind still has to come out of this stage non-overlapping.
-    merged, forced = force_overlapping_groups(merged)
+    merged, forced = collapse_overlaps(merged)
     merged.sort(key=lambda group: (group[1], group[0]))
 
     return DetectionState(

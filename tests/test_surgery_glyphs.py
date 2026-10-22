@@ -5,6 +5,7 @@ from __future__ import annotations
 import pickle
 import tempfile
 import unittest
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -176,6 +177,105 @@ class DetectionReuseTests(unittest.TestCase):
                 outcomes = rhd._run_texture_correction_task_group((task,), directory, context)
                 self.assertIsNone(outcomes[0].error)
                 detector.assert_called_once()
+
+
+class DetectionProgressTests(unittest.TestCase):
+    def check_progress(self, *, workers=2, retry=False):
+        events = []
+        observed_before_first = []
+        observed_at_retry = []
+        part = SimpleNamespace(key="panel")
+
+        def completed():
+            return [event["current"] for event in events
+                    if event["phase"] == "detect_surgery_glyphs" and event["event"] == "progress"]
+
+        def values(tasks):
+            task = tasks[0]
+            return [(surgery.evidence_key(task.member, task.material, task.material_layer_scope), task.member)]
+
+        class FirstFuture(Future):
+            def result(self, timeout=None):
+                if not self.done():
+                    observed_before_first.extend(completed())
+                    if retry:
+                        self.set_exception(RuntimeError("worker unavailable"))
+                    else:
+                        self.set_result(self.outcome)
+                return super().result(timeout)
+
+        class Pool:
+            def __init__(self, **kwargs):
+                self.count = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def submit(self, _function, tasks, _directory):
+                self.count += 1
+                outcome = (values(tasks), None)
+                if self.count == 1:
+                    future = FirstFuture()
+                    future.outcome = outcome
+                else:
+                    future = Future()
+                    future.set_result(outcome)
+                return future
+
+        def detect(tasks, *_args, **_kwargs):
+            observed_at_retry.extend(completed())
+            return values(tasks)
+
+        bindings = {member: [(part, SimpleNamespace(
+            dae_material=member, materials_member="materials", material_key=member,
+            stage_key="baseColorMap",
+        ))] for member in ("first", "second")}
+
+        def jobs(_loaded, entries):
+            binding = entries[0][1]
+            return [SimpleNamespace(material=binding.dae_material, materials_member="materials",
+                                    material_key=binding.material_key, part=part, symbols={"panel"})]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            source = directory / "source.png"
+            Image.new("RGBA", (16, 16)).save(source)
+            context = {"archive": object(), "loaded": SimpleNamespace(path=directory / "source.dae"),
+                       "config": rhd.RhdTextureConfig(texture_job_workers=workers),
+                       "mser_config": None, "relief_mser_config": None}
+            with (
+                patch.object(rhd, "correction_jobs_for_texture", side_effect=jobs),
+                patch.object(rhd, "extract_archive_member", return_value=source),
+                patch.object(rhd, "build_domain_masks", return_value=object()),
+                patch.object(surgery, "ProcessPoolExecutor", Pool),
+                patch.object(surgery, "_detect_group", side_effect=detect),
+                patch.object(surgery, "gate_surgery_candidates"),
+            ):
+                evidence = surgery.prepare_surgery_glyphs(
+                    bindings, context, directory, {}, lambda _: None, progress=events.append,
+                )
+        self.assertEqual(list(evidence.values()), ["second", "first"] if retry else ["first", "second"])
+        self.assertEqual(completed(), [1, 2])
+        for phase in ("prepare_surgery_masks", "detect_surgery_glyphs", "qualify_surgery"):
+            updates = [event for event in events if event["phase"] == phase]
+            self.assertEqual(updates[0]["current"], 0)
+            self.assertEqual(updates[-1]["current"], updates[-1]["total"])
+        return observed_before_first, observed_at_retry
+
+    def test_parallel_completions_are_reported_before_waiting_for_first_group(self):
+        before, _ = self.check_progress()
+        self.assertEqual(before, [1])
+
+    def test_failed_worker_is_counted_once_after_retry(self):
+        before, at_retry = self.check_progress(retry=True)
+        self.assertEqual(before, [1])
+        self.assertEqual(at_retry, [1])
+
+    def test_serial_detection_has_the_same_counters(self):
+        self.check_progress(workers=1)
 
 
 if __name__ == "__main__":

@@ -148,7 +148,9 @@ from mesh_segmentation_transform.export_timings import (  # noqa: E402
     timed,
 )
 from mesh_segmentation_transform.region_masks import (  # noqa: E402
+    opacity_region_masks,
     paint_region_mask,
+    regions_share_texels,
     scale_region_mask,
     union_region_masks,
 )
@@ -1875,11 +1877,11 @@ def authoritative_visibility_masks_for_layer_bindings(
 ) -> tuple[CompanionMap, ...]:
     """Return archive-backed opacity maps which fully govern this layer.
 
-    A visibility mask is authoritative only when every concrete use of the
-    physical texture has an opacity map in the same material stage.  This
-    avoids suppressing valid colour evidence when a texture is shared by one
-    masked and one unmasked material.  The opacity texture's own job remains
-    self-authoritative and therefore never resolves back to itself here.
+    2026-10-22: this establishes fallback availability, not detector precedence.
+    Every concrete use must have an opacity map in the same material stage;
+    a masked use cannot supply fallback evidence for an unmasked one. The
+    caller must first exhaust ordinary glyph detection. The opacity texture's
+    own job reads itself directly and therefore never resolves itself here.
     """
     texture_key = texture_member.lower()
     found: list[CompanionMap] = []
@@ -4104,6 +4106,7 @@ def apply_masked_flip(
     occlusion_detail_floor: float = 0.0,
     occlusion_min_detail_coverage: float = 0.0,
     occlusion_detail_rim_px: int = 0,
+    feather_region_boundary: bool = False,
 ) -> int:
     """Flip a rectangle's contents in place, writing only through a stencil.
 
@@ -4137,6 +4140,10 @@ def apply_masked_flip(
     window = image[y0:y1, x0:x1]
     mask = stencil[y0:y1, x0:x1]
     flip = np.fliplr if axis == "horizontal" else np.flipud
+    # 2026-10-22: opacity support limits ownership, while feathering still
+    # belongs at the padded region boundary. Feathering each thin stroke
+    # blends old and corrected letters together into a ghost image.
+    feather_mask = mask & flip(mask) if feather_region_boundary else None
     if region_mask is not None:
         # Closed over the flip inside the *clamped* window, which is the frame
         # the exchange below is computed in.  Closing it over the unclamped
@@ -4193,7 +4200,9 @@ def apply_masked_flip(
         samples = _restore_scalar_local_background(
             samples, destination_background, source_background
         )
-    alpha_map = _boundary_alpha(both, boundary_blend_px)
+    alpha_map = _boundary_alpha(
+        both if feather_mask is None else feather_mask, boundary_blend_px
+    )
     if normal_detail_gate and negate_channel is not None:
         detail_alpha = _detail_alpha_from_activity(
             activity,
@@ -4678,6 +4687,7 @@ def apply_masked_rotated_flip(
     occlusion_detail_floor: float = 0.0,
     occlusion_min_detail_coverage: float = 0.0,
     occlusion_detail_rim_px: int = 0,
+    feather_region_boundary: bool = False,
 ) -> int:
     """Flip a fitted outline in place along one of its local directions.
 
@@ -4717,6 +4727,7 @@ def apply_masked_rotated_flip(
         & partner_inside_image
         & stencil[partner_y, partner_x]
     )
+    feather_mask = exchangeable if feather_region_boundary else None
     if region_mask is not None:
         marked = region_mask[y0:y1, x0:x1]
         reflected = region_mask[partner_y, partner_x] & partner_inside_image
@@ -4792,7 +4803,9 @@ def apply_masked_rotated_flip(
             background[absolute_y, absolute_x],
             reflected_background[dest_y, dest_x],
         )
-    alpha_map = _boundary_alpha(exchangeable, boundary_blend_px)
+    alpha_map = _boundary_alpha(
+        exchangeable if feather_mask is None else feather_mask, boundary_blend_px
+    )
     if normal_detail_gate and reflect_normals:
         detail_alpha = _detail_alpha_from_activity(
             activity[y0:y1, x0:x1],
@@ -5035,6 +5048,7 @@ def apply_flip_plan(
                 occlusion_detail_floor,
                 occlusion_min_detail_coverage,
                 occlusion_detail_rim_px,
+                feather_region_boundary=step.stencil == STENCIL_REGION,
             )
             continue
         moved += apply_masked_flip(
@@ -5061,6 +5075,7 @@ def apply_flip_plan(
             occlusion_detail_floor,
             occlusion_min_detail_coverage,
             occlusion_detail_rim_px,
+            feather_region_boundary=step.stencil == STENCIL_REGION,
         )
     return moved
 
@@ -5159,6 +5174,8 @@ def _deduplicate_region_detections_uninstrumented(
     regions: list[tuple[int, int, int, int]],
     rotations: list[tuple[tuple[float, float], ...] | None] | None = None,
     masks: list[np.ndarray | None] | None = None,
+    *,
+    preserve_disjoint_marks: bool = False,
 ) -> tuple[
     list[tuple[int, int, int, int]],
     list[tuple[tuple[float, float], ...] | None],
@@ -5198,6 +5215,19 @@ def _deduplicate_region_detections_uninstrumented(
     maskless = [mask is None for mask in incoming_masks]
     removed = 0
 
+    def duplicates(left: int, right: int) -> bool:
+        if not (_rectangles_overlap(deduplicated[left], deduplicated[right])
+                or _near_duplicate_rectangles(deduplicated[left], deduplicated[right])):
+            return False
+        # 2026-10-22: opacity padding is space to write a mark into, not
+        # evidence that two adjacent controls are the same mark.
+        if not preserve_disjoint_marks or (maskless[left] and maskless[right]):
+            return True
+        return any(
+            regions_share_texels(a, am, b, bm)
+            for a, am in mask_parts[left] for b, bm in mask_parts[right]
+        )
+
     # Union bounds can create a new intersection with an earlier region, so a
     # single streaming pass is insufficient.  Keep merging until no pair has
     # positive-area overlap (while retaining the near-duplicate tolerance used
@@ -5225,11 +5255,7 @@ def _deduplicate_region_detections_uninstrumented(
         # are the lexicographically first pairs available.
         if grown is not None:
             for left in range(min(clean, grown)):
-                if _rectangles_overlap(
-                    deduplicated[left], deduplicated[grown]
-                ) or _near_duplicate_rectangles(
-                    deduplicated[left], deduplicated[grown]
-                ):
+                if duplicates(left, grown):
                     pair = (left, grown)
                     break
             if pair is None:
@@ -5238,11 +5264,7 @@ def _deduplicate_region_detections_uninstrumented(
         if pair is None:
             for left in range(clean, len(deduplicated)):
                 for right in range(left + 1, len(deduplicated)):
-                    if _rectangles_overlap(
-                        deduplicated[left], deduplicated[right]
-                    ) or _near_duplicate_rectangles(
-                        deduplicated[left], deduplicated[right]
-                    ):
+                    if duplicates(left, right):
                         pair = (left, right)
                         break
                 if pair is not None:
@@ -5386,6 +5408,8 @@ def merge_region_sets_with_rotations(
     extra_rotations: list[tuple[tuple[float, float], ...] | None] | None = None,
     primary_masks: list[np.ndarray | None] | None = None,
     extra_masks: list[np.ndarray | None] | None = None,
+    *,
+    preserve_disjoint_marks: bool = False,
 ) -> tuple[
     list[tuple[int, int, int, int]],
     int,
@@ -5415,7 +5439,11 @@ def merge_region_sets_with_rotations(
     incoming_masks = _padded_masks(extra_masks, len(extra))
     contributed = 0
     for box, rotation, mask in zip(extra, incoming_rotations, incoming_masks):
-        hits = [index for index, kept in enumerate(merged) if _rectangles_overlap(kept, box)]
+        hits = [
+            index for index, kept in enumerate(merged)
+            if _rectangles_overlap(kept, box)
+            and (not preserve_disjoint_marks or regions_share_texels(kept, masks[index], box, mask))
+        ]
         if not hits:
             merged.append(box)
             rotations.append(rotation)
@@ -6086,6 +6114,10 @@ class SharedLayerRegionEvidence:
     masks: tuple[np.ndarray | None, ...] = ()
     # 2026-09-08: None is unrestricted legacy evidence; () disables sharing.
     target_stage_keys: tuple[str, ...] | None = None
+    # 2026-10-22: availability is separate from the ordinary-first decision.
+    # Preserve both across surgery, domain restriction and worker hand-off.
+    opacity_sources: tuple[str, ...] = ()
+    opacity_fallback: bool = False
 
 
 @dataclass(slots=True)
@@ -6166,6 +6198,9 @@ class SharedLayerRegionLedger:
         combined_masks = own_masks
         contributors: list[str] = []
         member_key = member.lower()
+        preserve_disjoint_marks = bool(
+            self.layers.get(member_key) and self.layers[member_key].opacity_fallback
+        )
 
         for source_member, evidence in self.layers.items():
             if source_member == member_key or not evidence.regions:
@@ -6197,6 +6232,7 @@ class SharedLayerRegionLedger:
             if not donated:
                 continue
             contributors.append(source_member)
+            preserve_disjoint_marks |= evidence.opacity_fallback
             combined_regions.extend(box for box, _rotation, _mask in donated)
             combined_rotations.extend(rotation for _box, rotation, _mask in donated)
             combined_masks.extend(mask for _box, _rotation, mask in donated)
@@ -6204,7 +6240,8 @@ class SharedLayerRegionLedger:
         before = set(regions)
         combined_regions, combined_rotations, _removed, combined_masks = (
             deduplicate_region_detections(
-                combined_regions, combined_rotations, combined_masks
+                combined_regions, combined_rotations, combined_masks,
+                preserve_disjoint_marks=preserve_disjoint_marks,
             )
         )
         added_or_widened = sum(region not in before for region in combined_regions)
@@ -6265,6 +6302,8 @@ def _swallows_resolved_regions(
 def shared_layer_evidence_at_finest_resolution(
     detections: list[tuple[tuple[int, int], RegionDetection]],
     config: RhdTextureConfig,
+    *,
+    preserve_disjoint_marks: bool = False,
 ) -> SharedLayerRegionEvidence | None:
     """Retain native detection precision for cross-layer region sharing.
 
@@ -6295,6 +6334,7 @@ def shared_layer_evidence_at_finest_resolution(
             scaled.rotations,
             masks,
             scaled.masks,
+            preserve_disjoint_marks=preserve_disjoint_marks,
         )
     return SharedLayerRegionEvidence(
         size, tuple(regions), tuple(rotations), tuple(masks)
@@ -7144,10 +7184,14 @@ def _detect_flip_regions_in_view(
         else None
         for index in range(len(detected))
     ]
-    # 2026-09-02: the legacy pipeline reports rectangles and nothing finer, so
-    # every region here is its own whole box.  The glyph_lab front end takes a
-    # different route into the filters below and brings its texels with it.
+    # 2026-10-22: ordinary legacy detections remain rectangle-only. Opacity
+    # also supplies the authored pixels so padding cannot merge adjacent marks.
     detected_masks: list[np.ndarray | None] = [None] * len(detected)
+    if mser_config.box_source == "opacity_mask":
+        detected_masks = opacity_region_masks(
+            detection_bgr, detection_domain_mask,
+            detection.stages[-2].kept, detected, mser_config.opacity_mask_threshold,
+        )
     log(f"  [{source}] {len(detected)} region(s) detected across the work area")
 
     height, width = detection_mirror_mask.shape[:2]
@@ -7840,6 +7884,59 @@ def _texture_stem(member: str) -> str:
     return stem
 
 
+def _ordinary_layer_evidence_for_opacity_fallback(
+    archive, loaded, candidates, texture_member, output_directory,
+    config, mser_config, relief_mser_config, masks, detection_session,
+    detection_size, log,
+) -> SharedLayerRegionLedger:
+    """2026-10-22: Apply the group fallback policy to standalone corrections."""
+    sources = {texture_member: list(candidates)}
+    seen = set()
+    for part, binding in candidates:
+        key = (part.key, binding.dae_material, binding.materials_member, binding.material_key)
+        if key in seen:
+            continue
+        seen.add(key)
+        for layer in material_texture_layers_for_binding(archive, binding):
+            if layer.texture_member == texture_member:
+                continue
+            if (stage_keys_allow_detection((layer.stage_key,))
+                    and stage_keys_allow_correction((layer.stage_key,))):
+                sources.setdefault(layer.texture_member, []).append((part, layer))
+    sizes = {}
+    for member in sources:
+        with Image.open(extract_archive_member(archive, member)) as image:
+            sizes[member] = image.size
+    reference = detection_size or (
+        max(size[0] for size in sizes.values()), max(size[1] for size in sizes.values())
+    )
+    ledger = SharedLayerRegionLedger()
+    for member, bindings in sources.items():
+        size = sizes[member]
+        scoped_masks = masks
+        if size != (masks.mirror.shape[1], masks.mirror.shape[0]):
+            # 2026-10-22: retain authored UV topology, rebuild only pixel caches.
+            scoped_masks = DomainMasks(
+                _resize_bool_mask(masks.mirror, size), _resize_bool_mask(masks.rigid, size),
+                masks.conflict_coverage, masks.mirrored_triangles, masks.rigid_triangles,
+                masks.parts_analysed, mirrored_uv=masks.mirrored_uv,
+                mirrored_xyz=masks.mirrored_xyz,
+                island_triangle_groups=masks.island_triangle_groups,
+            )
+        build_rhd_texture(
+            archive, loaded, member, output_directory, config, mser_config, relief_mser_config,
+            part_scope=list({part.key: part for part, _ in bindings}.values()),
+            material_scope=tuple({binding.dae_material for _, binding in bindings}),
+            material_layer_scope=tuple({
+                (binding.materials_member, binding.material_key) for _, binding in bindings
+            }),
+            masks=scoped_masks, detection_session=detection_session, detection_size=reference,
+            shared_layer_regions=ledger, detect_only=True, require_glyph_detection=True,
+            opacity_fallback=False, log=log,
+        )
+    return ledger
+
+
 def build_rhd_texture(
     archive: VehicleArchive,
     loaded: LoadedDae,
@@ -7863,6 +7960,7 @@ def build_rhd_texture(
     detection_size: tuple[int, int] | None = None,
     prepared_evidence: SharedLayerRegionEvidence | None = None,
     require_glyph_detection: bool = False,
+    opacity_fallback: bool | None = None,
     log=print,
     progress: ProgressCallback | None = None,
 ) -> RhdTextureResult | None:
@@ -7893,6 +7991,11 @@ def build_rhd_texture(
     2026-09-20: ``prepared_evidence`` reuses the original-face glyph pass after
     surgery has settled the final mirror domain. ``require_glyph_detection``
     prevents correction shortcuts from being mistaken for glyph evidence.
+
+    2026-10-22: ``opacity_fallback=None`` checks corresponding ordinary maps
+    first. Group prepasses pass False for their ordinary checks, then True only
+    when every check succeeded and none accepted a glyph. Prepared evidence
+    retains that decision through later domain changes and worker hand-offs.
     """
     started = time.perf_counter()
     phase_timings: list[dict[str, object]] = []
@@ -8081,6 +8184,35 @@ def build_rhd_texture(
         full_domain_region = None
     if detection_session is None:
         detection_session = ProductionDetectionSession()
+
+    # 2026-10-22: grouped exports decide this after every ordinary source has
+    # run. Standalone corrections must make the same decision, including
+    # normal/emissive siblings rather than just this physical image.
+    opacity_layer = bool(layer_stage_keys) and set(layer_stage_keys).issubset(
+        AUTHORITATIVE_VISIBILITY_MASK_STAGE_KEYS
+    )
+    opacity_sources = (
+        (texture_member,) if opacity_layer
+        else tuple(mask.member for mask in authoritative_masks)
+    )
+    if (detect and prepared_evidence is None and opacity_fallback is None
+            and opacity_sources):
+        ordinary = _ordinary_layer_evidence_for_opacity_fallback(
+            archive, loaded, candidates, texture_member, output_directory,
+            config, mser_config, relief_mser_config, masks, detection_session,
+            detection_size, log,
+        )
+        opacity_fallback = not any(item.regions for item in ordinary.layers.values())
+        if not opacity_fallback:
+            prepared_evidence = ordinary.layers[texture_member.lower()]
+            if shared_layer_regions is None:
+                shared_layer_regions = ordinary
+            else:
+                for member, evidence in ordinary.layers.items():
+                    shared_layer_regions.record_evidence(member, evidence)
+    if prepared_evidence is not None:
+        opacity_fallback = prepared_evidence.opacity_fallback
+        opacity_sources = prepared_evidence.opacity_sources
 
     # 2026-09-02: one topology pass per texture job, shared by every layer --
     # they are all maps of the same material on the same charts, so the seams
@@ -8271,16 +8403,13 @@ def build_rhd_texture(
             "cache_reused": island_cache_reused,
         }
     )
+    authoritative_mask_regions = bool(detect and opacity_fallback and opacity_sources)
     use_authoritative_masks = (
-        detect and bool(authoritative_masks) and full_domain_region is None
-    )
-    authoritative_mask_regions = (
-        use_authoritative_masks
-        or layer_detection_config.box_source == "opacity_mask"
+        authoritative_mask_regions and not opacity_layer and full_domain_region is None
     )
     if use_authoritative_masks:
         log(
-            "  opacity mask is authoritative for visible correction regions: "
+            "  ordinary maps found no glyphs; using opacity fallback: "
             + ", ".join(PurePosixPath(mask.member).name for mask in authoritative_masks)
         )
     direct_normal_edge_data = None
@@ -8460,6 +8589,8 @@ def build_rhd_texture(
                     }
                 ],
             )
+        if opacity_layer and not opacity_fallback:
+            return RegionDetection(source="opacity_fallback_deferred", detected=0)
         if use_authoritative_masks:
             combined = RegionDetection(source="opacity_mask", detected=0)
             combined_regions: list[tuple[int, int, int, int]] = []
@@ -8527,10 +8658,11 @@ def build_rhd_texture(
                     detected_mask.rotations,
                     combined_masks,
                     detected_mask.masks,
+                    preserve_disjoint_marks=True,
                 )
             authoritative_shared_evidence = (
                 shared_layer_evidence_at_finest_resolution(
-                    native_detections, config
+                    native_detections, config, preserve_disjoint_marks=True,
                 )
             )
             combined.regions = combined_regions
@@ -8868,7 +9000,8 @@ def build_rhd_texture(
         mirrored_regions, mirrored_rotations, duplicate_regions_removed,
         mirrored_masks,
     ) = deduplicate_region_detections(
-        mirrored_regions, mirrored_rotations, mirrored_masks
+        mirrored_regions, mirrored_rotations, mirrored_masks,
+        preserve_disjoint_marks=authoritative_mask_regions,
     )
     if duplicate_regions_removed:
         log(
@@ -8926,7 +9059,8 @@ def build_rhd_texture(
                 tuple(mirrored_rotations), tuple(mirrored_masks),
             )
         evidence = replace(
-            evidence, target_stage_keys=shared_layer_target_stage_keys(layer_stage_keys)
+            evidence, target_stage_keys=shared_layer_target_stage_keys(layer_stage_keys),
+            opacity_sources=opacity_sources, opacity_fallback=authoritative_mask_regions,
         )
         shared_layer_regions.record_evidence(texture_member, evidence)
         if detect_only:
@@ -9031,7 +9165,16 @@ def build_rhd_texture(
         x1, y1 = min(x + w, width), min(y + h, height)
         if x1 <= x0 or y1 <= y0:
             continue
-        if flipped_islands[y0:y1, x0:x1].mean() >= config.min_region_island_cover:
+        already_flipped = flipped_islands[y0:y1, x0:x1]
+        if authoritative_mask_regions and region_mask is not None:
+            # 2026-10-22: padding can straddle another chart. Measure the
+            # authored mark so an island correction cannot be followed by a
+            # second flip merely because its empty rectangle is mostly outside.
+            ink = region_mask[y0 - y:y1 - y, x0 - x:x1 - x]
+            island_cover = np.count_nonzero(already_flipped & ink) / max(np.count_nonzero(ink), 1)
+        else:
+            island_cover = already_flipped.mean()
+        if island_cover >= config.min_region_island_cover:
             continue
         axis, share = (
             region_flip_axis(masks.axis_map, mirror_mask, (x, y, w, h))
@@ -9122,19 +9265,13 @@ def build_rhd_texture(
         # report says whether the other one would have fared better; the
         # surface still decides which is applied.
         if authoritative_mask_regions:
-            # Opacity components are authored visibility, not inferred texture
-            # detail. Once one belongs to mirrored geometry, turn over the
-            # complete component bounds; clipping the write back through the
-            # rasterised UV mask tears words whose glyph bleed extends beyond
-            # the sampled triangle footprint.
+            # 2026-10-22: preserve the complete opacity component, including
+            # faint bleed beyond the UV footprint. Its support and reflected
+            # destination constrain the write; empty padding does not grant
+            # ownership of another button inside an overlapping rectangle.
             stencil = STENCIL_REGION
             exchangeable = 1.0
             authoritative_expanded += 1
-            # 2026-09-02: and for the same reason, not through the detector's
-            # texels either.  "Turn over the complete component bounds" is the
-            # whole point of this branch; a mask would narrow the write back to
-            # the mark and reinstate the tearing it exists to avoid.
-            region_mask = None
         else:
             if rotation is not None and rotated_axis is not None:
                 exchangeable = rotated_exchangeable_share(
@@ -9572,6 +9709,7 @@ def build_rhd_texture(
         "phase_timings": phase_timings,
         "detection": detection_reports,
         "detection_enabled": detect,
+        "opacity_fallback_used": authoritative_mask_regions,
         "detection_authority": (
             "policy_excluded"
             if not detect
@@ -10808,8 +10946,18 @@ def export_parts_preview(
         prepare_surgery_glyphs,
     )
 
-    for part in parts:
+    for part_index, part in enumerate(parts, 1):
+        emit_progress(
+            progress, "begin", "sweep_parts",
+            f"Analysing mesh symmetry for {part.label}",
+            current=part_index - 1, total=len(parts),
+        )
         sweep_part(loaded, part, config, sweep_cache)
+        emit_progress(
+            progress, "end", "sweep_parts",
+            f"Analysed mesh symmetry for {part_index}/{len(parts)} parts",
+            current=part_index, total=len(parts),
+        )
     prepared_glyphs = prepare_surgery_glyphs(
         bindings_by_texture,
         {"archive": archive, "loaded": loaded, "config": config,
@@ -11138,18 +11286,20 @@ def export_parts_preview(
             completed_corrections = sum(
                 len(task_groups[index]) for index in completed_group_indexes
             )
-        emit_progress(
-            progress,
-            "progress",
-            "correct_textures",
-            f"Corrected {completed_groups}/{len(task_groups)} texture group(s)",
-            texture_jobs=len(every_task),
-            texture_groups=len(task_groups),
-            completed_groups=completed_groups,
-            completed_corrections=completed_corrections,
-            remaining_corrections=max(len(every_task) - completed_corrections, 0),
-            workers=workers,
-        )
+            # 2026-10-22: publish under the same lock so pool callbacks and
+            # the consuming thread cannot interleave counts from two updates.
+            emit_progress(
+                progress,
+                "progress",
+                "correct_textures",
+                f"Corrected {completed_groups}/{len(task_groups)} texture group(s)",
+                texture_jobs=len(every_task),
+                texture_groups=len(task_groups),
+                completed_groups=completed_groups,
+                completed_corrections=completed_corrections,
+                remaining_corrections=max(len(every_task) - completed_corrections, 0),
+                workers=workers,
+            )
 
     if workers > 1:
         with ProcessPoolExecutor(
@@ -11320,6 +11470,8 @@ def export_parts_preview(
             part=part.key,
             part_index=part_index,
             part_total=len(parts),
+            current=part_index - 1,
+            total=len(parts),
         )
         sweep = sweep_part(loaded, part, config, sweep_cache)
         dae_path = _unique_output_path(
@@ -11354,6 +11506,8 @@ def export_parts_preview(
                 part=part.key,
                 part_index=part_index,
                 part_total=len(parts),
+                current=part_index,
+                total=len(parts),
                 failed=True,
             )
             continue
@@ -11386,6 +11540,8 @@ def export_parts_preview(
             part=part.key,
             part_index=part_index,
             part_total=len(parts),
+            current=part_index,
+            total=len(parts),
             generated_mesh_rows=len(generated_rows),
             seconds=timing["seconds"],
         )
