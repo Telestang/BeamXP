@@ -204,6 +204,12 @@ class RhdTextureConfig:
     symmetry_tolerance_metres: float = 0.001
     direct_symmetry_tolerance_metres: float = 0.0005
     sample_spacing_metres: float = 0.002
+    # 2026-10-22: a rigid copy may clip this much deeper into the surfaces
+    # around it than the authored region does before the region goes back on
+    # the mirrored carrier (measure_rigid_copy_clearance). The Percheron fascia
+    # is authored 0.147 mm off its panel; its copy reached 0.157 mm inside it
+    # and lost a letter in game. None disables the gate.
+    rigid_clipping_tolerance_metres: float | None = 0.0001
 
     # How exactly an island must match its own reflection before the whole
     # island is flipped.  Measured as mask intersection-over-union, so 0.95
@@ -1628,6 +1634,10 @@ def _material_state_detection_maps(
     texture_key = texture_member.lower()
     found: list[StateDetectionMap] = []
     for record in records:
+        # 2026-10-22: an opacity-fallback record is a texture choice for its
+        # own colourless part only, never another state's detection evidence.
+        if getattr(record, "opacity_fallback", False):
+            continue
         stages = record.source_material.get("Stages")
         if not isinstance(stages, list):
             continue
@@ -1729,6 +1739,8 @@ def switch_group_detection_maps_for_candidates(
     found: list[StateDetectionMap] = []
     seen: set[str] = set()
     for record in getattr(archive, "materials", ()):
+        if getattr(record, "opacity_fallback", False):
+            continue  # see _material_state_detection_maps
         if not _record_matches_aliases(record, group_aliases):
             continue
         stages = record.source_material.get("Stages")
@@ -2120,6 +2132,7 @@ def sweep_part(
             config.symmetry_tolerance_metres,
             config.direct_symmetry_tolerance_metres,
             config.sample_spacing_metres,
+            config.rigid_clipping_tolerance_metres,
         )
     if cache is not None:
         cache[part.key] = result

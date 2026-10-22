@@ -169,6 +169,12 @@ class LoadedDae:
     material_symbol_cache: dict[tuple[str, str], tuple[str, ...]] = field(
         default_factory=dict
     )
+    # 2026-10-22: world-metre triangles and bounds per part, for the rigid-copy
+    # clipping gate's surroundings (see surrounding_triangles).
+    world_triangle_cache: dict[str, np.ndarray] = field(default_factory=dict)
+    world_bounds_cache: dict[str, tuple[np.ndarray, np.ndarray] | None] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(slots=True, frozen=True)
@@ -181,6 +187,12 @@ class ArchiveMaterialRecord:
     preview_layers: tuple[ArchiveMaterialPreviewLayer, ...] = ()
     source_material: dict[str, object] = field(default_factory=dict)
     archive_index: int = 0
+    # 2026-10-22: the material has no colour or emissive texture, and
+    # ``base_colour_reference`` holds its opacity map instead. Such a record is
+    # a texture choice only for a part nothing else gives one (see
+    # archive_texture_choices_for_part), and never joins a glow switch's
+    # detection maps.
+    opacity_fallback: bool = False
 
     @property
     def aliases(self) -> tuple[str, ...]:
@@ -298,6 +310,10 @@ class SymmetryMeasurement:
     # measurement constructible from the perimeter alone.
     self_reflection_rms_error: float = 0.0
     self_reflection_max_error: float = 0.0
+    # 2026-10-22: lowest stand-off of the region, and of its rigid copy, above
+    # the surfaces around it (measure_rigid_copy_clearance); negative is inside.
+    original_clearance: float = math.inf
+    rigid_copy_clearance: float = math.inf
 
 
 @dataclass(slots=True, frozen=True)
@@ -456,6 +472,19 @@ def _material_base_colour_reference(material: dict[str, object]) -> str:
         reference = _material_texture_reference(stage)
         if reference:
             return reference
+    return ""
+
+
+def _material_opacity_reference(material: dict[str, object]) -> str:
+    stages = material.get("Stages")
+    if not isinstance(stages, list):
+        return ""
+    for stage in stages:
+        if not isinstance(stage, dict):
+            continue
+        value = stage.get("opacityMap")
+        if isinstance(value, str) and value.strip() and not value.lstrip().startswith("@"):
+            return value.strip()
     return ""
 
 
@@ -849,6 +878,13 @@ def scan_vehicle_archive(
                             if alias and alias not in runtime_material_aliases:
                                 runtime_material_aliases.append(alias)
                     base_colour = _material_base_colour_reference(value)
+                    opacity_fallback = False
+                    if not base_colour:
+                        # 2026-10-22: the Percheron's ``percheron_chrome`` badge
+                        # is a grey factor whose lettering lives wholly in its
+                        # opacity cut-out and normal relief.
+                        base_colour = _material_opacity_reference(value)
+                        opacity_fallback = bool(base_colour)
                     if not base_colour:
                         continue
                     materials.append(
@@ -861,6 +897,7 @@ def scan_vehicle_archive(
                             preview_layers=_material_preview_layers(value),
                             source_material=copy.deepcopy(value),
                             archive_index=archive_index,
+                            opacity_fallback=opacity_fallback,
                         )
                     )
 
@@ -1328,67 +1365,76 @@ def archive_texture_choices_for_part(
             tuple[tuple[str, tuple[float, float, float, float], str], ...],
         ]
     ] = set()
-    for requested_aliases in requested_groups:
-        dae_material = requested_aliases[0]
-        normalised_dae_material = _normalise_material_alias(dae_material)
-        requested_keys = tuple(
-            dict.fromkeys(
-                key
-                for alias in requested_aliases
-                for key in _material_alias_lookup_keys_with_switch_targets(
-                    archive,
-                    alias,
+    # 2026-10-22: a part with no colour or emissive texture to search -- so
+    # nothing the current detectors could find a glyph in -- falls back to its
+    # materials' opacity maps. Only then: opacity evidence has produced false
+    # positives where a colour layer already describes the surface.
+    for opacity_pass in (False, True):
+        if opacity_pass and choices:
+            break
+        for requested_aliases in requested_groups:
+            dae_material = requested_aliases[0]
+            normalised_dae_material = _normalise_material_alias(dae_material)
+            requested_keys = tuple(
+                dict.fromkeys(
+                    key
+                    for alias in requested_aliases
+                    for key in _material_alias_lookup_keys_with_switch_targets(
+                        archive,
+                        alias,
+                    )
                 )
             )
-        )
-        candidate_records: list[ArchiveMaterialRecord] = []
-        seen_record_keys: set[tuple[str, str]] = set()
-        for key in requested_keys:
-            for record in records_by_alias.get(key, ()):
-                record_key = (record.materials_member, record.key)
-                if record_key in seen_record_keys:
+            candidate_records: list[ArchiveMaterialRecord] = []
+            seen_record_keys: set[tuple[str, str]] = set()
+            for key in requested_keys:
+                for record in records_by_alias.get(key, ()):
+                    record_key = (record.materials_member, record.key)
+                    if record_key in seen_record_keys:
+                        continue
+                    seen_record_keys.add(record_key)
+                    candidate_records.append(record)
+            records = sorted(
+                candidate_records,
+                key=lambda record: (
+                    _material_alias_match_rank(record, normalised_dae_material),
+                    record.archive_index,
+                    0 if _normalise_material_alias(record.map_to) == normalised_dae_material else 1,
+                    record.materials_member.count("/"),
+                    record.materials_member.lower(),
+                    record.key.lower(),
+                ),
+            )
+            for record in records:
+                if record.opacity_fallback != opacity_pass:
                     continue
-                seen_record_keys.add(record_key)
-                candidate_records.append(record)
-        records = sorted(
-            candidate_records,
-            key=lambda record: (
-                _material_alias_match_rank(record, normalised_dae_material),
-                record.archive_index,
-                0 if _normalise_material_alias(record.map_to) == normalised_dae_material else 1,
-                record.materials_member.count("/"),
-                record.materials_member.lower(),
-                record.key.lower(),
-            ),
-        )
-        for record in records:
-            texture_member = resolve_archive_texture_member(
-                archive,
-                record.base_colour_reference,
-                record.materials_member,
-            )
-            if texture_member is None:
-                continue
-            signature = (
-                normalised_dae_material,
-                record.materials_member.lower(),
-                record.key.lower(),
-                texture_member.lower(),
-                _preview_layer_signature(record.preview_layers),
-            )
-            if signature in used_members:
-                continue
-            used_members.add(signature)
-            choices.append(
-                ArchiveTextureBinding(
-                    dae_material=dae_material,
-                    material_key=record.key,
-                    materials_member=record.materials_member,
-                    texture_reference=record.base_colour_reference,
-                    texture_member=texture_member,
-                    preview_layers=record.preview_layers,
+                texture_member = resolve_archive_texture_member(
+                    archive,
+                    record.base_colour_reference,
+                    record.materials_member,
                 )
-            )
+                if texture_member is None:
+                    continue
+                signature = (
+                    normalised_dae_material,
+                    record.materials_member.lower(),
+                    record.key.lower(),
+                    texture_member.lower(),
+                    _preview_layer_signature(record.preview_layers),
+                )
+                if signature in used_members:
+                    continue
+                used_members.add(signature)
+                choices.append(
+                    ArchiveTextureBinding(
+                        dae_material=dae_material,
+                        material_key=record.key,
+                        materials_member=record.materials_member,
+                        texture_reference=record.base_colour_reference,
+                        texture_member=texture_member,
+                        preview_layers=record.preview_layers,
+                    )
+                )
     return tuple(choices)
 
 
@@ -2694,6 +2740,7 @@ def _nearest_triangle_distances(
     points: np.ndarray,
     triangles: np.ndarray,
     chunk: int = 256,
+    nearest: np.ndarray | None = None,
 ) -> np.ndarray:
     """Distance from each point to the nearest triangle, not the nearest vertex.
 
@@ -2703,6 +2750,8 @@ def _nearest_triangle_distances(
     maps onto itself exactly -- etk800's light-switch fascia reads 2.649 mm
     against vertices and 0.302 mm against the surface. Vertex distance is not a
     conservative approximation of this; it ranks regions differently.
+
+    ``nearest``, when given, receives the index of each point's nearest triangle.
     """
     a, b, c = triangles[:, 0, :], triangles[:, 1, :], triangles[:, 2, :]
     ab, ac = b - a, c - a
@@ -2743,9 +2792,10 @@ def _nearest_triangle_distances(
         w = np.where(on_bc, t, w)
         closest = a[None] + v[:, :, None] * ab[None] + w[:, :, None] * ac[None]
         delta = p - closest
-        out[start : start + chunk] = np.sqrt(
-            np.einsum("ijk,ijk->ij", delta, delta).min(axis=1)
-        )
+        squared = np.einsum("ijk,ijk->ij", delta, delta)
+        out[start : start + chunk] = np.sqrt(squared.min(axis=1))
+        if nearest is not None:
+            nearest[start : start + chunk] = squared.argmin(axis=1)
     return out
 
 
@@ -2795,11 +2845,226 @@ def measure_region_self_reflection(
     )
 
 
+def _finite_millimetres(metres: float) -> float | None:
+    return metres * 1000.0 if math.isfinite(metres) else None
+
+
+# 2026-10-22: how far from a region its surroundings are searched for clipping.
+# The rigid copy differs from the region by at most its self-reflection error,
+# which the direct tolerance holds well under a millimetre.
+RIGID_CLIPPING_SEARCH_BAND_METRES = 0.005
+# 2026-10-22: grid steps across a region's largest extent when it is sampled for
+# clipping, so the spacing scales with the region: ~0.95 mm on the Percheron's
+# 380 mm fascia, ~0.08 mm on a 30 mm button. Vertices, centres and edge
+# midpoints alone read the fascia's copy as 0.003 mm clear of the cab panel;
+# a surface grid finds it 0.157 mm inside over 7% of the badge.
+RIGID_CLIPPING_SAMPLES_ACROSS = 400
+
+
+def _dense_surface_samples(triangles: np.ndarray, spacing: float) -> np.ndarray:
+    """Points on a triangular grid about ``spacing`` apart over every triangle.
+
+    Each triangle is divided along its longest edge, corners included, so no
+    stretch of surface wider than ``spacing`` goes unsampled.
+    """
+    if len(triangles) == 0:
+        return np.empty((0, 3), dtype=float)
+    spacing = max(float(spacing), 1e-9)
+    chunks: list[np.ndarray] = []
+    for a, b, c in triangles:
+        longest = max(
+            float(np.linalg.norm(b - a)), float(np.linalg.norm(c - b)), float(np.linalg.norm(a - c))
+        )
+        steps = max(1, math.ceil(longest / spacing))
+        i, j = np.meshgrid(np.arange(steps + 1), np.arange(steps + 1), indexing="ij")
+        keep = (i + j) <= steps
+        u = (i[keep] / steps)[:, None]
+        v = (j[keep] / steps)[:, None]
+        chunks.append(a + u * (b - a) + v * (c - a))
+    return np.concatenate(chunks, axis=0)
+
+
+def _world_points(loaded: LoadedDae, part: DaePart, points: np.ndarray) -> np.ndarray:
+    homogeneous = np.concatenate([points, np.ones((len(points), 1), dtype=float)], axis=1)
+    return (homogeneous @ part.matrix.T)[:, :3] * loaded.unit_scale
+
+
+def _world_bounds(loaded: LoadedDae, part: DaePart) -> tuple[np.ndarray, np.ndarray] | None:
+    """The part's world-metre box, read from its position arrays alone, cached.
+
+    2026-10-22: a screen for surrounding_triangles. Parsing every geometry of
+    percheron.dae in full costs 7.1 s and welding it 7.6 s more; the positions
+    are all a box needs.
+    """
+    if part.key in loaded.world_bounds_cache:
+        return loaded.world_bounds_cache[part.key]
+    namespace = loaded.namespace
+    chunks: list[np.ndarray] = []
+    for instance in part.instances:
+        geometry = loaded.geometries.get(instance.geometry_id)
+        mesh = geometry.find(qname(namespace, "mesh")) if geometry is not None else None
+        if mesh is None:
+            continue
+        sources = {
+            source.get("id", ""): source for source in mesh.findall(qname(namespace, "source"))
+        }
+        for vertices in mesh.findall(qname(namespace, "vertices")):
+            for input_element in vertices.findall(qname(namespace, "input")):
+                source_url = input_element.get("source", "")
+                if input_element.get("semantic") != "POSITION" or not source_url.startswith("#"):
+                    continue
+                source = sources.get(source_url[1:])
+                if source is None:
+                    continue
+                matrix = source_float_matrix(source, namespace)
+                if matrix.shape[0] and matrix.shape[1] >= 3:
+                    chunks.append(_world_points(loaded, part, matrix[:, :3]))
+    bounds = None
+    if chunks:
+        points = np.concatenate(chunks, axis=0)
+        bounds = (points.min(axis=0), points.max(axis=0))
+    loaded.world_bounds_cache[part.key] = bounds
+    return bounds
+
+
+def _world_triangles(loaded: LoadedDae, part: DaePart) -> np.ndarray:
+    """The part's triangles as (n, 3, 3) world-metre corners, unwelded, cached."""
+    cached = loaded.world_triangle_cache.get(part.key)
+    if cached is not None:
+        return cached
+    chunks: list[np.ndarray] = []
+    for instance in part.instances:
+        geometry = parse_geometry(loaded, instance.geometry_id)
+        if len(geometry.vertices) and len(geometry.triangles):
+            chunks.append(_world_points(loaded, part, geometry.vertices)[geometry.triangles])
+    corners = np.concatenate(chunks, axis=0) if chunks else np.empty((0, 3, 3), dtype=float)
+    loaded.world_triangle_cache[part.key] = corners
+    return corners
+
+
+def surrounding_triangles(
+    loaded: LoadedDae,
+    part: DaePart,
+    vertices: np.ndarray,
+    band: float = RIGID_CLIPPING_SEARCH_BAND_METRES,
+) -> np.ndarray:
+    """Every other part's triangles reaching within ``band`` of these vertices' box."""
+    if len(vertices) == 0:
+        return np.empty((0, 3, 3), dtype=float)
+    low = vertices.min(axis=0) - band
+    high = vertices.max(axis=0) + band
+    found: list[np.ndarray] = []
+    for other in loaded.parts:
+        if other.key == part.key:
+            continue
+        bounds = _world_bounds(loaded, other)
+        if bounds is None or np.any(bounds[1] < low) or np.any(bounds[0] > high):
+            continue
+        corners = _world_triangles(loaded, other)
+        if len(corners) == 0:
+            continue
+        keep = np.all(
+            (corners.max(axis=1) >= low) & (corners.min(axis=1) <= high), axis=1
+        )
+        if keep.any():
+            found.append(corners[keep])
+    return np.concatenate(found, axis=0) if found else np.empty((0, 3, 3), dtype=float)
+
+
+def measure_rigid_copy_clearance(
+    topology: Topology,
+    faces: tuple[int, ...],
+    centroid: tuple[float, float, float],
+    plane_normal: tuple[float, float, float],
+    surroundings: np.ndarray,
+    band: float = RIGID_CLIPPING_SEARCH_BAND_METRES,
+) -> tuple[float, float]:
+    """Lowest stand-off of the region, then of its rigid copy, over nearby surfaces.
+
+    2026-10-22: the rigid placement is G L -- the global mirror after the
+    region's own reflection -- and the fallback is G alone. G moves a region and
+    its surroundings together, so the copy against the mirrored surroundings is
+    L(region) against the original ones, and the fallback is the region as
+    authored. No assumption about the far side of the vehicle is needed. The
+    Percheron's PERCHERON fascia passed every symmetry test (0.36 mm RMS over
+    its 10 vertices) yet sank behind the cab panel around its second O.
+
+    Both are sampled on a grid scaled to the region (RIGID_CLIPPING_SAMPLES_ACROSS),
+    and each is its worst point. Stand-off is signed by each nearest surface's
+    winding, oriented so the authored region sits on the positive side; a point
+    beyond ``band`` of every surface says nothing. ``inf`` means nothing was near.
+    """
+    if len(surroundings) == 0 or not faces:
+        return math.inf, math.inf
+    normal = np.asarray(plane_normal, dtype=float)
+    normal = normal / max(float(np.linalg.norm(normal)), 1e-15)
+    centre = np.asarray(centroid, dtype=float)
+    region = topology.vertices[topology.triangles[np.asarray(faces, dtype=np.int64)]]
+    extent = float((region.reshape(-1, 3).max(axis=0) - region.reshape(-1, 3).min(axis=0)).max())
+    samples = _dense_surface_samples(region, extent / RIGID_CLIPPING_SAMPLES_ACROSS)
+    reflected = samples - 2.0 * ((samples - centre) @ normal)[:, None] * normal[None, :]
+    low = np.minimum(samples.min(axis=0), reflected.min(axis=0)) - band
+    high = np.maximum(samples.max(axis=0), reflected.max(axis=0)) + band
+    near = np.all(
+        (surroundings.max(axis=1) >= low) & (surroundings.min(axis=1) <= high), axis=1
+    )
+    triangles = surroundings[near]
+    if len(triangles) == 0:
+        return math.inf, math.inf
+    tri_normals = np.cross(
+        triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]
+    )
+    tri_normals /= np.maximum(np.linalg.norm(tri_normals, axis=1, keepdims=True), 1e-15)
+
+    tri_low = triangles.min(axis=1)
+    tri_high = triangles.max(axis=1)
+
+    def signed(points: np.ndarray) -> np.ndarray:
+        # Only surfaces within ``band`` of a patch of points can be nearest to
+        # any of them, so points are taken in ``band``-sized cells and each run
+        # is tested against the triangles that reach it. Testing every point
+        # against every surrounding triangle cost 40 s per region against 3000.
+        cells = np.floor(points / band).astype(np.int64)
+        order = np.lexsort((cells[:, 2], cells[:, 1], cells[:, 0]))
+        ordered = points[order]
+        values = np.full(len(points), np.nan, dtype=float)
+        for start in range(0, len(ordered), 512):
+            block = ordered[start : start + 512]
+            reach = np.all(
+                (tri_high >= block.min(axis=0) - band) & (tri_low <= block.max(axis=0) + band),
+                axis=1,
+            )
+            candidates = np.nonzero(reach)[0]
+            if len(candidates) == 0:
+                continue
+            nearest = np.zeros(len(block), dtype=np.int64)
+            distance = _nearest_triangle_distances(block, triangles[candidates], nearest=nearest)
+            nearest = candidates[nearest]
+            side = np.einsum("ij,ij->i", block - triangles[nearest, 0], tri_normals[nearest])
+            values[order[start : start + 512]] = np.where(
+                distance <= band, np.where(side < 0.0, -distance, distance), np.nan
+            )
+        return values
+
+    original = signed(samples)
+    copy = signed(reflected)
+    if np.all(np.isnan(original)):
+        return math.inf, math.inf
+    orientation = -1.0 if float(np.nanmedian(original)) < 0.0 else 1.0
+    original_min = float(np.nanmin(original * orientation))
+    copy_min = (
+        math.inf if np.all(np.isnan(copy)) else float(np.nanmin(copy * orientation))
+    )
+    return original_min, copy_min
+
+
 def _measurement_survives_self_reflection(
     topology: Topology,
     faces: tuple[int, ...],
     measurement: SymmetryMeasurement,
     direct_rms_tolerance: float,
+    surroundings: Callable[[], np.ndarray] | None = None,
+    clipping_tolerance: float = math.inf,
 ) -> SymmetryMeasurement | None:
     """Record the region's self-reflection on the measurement, or reject it.
 
@@ -2807,16 +3072,37 @@ def _measurement_survives_self_reflection(
     measures the same thing one step closer to what the transform actually
     does. Returns None when the accepted plane does not map the region onto
     itself, in which case the region belongs on the mirrored carrier.
+
+    2026-10-22: and None when the rigid copy clips into the surfaces around it
+    deeper than the authored region does, by more than ``clipping_tolerance``
+    (see measure_rigid_copy_clearance). ``surroundings`` is called only once a
+    region gets this far.
     """
     rms, maximum = measure_region_self_reflection(
         topology, faces, measurement.centroid, measurement.plane_normal
     )
     if not math.isfinite(rms) or rms > direct_rms_tolerance:
         return None
+    original_clearance = rigid_copy_clearance = math.inf
+    if surroundings is not None and math.isfinite(clipping_tolerance):
+        memo = getattr(surroundings, "clearances", None)
+        key = (tuple(faces), tuple(measurement.centroid), tuple(measurement.plane_normal))
+        if memo is not None and key in memo:
+            original_clearance, rigid_copy_clearance = memo[key]
+        else:
+            original_clearance, rigid_copy_clearance = measure_rigid_copy_clearance(
+                topology, faces, measurement.centroid, measurement.plane_normal, surroundings()
+            )
+            if memo is not None:
+                memo[key] = (original_clearance, rigid_copy_clearance)
+        if rigid_copy_clearance < min(original_clearance, 0.0) - clipping_tolerance:
+            return None
     return replace(
         measurement,
         self_reflection_rms_error=rms,
         self_reflection_max_error=maximum,
+        original_clearance=original_clearance,
+        rigid_copy_clearance=rigid_copy_clearance,
     )
 
 
@@ -3337,6 +3623,8 @@ def _resolve_touching_symmetric_unions(
     rms_tolerance: float,
     direct_rms_tolerance: float,
     max_depth_ratio: float,
+    surroundings: Callable[[], np.ndarray] | None = None,
+    clipping_tolerance: float = math.inf,
 ) -> tuple[list[IslandCandidate], dict[tuple[int, int], tuple[int, int]]]:
     """Merge same-island accepted regions that share topology boundary edges."""
     if len(candidates) < 2:
@@ -3418,7 +3706,12 @@ def _resolve_touching_symmetric_unions(
         # host faces only, for the reason _find_eager_child_adoptions gives:
         # the children ride the transform rather than having to satisfy it.
         validated = _measurement_survives_self_reflection(
-            topology, union_host_faces, measurement, direct_rms_tolerance
+            topology,
+            union_host_faces,
+            measurement,
+            direct_rms_tolerance,
+            surroundings,
+            clipping_tolerance,
         )
         if validated is None:
             survivors.extend(group)
@@ -3505,11 +3798,28 @@ def analyse_symmetry_sweep(
     symmetry_tolerance_metres: float,
     direct_symmetry_tolerance_metres: float,
     sample_spacing_metres: float,
+    rigid_clipping_tolerance_metres: float | None = None,
 ) -> SymmetrySweepResult:
     processing_started = time.perf_counter()
     topology_started = time.perf_counter()
     topology = topology_for_part(loaded, part)
     topology_seconds = time.perf_counter() - topology_started
+    # 2026-10-22: None leaves the rigid-copy clipping gate off.
+    clipping_tolerance = (
+        math.inf if rigid_clipping_tolerance_metres is None else rigid_clipping_tolerance_metres
+    )
+    surroundings_found: list[np.ndarray] = []
+
+    def surroundings() -> np.ndarray:
+        if not surroundings_found:
+            surroundings_found.append(
+                surrounding_triangles(loaded, part, topology.vertices)
+            )
+        return surroundings_found[0]
+
+    # A region the gate turns away is offered again at every later threshold
+    # level, with the same faces and plane.
+    surroundings.clearances = {}  # type: ignore[attr-defined]
 
     sweep_started = time.perf_counter()
     thresholds = inclusive_thresholds(crease_max, crease_min, threshold_steps)
@@ -3624,6 +3934,8 @@ def analyse_symmetry_sweep(
                     region.faces,
                     measurement,
                     direct_symmetry_tolerance_metres,
+                    surroundings,
+                    clipping_tolerance,
                 )
                 if validated is None:
                     continue
@@ -3737,6 +4049,8 @@ def analyse_symmetry_sweep(
         symmetry_tolerance_metres,
         direct_symmetry_tolerance_metres,
         max_depth_ratio,
+        surroundings,
+        clipping_tolerance,
     )
     accepted_candidates, absorbed_key_to_host_key = _resolve_late_host_adoptions(
         topology,
@@ -5212,6 +5526,13 @@ def export_transformed_part_dae(
                 "corrected_rms_error_millimetres": candidate.measurement.rms_error * 1000.0,
                 "self_reflection_rms_error_millimetres": candidate.measurement.self_reflection_rms_error * 1000.0,
                 "self_reflection_max_error_millimetres": candidate.measurement.self_reflection_max_error * 1000.0,
+                # 2026-10-22: None when the clipping gate was off or nothing was near.
+                "original_clearance_millimetres": _finite_millimetres(
+                    getattr(candidate.measurement, "original_clearance", math.inf)
+                ),
+                "rigid_copy_clearance_millimetres": _finite_millimetres(
+                    getattr(candidate.measurement, "rigid_copy_clearance", math.inf)
+                ),
                 "mirror_plane_y_tilt_degrees": candidate.measurement.mirror_plane_y_tilt_degrees,
                 "nominal_rigid_y_rotation_correction_degrees": candidate.measurement.rigid_y_rotation_correction_degrees,
                 "tilt_search_applied": candidate.measurement.tilt_search_applied,

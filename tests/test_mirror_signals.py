@@ -249,12 +249,24 @@ class AsymmetricMirrorPlaneTests(unittest.TestCase):
                 mesh: self.ROWS[source] for mesh, source in self.SOURCES.items()
             })
 
-    def test_symmetric_mounts_still_keep_their_destination_plane(self):
+    def test_symmetric_swap_mesh_mounts_take_the_reflected_source_plane(self):
+        # 2026-10-22: the Percheron's triads are exact reflections but its aims
+        # are not (z -15 against +47), and the RHD right mirror is the LHD left
+        # one reflected -- aim included.
         nodes = dict(self.NODES)
         for stem in ("mi4", "mi3", "mi2"):
             x, y, z = nodes[stem + "l"]
             nodes[stem + "r"] = (-x, y, z)
-        self.assertEqual(self._sources(nodes), {})
+        self.assertEqual(self._sources(nodes), {
+            mesh: self.ROWS[source] for mesh, source in self.SOURCES.items()
+        })
+
+    def test_symmetric_replace_source_mounts_keep_their_destination_plane(self):
+        nodes = dict(self.NODES)
+        for stem in ("mi4", "mi3", "mi2"):
+            x, y, z = nodes[stem + "l"]
+            nodes[stem + "r"] = (-x, y, z)
+        self.assertEqual(self._sources(nodes, mode=core.MODE_REPLACE_SOURCE), {})
 
     def test_incomplete_mounts_do_not_guess_a_plane(self):
         nodes = dict(self.NODES)
@@ -295,6 +307,34 @@ class AsymmetricMirrorPlaneTests(unittest.TestCase):
             {"etkc_mirror_L": rows["etkc_mirror_R"]}, self.NODES,
         ).splitlines()[1]
         self.assertEqual(core.vector_from_row(out, "offset"), (-0.1, -0.01, 0.05))
+
+
+class TrimMirrorRowTests(unittest.TestCase):
+    """2026-10-22: the Percheron binds one glass mesh in its basic and full
+    mirrors at different heights; a trim reads the row of the part it fits."""
+
+    @staticmethod
+    def _part(part_id: str, z: float) -> tuple[str, str]:
+        body = (
+            f'"{part_id}": {{"slotType": "mirror_L", "mirrors": [\n'
+            '    ["mesh", "idRef:", "id1:", "id2:"],\n'
+            f'    ["glass_L","mi11l","mi13l","mi1l",{{"refBaseTranslation":{{"x":0.1,"y":0.025,"z":{z}}}}}]\n'
+            "]}"
+        )
+        return body, "mirrors.jbeam"
+
+    def test_the_fitted_variant_row_wins_over_the_vehicle_index(self) -> None:
+        context = core.VehicleContext(
+            source_zip=Path("test.zip"), vehicle_id="acme", vehicle_path="vehicles/acme",
+            dae_paths=[], variants={}, objects={}, preview_by_id={}, jbeam_texts={},
+            node_positions={}, project_dir=Path("project"),
+            part_body_index={
+                "mirror_L_basic": self._part("mirror_L_basic", 0.19),
+                "mirror_L": self._part("mirror_L", 0.44),
+            },
+        )
+        self.assertIn('"z":0.19', core.authored_mirror_rows(context)["glass_L"])
+        self.assertIn('"z":0.44', core.mirror_rows_for_parts(context, ["mirror_L"])["glass_L"])
 
 
 class SwappedBeamPreloadTests(unittest.TestCase):

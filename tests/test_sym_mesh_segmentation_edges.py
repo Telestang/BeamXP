@@ -26,6 +26,107 @@ from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (
 )
 
 
+class RigidCopyClearanceTests(unittest.TestCase):
+    """2026-10-22: the Percheron fascia is authored 0.147 mm off the cab panel;
+    its rigid copy reached 0.157 mm inside it and lost a letter in game."""
+
+    SLOPE = 0.002  # the strip tilts 0.2 mm end to end, so it is only nearly symmetric
+
+    def _strip(self):
+        def y(x):
+            return 0.001 + self.SLOPE * x
+
+        vertices = np.array(
+            [[-0.05, y(-0.05), 0.0], [0.05, y(0.05), 0.0], [0.05, y(0.05), 0.02], [-0.05, y(-0.05), 0.02]],
+            dtype=float,
+        )
+        triangles = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+        return build_topology(
+            vertices, triangles, [SourceFaceRef(0, "strip", 0, 0), SourceFaceRef(0, "strip", 0, 1)]
+        )
+
+    def _host(self, gap):
+        def y(x):
+            return 0.001 + self.SLOPE * x - gap
+
+        corners = [[-0.1, y(-0.1), -0.01], [0.1, y(0.1), -0.01], [0.1, y(0.1), 0.03], [-0.1, y(-0.1), 0.03]]
+        a, b, c, d = (np.array(corner) for corner in corners)
+        return np.array([[a, b, c], [a, c, d]])
+
+    def _measurement(self):
+        from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (
+            SymmetryMeasurement,
+        )
+
+        return SymmetryMeasurement(
+            centroid=(0.0, 0.001, 0.01), plane_normal=(1.0, 0.0, 0.0),
+            post_reflection_variance=0.0, rms_error=0.0, max_error=0.0,
+            initial_plane_normal=(1.0, 0.0, 0.0), initial_post_reflection_variance=0.0,
+            initial_rms_error=0.0, initial_max_error=0.0, mirror_plane_y_tilt_degrees=0.0,
+            rigid_y_rotation_correction_degrees=0.0, tilt_search_applied=False,
+            whole_loop_sample_count=0, sibling_pair_count=0, mirror_crossings=0, passed=True,
+        )
+
+    def test_the_copy_loses_the_clearance_the_strip_was_authored_with(self) -> None:
+        from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (
+            measure_rigid_copy_clearance,
+        )
+
+        original, copy = measure_rigid_copy_clearance(
+            self._strip(), (0, 1), (0.0, 0.001, 0.01), (1.0, 0.0, 0.0), self._host(0.0001)
+        )
+        self.assertAlmostEqual(original, 0.0001, places=6)
+        self.assertAlmostEqual(copy, 0.0001 - 2 * self.SLOPE * 0.05, places=6)
+
+    def test_a_copy_losing_more_than_the_tolerance_goes_back_on_the_carrier(self) -> None:
+        from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (
+            _measurement_survives_self_reflection,
+        )
+
+        topology, host = self._strip(), self._host(0.0001)
+        kept = _measurement_survives_self_reflection(
+            topology, (0, 1), self._measurement(), 0.0005, lambda: host, math.inf
+        )
+        self.assertIsNotNone(kept, "without the gate the strip is symmetric enough")
+        self.assertIsNone(
+            _measurement_survives_self_reflection(
+                topology, (0, 1), self._measurement(), 0.0005, lambda: host, 0.00005
+            )
+        )
+        self.assertIsNotNone(
+            _measurement_survives_self_reflection(
+                topology, (0, 1), self._measurement(), 0.0005, lambda: host, 0.0003
+            )
+        )
+
+    def test_the_sampling_grid_scales_with_the_region(self) -> None:
+        from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (
+            _dense_surface_samples,
+        )
+
+        triangle = np.array([[[0.0, 0.0, 0.0], [0.4, 0.0, 0.0], [0.0, 0.4, 0.0]]])
+        coarse = _dense_surface_samples(triangle, 0.4 / 40)
+        fine = _dense_surface_samples(triangle * 0.1, 0.04 / 40)
+        self.assertEqual(len(coarse), len(fine))
+        # divided along the hypotenuse, the longest edge: ceil(0.0566 / 0.001) steps
+        steps = 57
+        self.assertEqual(len(fine), (steps + 1) * (steps + 2) // 2)
+        along_edge = np.linalg.norm(np.diff(fine[: steps + 1], axis=0), axis=1)
+        self.assertLessEqual(float(along_edge.max()), 0.001)
+
+    def test_nothing_nearby_leaves_the_candidate_alone(self) -> None:
+        from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (
+            _measurement_survives_self_reflection,
+        )
+
+        far = self._host(0.05)
+        kept = _measurement_survives_self_reflection(
+            self._strip(), (0, 1), self._measurement(), 0.0005, lambda: far, 0.0
+        )
+        self.assertIsNotNone(kept)
+        self.assertEqual(kept.rigid_copy_clearance, math.inf)
+
+
 def _open_square_topology():
     vertices = np.array(
         [

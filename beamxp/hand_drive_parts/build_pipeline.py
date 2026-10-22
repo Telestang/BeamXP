@@ -5337,9 +5337,34 @@ def build_batch(
         mesh_scope = generated_mesh_scope(
             context, selected_configs, authored_groups, slot_pair_plans
         )
-        if mesh_scope:
+        # Empty means unfiltered, so decide that before anything is added to it.
+        filter_by_scope = bool(mesh_scope)
+        # 2026-10-21: a part an Equivalent Parts plan fits keeps its Swap Mesh
+        # (see slot_plan_placed_parts), so its swapped meshes stay in scope even
+        # where the plan covers the parts that used to render them.
+        placed_modes = placed_swap_mesh_modes(object_modes)
+        for config_name in selected_configs:
+            for part_id in slot_plan_placed_parts(
+                context, config_name, slot_pair_plans.get(config_name)
+            ):
+                mesh_scope.update(
+                    part_mesh_names_for_context(context, part_id) & placed_modes.keys()
+                )
+        # 2026-10-22: a relocated flexbody whose twin is swapped from it renders
+        # the twin's output (see _relocation_clone_body), so the twin is baked
+        # and the mesh keeps its own mode -- forcing Mirror on it would replace
+        # its Swap Mesh output with its own reflection under the same name.
+        swap_reflections = swap_mesh_reflections(
+            object_modes, structural_mirror_sources(context, conversion, object_modes)
+        )
+        relocated = relocation_meshes(context, slot_pair_plans)
+        reflected_by_twin = {
+            mesh for mesh in relocated if mesh in swap_reflections and mesh not in prop_meshes
+        }
+        mesh_scope.update(swap_reflections[mesh] for mesh in reflected_by_twin)
+        if filter_by_scope:
             object_modes = {mesh: mode for mesh, mode in object_modes.items() if mesh in mesh_scope}
-        for mesh in relocation_meshes(context, slot_pair_plans):
+        for mesh in relocated - reflected_by_twin:
             object_modes[mesh] = MODE_MIRROR
         if not object_modes and not swap_driven:
             raise RuntimeError(

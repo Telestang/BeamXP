@@ -902,6 +902,198 @@ class StructuralFlexbodyOutputTests(unittest.TestCase):
         self.assertEqual(generated_pc["parts"]["doorpanel_FL"], "doorpanel_FL_xp_rhd")
 
 
+class EquivalentPartsKeepSwapMeshOutputTests(unittest.TestCase):
+    """2026-10-21: an Equivalent Parts row places a part; Swap Mesh still
+    makes its geometry. A trim with only a driver's wing mirror moves it to the
+    right, and the right mirror is then the left one reflected."""
+
+    @staticmethod
+    def _mirror(side: str) -> str:
+        return (
+            f'"mirror_{side}": {{\n'
+            f'"information": {{"name": "Mirror {side}"}},\n'
+            f'"slotType": "mirror_{side}",\n'
+            '"flexbodies": [\n'
+            '    ["mesh", "[group]:"],\n'
+            f'    ["mirror_{side}", ["mirror_{side}"]]\n'
+            "]\n"
+            "}"
+        )
+
+    def test_a_mirror_the_row_places_still_gets_its_swap_mesh(self) -> None:
+        car = part("car", "main", "Car", (("mirror_L", "mirror_L"), ("mirror_R", "mirror_R")))
+        selected = {
+            "parts": {"car", "mirror_L"},
+            "main_part": "car",
+            "part_instances": [
+                {"instance_id": "/car", "part_id": "car", "slot_id": "main", "slot_path": "/"},
+                {
+                    "instance_id": "/mirror_L/mirror_L",
+                    "part_id": "mirror_L",
+                    "slot_id": "mirror_L",
+                    "slot_path": "/mirror_L/",
+                    "parent_instance_id": "/car",
+                },
+            ],
+            "selected_by_slot": {"main": "car", "mirror_L": "mirror_L"},
+            "selected_by_path": {"/": "car", "/mirror_L/": "mirror_L"},
+        }
+        context = context_with_parts(
+            {
+                "car": (car, "car.jbeam"),
+                "mirror_L": (self._mirror("L"), "mirrors.jbeam"),
+                "mirror_R": (self._mirror("R"), "mirrors.jbeam"),
+            },
+            selected,
+        )
+        context.objects = {
+            mesh: core.DaeObject(mesh, mesh, "vehicles/acme/acme.dae", x, 0.0, 0.0, ())
+            for mesh, x in (("mirror_L", 1.0), ("mirror_R", -1.0))
+        }
+        context.pc_cache["trim.pc"] = {
+            "mainPartName": "car",
+            "parts": {"mirror_L": "mirror_L", "mirror_R": ""},
+        }
+        conversion = {
+            "sidePairs": [{"left": "mirror_L", "right": "mirror_R", "kind": "mirror"}],
+            "parts": {
+                "mirror_L": {"mode": core.MODE_MIRROR_STRUCTURAL, "mirrorSource": "mirror_R"},
+                "mirror_R": {"mode": core.MODE_MIRROR_STRUCTURAL, "mirrorSource": "mirror_L"},
+            },
+        }
+        plans = core.slot_pair_plans_for_variants(context, conversion, ["trim"])
+        self.assertEqual(
+            [(entry["slotId"], entry["partId"]) for entry in plans["trim"]["selections"]],
+            [("mirror_R", "mirror_R")],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output_vehicle_dir = Path(tmp) / context.vehicle_path
+            source_zip = output_vehicle_dir.parent / "source.zip"
+            source_zip.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(source_zip, "w"):
+                pass
+            context.source_zip = source_zip
+            generation_impl.write_generated_jbeam_and_configs(
+                context,
+                output_vehicle_dir,
+                conversion,
+                {"mirror_L": core.MODE_MIRROR_STRUCTURAL, "mirror_R": core.MODE_MIRROR_STRUCTURAL},
+                {"mirror_L": "mirror_R", "mirror_R": "mirror_L"},
+                {},
+                {"trim": core.HAND_RHD},
+                {},
+                set(), set(), set(), set(), set(), set(),
+                [],
+                slot_pair_plans=plans,
+            )
+            generated_jbeam = (output_vehicle_dir / "jbeam" / "handdrive_visual_conversion.jbeam").read_text(
+                encoding="utf-8"
+            )
+            generated_pc = core.read_json_file(output_vehicle_dir / "trim_rhd.pc")
+
+        # The clone renders the right mirror's swapped mesh.
+        self.assertIn('"mirror_R_xp_rhd", ["mirror_R"]', generated_jbeam)
+        self.assertEqual(generated_pc["parts"]["mirror_R"], "mirror_R_xp_rhd")
+        self.assertEqual(generated_pc["parts"]["mirror_L"], "")
+
+    def test_a_variant_with_no_right_hand_part_is_made_like_a_swapped_mirror(self) -> None:
+        """2026-10-22: the Percheron flatbed's basic left mirror has no right-hand
+        part. It is relocated, and renders the right mirror's Swap Mesh output --
+        the left art reflected -- rather than a second reflection under the name
+        the left mirror's own Swap Mesh output already holds."""
+        car = part("car", "main", "Car", (("mirror_L", "mirror_L_full"), ("mirror_R", "mirror_R_full")))
+
+        def variant(side: str, part_id: str, name: str) -> str:
+            return self._mirror(side).replace(f'"mirror_{side}": {{', f'"{part_id}": {{', 1).replace(
+                f'"Mirror {side}"', f'"{name}"'
+            )
+        selected = {
+            "parts": {"car", "mirror_L_basic", "mirror_R_full"},
+            "main_part": "car",
+            "part_instances": [
+                {"instance_id": "/car", "part_id": "car", "slot_id": "main", "slot_path": "/"},
+                {
+                    "instance_id": "/mirror_L/mirror_L_basic",
+                    "part_id": "mirror_L_basic",
+                    "slot_id": "mirror_L",
+                    "slot_path": "/mirror_L/",
+                    "parent_instance_id": "/car",
+                },
+                {
+                    "instance_id": "/mirror_R/mirror_R_full",
+                    "part_id": "mirror_R_full",
+                    "slot_id": "mirror_R",
+                    "slot_path": "/mirror_R/",
+                    "parent_instance_id": "/car",
+                },
+            ],
+            "selected_by_slot": {"main": "car", "mirror_L": "mirror_L_basic", "mirror_R": "mirror_R_full"},
+            "selected_by_path": {"/": "car", "/mirror_L/": "mirror_L_basic", "/mirror_R/": "mirror_R_full"},
+        }
+        context = context_with_parts(
+            {
+                "car": (car, "car.jbeam"),
+                "mirror_L_basic": (variant("L", "mirror_L_basic", "Basic Mirror L"), "mirrors.jbeam"),
+                "mirror_L_full": (variant("L", "mirror_L_full", "Mirror L"), "mirrors.jbeam"),
+                "mirror_R_full": (variant("R", "mirror_R_full", "Mirror R"), "mirrors.jbeam"),
+            },
+            selected,
+        )
+        context.objects = {
+            mesh: core.DaeObject(mesh, mesh, "vehicles/acme/acme.dae", x, 0.0, 0.0, ())
+            for mesh, x in (("mirror_L", 1.0), ("mirror_R", -1.0))
+        }
+        context.pc_cache["trim.pc"] = {
+            "mainPartName": "car",
+            "parts": {"mirror_L": "mirror_L_basic", "mirror_R": "mirror_R_full"},
+        }
+        conversion = {
+            "sidePairs": [{"left": "mirror_L", "right": "mirror_R", "kind": "mirror"}],
+            "parts": {
+                "mirror_L": {"mode": core.MODE_MIRROR_STRUCTURAL, "mirrorSource": "mirror_R"},
+                "mirror_R": {"mode": core.MODE_MIRROR_STRUCTURAL, "mirrorSource": "mirror_L"},
+            },
+        }
+        plans = core.slot_pair_plans_for_variants(context, conversion, ["trim"])
+        self.assertEqual(
+            [(entry["slotId"], entry["partId"]) for entry in plans["trim"]["relocations"]],
+            [("mirror_R", "mirror_L_basic")],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output_vehicle_dir = Path(tmp) / context.vehicle_path
+            source_zip = output_vehicle_dir.parent / "source.zip"
+            source_zip.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(source_zip, "w"):
+                pass
+            context.source_zip = source_zip
+            generation_impl.write_generated_jbeam_and_configs(
+                context,
+                output_vehicle_dir,
+                conversion,
+                {"mirror_L": core.MODE_MIRROR_STRUCTURAL, "mirror_R": core.MODE_MIRROR_STRUCTURAL},
+                {"mirror_L": "mirror_R", "mirror_R": "mirror_L"},
+                {},
+                {"trim": core.HAND_RHD},
+                {},
+                set(), set(), set(), set(), set(), set(),
+                [],
+                slot_pair_plans=plans,
+            )
+            generated_jbeam = (output_vehicle_dir / "jbeam" / "handdrive_visual_conversion.jbeam").read_text(
+                encoding="utf-8"
+            )
+            generated_pc = core.read_json_file(output_vehicle_dir / "trim_rhd.pc")
+
+        relocated = core.relocated_part_name("mirror_L_basic", core.HAND_RHD, "mirror_R")
+        self.assertEqual(generated_pc["parts"]["mirror_R"], relocated)
+        self.assertEqual(generated_pc["parts"]["mirror_L"], "mirror_L_full_xp_rhd")
+        relocated_body = generated_jbeam.split(f'"{relocated}"', 1)[1].split('"slotType"', 2)[1]
+        self.assertIn('["mirror_R_xp_rhd"', relocated_body)
+        self.assertNotIn('["mirror_L_xp_rhd"', relocated_body)
+
+
 class GeneratedJbeamIsLoadableTests(unittest.TestCase):
     """A typo in one source part must not delete every generated part.
 

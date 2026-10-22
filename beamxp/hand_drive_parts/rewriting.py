@@ -621,8 +621,9 @@ def rewrite_mirror_rows(
     :func:`_reflected_mirror_plane`.
 
     2026-09-05: ``mirror_plane_sources`` maps a mesh to the authored row it
-    reflects. Asymmetric swapped mounts inherit the opposite row, measured
-    from their own reference node; symmetric swaps keep their authored plane.
+    reflects. A swapped mount inherits the opposite row, measured from its own
+    reference node (2026-10-22: every Swap Mesh; Replace Source only where the
+    mounts are asymmetric).
     """
     node_positions = node_positions or {}
     out_lines: list[str] = []

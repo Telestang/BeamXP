@@ -121,6 +121,7 @@ from beamxp.core.models import (
     ResolvedMeshPosition,
     SharedBakeContext,
     SlotDef,
+    SlotRelocation,
     VariantInfo,
     VehicleContext,
 )
@@ -487,6 +488,76 @@ def apply_hand_authored_group(
         if slot_id and slot_id not in parts:
             parts[slot_id] = ""
     pc["parts"] = parts
+
+
+def slot_plan_placed_parts(
+    context: VehicleContext,
+    config_name: str,
+    plan: dict[str, object] | None,
+) -> dict[str, tuple[str, ...]]:
+    """Parts an Equivalent Parts plan puts into a trim, and the slots they fill.
+
+    2026-10-21: Equivalent Parts decides which part sits in each slot; Swap Mesh
+    still decides that part's geometry -- a trim with only a driver's wing
+    mirror moves it to the right, and the right mirror is then the left one
+    reflected. The generated pass walks the source trim, so a part that only
+    arrives through the plan is found here: everything the trim resolves to,
+    once the plan is applied, under a slot the plan selected into. That covers
+    the defaults a counterpart brings with it, which the plan never names.
+    """
+    if not plan:
+        return {}
+    selections = plan.get("selections", ())
+    roots = tuple(
+        str(entry.get("slotPath") or "")
+        for entry in (selections if isinstance(selections, (list, tuple)) else ())
+        if isinstance(entry, dict) and entry.get("slotPath")
+    )
+    if not roots:
+        return {}
+    pc = load_context_pc(context, context.variants[config_name].pc_path)
+    apply_hand_authored_group(pc, plan)
+    resolved = resolve_selected_parts(
+        pc,
+        context.jbeam_texts,
+        vehicle_id=context.source_vehicle_id,
+        part_body_index=context.part_body_index,
+    )
+    placed: dict[str, set[str]] = {}
+    for instance in selected_part_instances(resolved):
+        part_id = str(instance.get("part_id") or "")
+        slot_id = str(instance.get("slot_id") or "")
+        if part_id and slot_id and str(instance.get("slot_path") or "").startswith(roots):
+            placed.setdefault(part_id, set()).add(slot_id)
+    return {part_id: tuple(sorted(slots)) for part_id, slots in placed.items()}
+
+
+def placed_swap_mesh_modes(object_modes: dict[str, str]) -> dict[str, str]:
+    """The modes a plan-placed part is converted under: its Swap Mesh alone.
+
+    A counterpart the plan fits is already authored for its side, so Move and
+    Mirror would convert it a second time. Swap Mesh is the exception, because
+    it is how the side's geometry is made from the other side's.
+    """
+    return {
+        mesh: mode for mesh, mode in object_modes.items() if mode == MODE_MIRROR_STRUCTURAL
+    }
+
+
+def swap_mesh_reflections(
+    object_modes: dict[str, str],
+    structural_sources: dict[str, str],
+) -> dict[str, str]:
+    """Each mesh whose reflection a Swap Mesh already bakes, and the twin baking it.
+
+    A Swap Mesh twin renders its source reflected, so ``percheron_mirror_R``
+    swapped from ``percheron_mirror_L`` maps the left mesh to the right one.
+    """
+    return {
+        source: mesh
+        for mesh, source in sorted(structural_sources.items())
+        if object_modes.get(mesh) == MODE_MIRROR_STRUCTURAL and source and source != mesh
+    }
 
 
 def write_converted_config(
@@ -1187,6 +1258,7 @@ def _relocation_clone_body(
     inherited_options: tuple[str, ...],
     baked_shared_specs: list[BakedMeshSpec],
     rewrite_context: dict[str, object],
+    structural_sources: dict[str, str] | None = None,
 ) -> str | None:
     source_part_id = str(relocation.get("partId") or "")
     target_slot = str(relocation.get("slotId") or "")
@@ -1203,6 +1275,24 @@ def _relocation_clone_body(
         for mesh in meshes
         if context.objects.get(mesh) is not None and context.objects[mesh].dae_path
     }
+    # 2026-10-22: a mesh whose twin is swapped from it already has its
+    # reflection baked, as the twin's output -- the right mirror Swap Mesh
+    # makes from the left one. Rendering that keeps one geometry per output
+    # name: ``mesh_xp_rhd`` is this mesh's own Swap Mesh output, the other
+    # side's art, which a part placed beside this one may be rendering.
+    # Flexbodies only: a swapped prop is re-rooted to its own pivot frame.
+    prop_meshes = {
+        match.group(1)
+        for match in re.finditer(
+            r'\[\s*"[^"]*"\s*,\s*"([^"]+)"',
+            transform_helpers.extract_named_array(part_body, "props") or "",
+        )
+    }
+    mesh_map.update({
+        mesh: f"{twin}{suffix}"
+        for mesh, twin in swap_mesh_reflections(object_modes, structural_sources or {}).items()
+        if mesh in mesh_map and mesh not in prop_meshes
+    })
     # A relocated part always mirrors: it is moving to the other side of the
     # car, whatever mode its individual meshes were left on.
     row_transforms = {mesh: ("mirror", 0.0) for mesh in meshes}
@@ -1226,7 +1316,8 @@ def _relocation_clone_body(
         config_name=config_name,
         target_hand=target_hand,
         source_part_id=source_part_id,
-        object_modes=object_modes,
+        # A relocated part mirrors whatever its meshes' own modes are.
+        object_modes={**object_modes, **dict.fromkeys(meshes, MODE_MIRROR)},
         structural_sources={},
         translate_magnitudes={},
         baked_specs=baked_shared_specs,
@@ -1251,7 +1342,7 @@ def _relocation_clone_body(
         # reflection of its own authored one.
         {
             mesh: row
-            for mesh, row in authored_mirror_rows(context).items()
+            for mesh, row in mirror_rows_for_parts(context, [source_part_id]).items()
             if mesh in meshes
         },
         light_pattern_slot_types=light_pattern_bulb_slot_types(context),
@@ -1318,17 +1409,17 @@ def mirror_plane_sources_for_meshes(
     with it and is reflected -- an interior mirror authored to the left of the
     windscreen has to end up the same distance to the right of it.
 
-    2026-09-05: Swap Mesh and Replace Source keep their destination plane when
-    the source and destination reference triads are mirror images. Asymmetric
-    mounts instead carry the reflected source plane with the swapped artwork.
+    2026-09-05: Replace Source keeps its destination plane when the source and
+    destination reference triads are mirror images. Asymmetric mounts instead
+    carry the reflected source plane with the swapped artwork.
 
-    That is what the game itself does. The Covet ships both hands, and its RHD
-    wing mirrors differ from the LHD ones by the mesh name alone -- each side
-    keeps its own ``refBaseTranslation`` and aim, which are not even symmetric
-    between the sides (left x=-0.09 z=-13.4 against right x=0.095 z=13.4).
-    Reflecting the twin's plane onto a swap traded those across the car and left
-    each mirror aimed the way the other one had been, which shows up as the
-    wrong amount of the car's own flank in the glass.
+    2026-10-22: Swap Mesh always carries the reflected source plane. The RHD
+    right mirror is the LHD left mirror reflected, and its aim is part of that:
+    the Percheron aims its left glass at z -15 and its right at +47, with the
+    glass art turned to match, so keeping each side's own row left the RHD
+    driver's mirror on the LHD passenger's +47. The Covet, cited for keeping the
+    row, cannot tell the two rules apart -- its aims are reflections (z -13.4
+    against +13.4) and its offsets differ by 5 mm.
     """
     mesh_hits = tuple(mesh_hits)
     sources = {
@@ -1362,7 +1453,7 @@ def mirror_plane_sources_for_meshes(
         source_points = [node_positions[node] for node in source_ids]
         if target_points[0][0] * source_points[0][0] >= 0:
             continue
-        if any(
+        if object_modes.get(mesh) == MODE_MIRROR_STRUCTURAL or any(
             abs(target[axis] - source[axis] * (-1 if axis == 0 else 1)) > 1e-6
             for target, source in zip(target_points, source_points)
             for axis in range(3)
@@ -1852,7 +1943,6 @@ def write_generated_jbeam_and_configs(
     cloned_part_ids: set[str] = set()
     generated_configs: list[str] = []
     structure_reports: dict[str, object] = {}
-    mirror_rows = authored_mirror_rows(context)
     relocation_context = (
         _relocation_rewrite_context(context) if slot_pair_plans else None
     )
@@ -1924,25 +2014,67 @@ def write_generated_jbeam_and_configs(
         if structure_plan is not None:
             structure_reports[config_name]["generatedParts"] = generated_parts_for_source
 
-        clone_source_part_ids = selected_part_ids | set(generated_parts_for_source)
-        for source_part_id in sorted(clone_source_part_ids):
-            if str(source_part_id) in authored_parts:
+        # 2026-10-21: Equivalent Parts never cancels a Swap Mesh. A part the
+        # plan fits is authored for its side, so it skips the generated pass --
+        # but its Swap Mesh is how that side's geometry is made, so a placed
+        # part carrying one is cloned under its Swap Mesh alone.
+        placed_slots = slot_plan_placed_parts(context, config_name, slot_plan)
+        placed_modes = placed_swap_mesh_modes(object_modes)
+        placed_clones: dict[str, str] = {}
+        for part_id in sorted(placed_slots):
+            part_meshes = part_mesh_names_for_context(context, part_id)
+            if not part_meshes & placed_modes.keys():
                 continue
+            placed_id = generated_variant_part_name(part_id, target_hand, config_name)
+            # Generated ids are shared by every trim cloning the part, so a part
+            # some other transform also touches would be a different body.
+            if any(object_modes.get(mesh, MODE_MIRROR_STRUCTURAL) != MODE_MIRROR_STRUCTURAL for mesh in part_meshes):
+                placed_id = f"{placed_id}__swap"
+            placed_clones[part_id] = placed_id
+
+        trim_mirror_rows = mirror_rows_for_parts(context, selected_part_ids)
+
+        # A part the trim already selects, and the plan left alone, converts as
+        # it always has; anything else the plan brings in converts as placed.
+        placed_tasks = {
+            part_id
+            for part_id in placed_clones
+            if part_id in authored_parts or part_id not in selected_part_ids
+        }
+        clone_tasks = [
+            (part_id, False)
+            for part_id in sorted(selected_part_ids | set(generated_parts_for_source))
+            if part_id not in authored_parts
+        ] + [(part_id, True) for part_id in sorted(placed_tasks)]
+        for source_part_id, placed in clone_tasks:
             found = part_body_for_context(context, str(source_part_id))
             if found is None:
                 continue
             part_body, _filename = found
             if _generated_clone_excluded(str(source_part_id), part_body, node_mirror_map):
                 continue
+            part_modes = placed_modes if placed else object_modes
+            # A placed part is not in the trim's physical plan.
+            part_structure = None if placed else structure_plan
             part_meshes = part_mesh_names_for_context(context, str(source_part_id))
-            mesh_hits = sorted(mesh for mesh in part_meshes if mesh in object_modes)
-            new_part_id = generated_parts_for_source.get(str(source_part_id))
+            mesh_hits = sorted(mesh for mesh in part_meshes if mesh in part_modes)
+            new_part_id = (
+                placed_clones[str(source_part_id)]
+                if placed
+                else generated_parts_for_source.get(str(source_part_id))
+            )
             if not new_part_id:
                 continue
 
-            if str(source_part_id) == selected["main_part"]:
+            if str(source_part_id) in placed_clones and (
+                placed or str(source_part_id) not in placed_tasks
+            ):
+                for slot_type in placed_slots[str(source_part_id)]:
+                    slot_updates[slot_type] = new_part_id
+                    slot_updates[f"{slot_type}{suffix}"] = new_part_id
+            if not placed and str(source_part_id) == selected["main_part"]:
                 main_update = new_part_id
-            if str(source_part_id) in selected_part_ids:
+            if not placed and str(source_part_id) in selected_part_ids:
                 selected_slot_types = []
                 if isinstance(selected_by_slot, dict):
                     selected_slot_types = [
@@ -1974,20 +2106,20 @@ def write_generated_jbeam_and_configs(
 
             flexbody_row_transforms: dict[str, tuple[str, float]] = {}
             for mesh in mesh_hits:
-                if object_modes.get(mesh) == MODE_TRANSLATE and mesh in translated_flexbody_meshes:
+                if part_modes.get(mesh) == MODE_TRANSLATE and mesh in translated_flexbody_meshes:
                     flexbody_row_transforms[mesh] = ("translate", mesh_nudge(mesh))
-                elif object_modes.get(mesh) == MODE_MIRROR_POSITION and mesh in mirror_position_flexbody_meshes:
+                elif part_modes.get(mesh) == MODE_MIRROR_POSITION and mesh in mirror_position_flexbody_meshes:
                     flexbody_row_transforms[mesh] = ("mirrorPosition", mesh_nudge(mesh))
                 # Mirrored flexbodies must carry the mirror in the jbeam
                 # pos/rot: the engine drops the DAE node translation, so a
                 # side-swap baked into the copy's node matrix never reaches
                 # the screen.
-                elif object_modes.get(mesh) == MODE_MIRROR:
+                elif part_modes.get(mesh) == MODE_MIRROR:
                     flexbody_row_transforms[mesh] = ("mirror", mesh_nudge(mesh))
-                elif object_modes.get(mesh) in {MODE_MIRROR_STRUCTURAL, MODE_REPLACE_SOURCE}:
+                elif part_modes.get(mesh) in {MODE_MIRROR_STRUCTURAL, MODE_REPLACE_SOURCE}:
                     flexbody_row_transforms[mesh] = ("mirror", 0.0)
             mirror_plane_sources = mirror_plane_sources_for_meshes(
-                mesh_hits, object_modes, mirror_rows, structural_sources,
+                mesh_hits, part_modes, trim_mirror_rows, structural_sources,
                 prop_node_positions,
             )
             # An indicator repeater is a lamp inside a lens. Swap the lens for
@@ -1996,7 +2128,7 @@ def write_generated_jbeam_and_configs(
             part_light_placements = swapped_light_slot_placements(
                 context,
                 part_body,
-                object_modes,
+                part_modes,
                 structural_sources,
             )
             # A swapped mirror's toe-in can live in its mount's beam pre-load
@@ -2004,29 +2136,29 @@ def write_generated_jbeam_and_configs(
             part_beam_options = swapped_beam_options(
                 context,
                 part_body,
-                object_modes,
+                part_modes,
                 structural_sources,
             )
             prop_row_transforms: dict[str, tuple[str, float]] = {}
             for mesh in mesh_hits:
-                if object_modes.get(mesh) == MODE_TRANSLATE and mesh in translated_prop_meshes:
+                if part_modes.get(mesh) == MODE_TRANSLATE and mesh in translated_prop_meshes:
                     prop_row_transforms[mesh] = ("translate", mesh_nudge(mesh))
-                elif object_modes.get(mesh) == MODE_MIRROR_POSITION and mesh in mirror_position_prop_meshes:
+                elif part_modes.get(mesh) == MODE_MIRROR_POSITION and mesh in mirror_position_prop_meshes:
                     prop_row_transforms[mesh] = ("mirrorPosition", mesh_nudge(mesh))
-                elif object_modes.get(mesh) == MODE_MIRROR and mesh in mirrored_prop_meshes:
+                elif part_modes.get(mesh) == MODE_MIRROR and mesh in mirrored_prop_meshes:
                     prop_row_transforms[mesh] = ("mirror", mesh_nudge(mesh))
             # config_name: these positions are written into ONE trim's jbeam,
             # so they must be that trim's, not the cross-trim representative.
             prop_globals = {
                 mesh: target_object_position(context, mesh, mesh_nudge(mesh), config_name)
                 for mesh in mesh_hits
-                if mesh in translated_prop_meshes and object_modes.get(mesh) == MODE_TRANSLATE
+                if mesh in translated_prop_meshes and part_modes.get(mesh) == MODE_TRANSLATE
             }
             prop_globals.update(
                 {
                     mesh: _nudged(mirrored_object_position(context, mesh, config_name), mesh_nudge(mesh))
                     for mesh in mesh_hits
-                    if mesh in mirrored_prop_meshes and object_modes.get(mesh) == MODE_MIRROR
+                    if mesh in mirrored_prop_meshes and part_modes.get(mesh) == MODE_MIRROR
                 }
             )
             prop_globals.update(
@@ -2036,7 +2168,7 @@ def write_generated_jbeam_and_configs(
                     )
                     for mesh in mesh_hits
                     if mesh in structural_prop_meshes
-                    and object_modes.get(mesh) in {MODE_MIRROR_STRUCTURAL, MODE_REPLACE_SOURCE}
+                    and part_modes.get(mesh) in {MODE_MIRROR_STRUCTURAL, MODE_REPLACE_SOURCE}
                     and mesh in structural_sources
                 }
             )
@@ -2050,7 +2182,7 @@ def write_generated_jbeam_and_configs(
                 config_name=config_name,
                 target_hand=target_hand,
                 source_part_id=str(source_part_id),
-                object_modes=object_modes,
+                object_modes=part_modes,
                 structural_sources=structural_sources,
                 translate_magnitudes=translate_magnitudes,
                 baked_specs=baked_shared_specs,
@@ -2063,7 +2195,7 @@ def write_generated_jbeam_and_configs(
             part_trigger_owners = trigger_owners_for_part(
                 context,
                 part_body,
-                object_modes,
+                part_modes,
                 translate_magnitudes,
                 target_hand,
                 prop_node_positions,
@@ -2088,8 +2220,8 @@ def write_generated_jbeam_and_configs(
             # before cloning can insert synthetic trigger-frame rows; visual
             # decisions above still use the original geometry and references.
             physical_body = (
-                structure_plan.rewrite(str(source_part_id), part_body)
-                if structure_plan is not None else part_body
+                part_structure.rewrite(str(source_part_id), part_body)
+                if part_structure is not None else part_body
             )
             cloned_body = clone_part_for_target(
                     physical_body,
@@ -2112,13 +2244,13 @@ def write_generated_jbeam_and_configs(
                     part_light_placements,
                     light_pattern_bulb_slot_types(context),
                     part_beam_options,
-                    structure_plan.positions if structure_plan is not None else (),
+                    part_structure.positions if part_structure is not None else (),
                 )
-            if structure_plan is not None and structure_plan.positions:
+            if part_structure is not None and part_structure.positions:
                 from beamxp.jbeam_structure_visuals import preserve_structure_visuals
                 cloned_body = preserve_structure_visuals(
                     core, cloned_body, prop_node_positions,
-                    {**prop_node_positions, **structure_plan.positions}, inherited_options,
+                    {**prop_node_positions, **part_structure.positions}, inherited_options,
                     next((part_instance_variable_scope(selected, instance)
                           for instance in selected_part_instances(selected)
                           if str(instance.get("part_id")) == str(source_part_id)), {}),
@@ -2150,6 +2282,7 @@ def write_generated_jbeam_and_configs(
                 inherited_options,
                 baked_shared_specs,
                 relocation_context,
+                structural_sources,
             )
             if body is not None:
                 cloned_part_ids.add(new_part_id)
@@ -3287,4 +3420,4 @@ def preview_trigger_boxes(
     boxes.sort(key=lambda box: (str(box["id"]), tuple(box["at"])))
     return boxes
 
-__all__ = ['trigger_part_views', 'converted_trigger_corners', 'preview_trigger_boxes', 'authored_trigger_placements', 'authored_trigger_positions', 'trigger_modes_for_part', 'trigger_owners_for_config', 'trigger_owners_for_part', 'generate_daes', 'variant_output_name', 'original_plate_output_name', 'append_hand_label', 'generated_info_display_name', 'generated_info_description', 'apply_hand_authored_group', 'relocated_part_name', 'write_converted_config', 'write_generated_jbeam_and_configs', 'write_original_plate_configs', 'variant_target_hand', 'output_config_sources', 'load_beamng_json_file', 'prop_row_world_matrix', 'preview_node_names', 'extract_preview_dae', 'output_vehicle_preview_payload', '_changed_selected_slot_paths', 'full_vehicle_preview_payload', 'mirror_plane_sources_for_meshes', 'swapped_beam_options', 'rewrite_beam_options', 'swapped_light_slot_placements', 'light_pattern_bulb_slot_types']
+__all__ = ['slot_plan_placed_parts', 'placed_swap_mesh_modes', 'swap_mesh_reflections', 'trigger_part_views', 'converted_trigger_corners', 'preview_trigger_boxes', 'authored_trigger_placements', 'authored_trigger_positions', 'trigger_modes_for_part', 'trigger_owners_for_config', 'trigger_owners_for_part', 'generate_daes', 'variant_output_name', 'original_plate_output_name', 'append_hand_label', 'generated_info_display_name', 'generated_info_description', 'apply_hand_authored_group', 'relocated_part_name', 'write_converted_config', 'write_generated_jbeam_and_configs', 'write_original_plate_configs', 'variant_target_hand', 'output_config_sources', 'load_beamng_json_file', 'prop_row_world_matrix', 'preview_node_names', 'extract_preview_dae', 'output_vehicle_preview_payload', '_changed_selected_slot_paths', 'full_vehicle_preview_payload', 'mirror_plane_sources_for_meshes', 'swapped_beam_options', 'rewrite_beam_options', 'swapped_light_slot_placements', 'light_pattern_bulb_slot_types']

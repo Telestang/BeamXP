@@ -146,6 +146,28 @@ def authored_mirror_rows(context: VehicleContext) -> dict[str, str]:
     return rows
 
 
+def mirror_rows_for_parts(context: VehicleContext, part_ids: Iterable[str]) -> dict[str, str]:
+    """``authored_mirror_rows``, with the rows these parts author taking precedence.
+
+    2026-10-22: the vehicle-wide index keeps the first row it meets per mesh,
+    and paint variants bind one glass mesh with different rows. The Percheron's
+    ``percheron_mirror_glass_L`` sits at z 0.19 in the basic mirrors and 0.44
+    in the full ones, so a right mirror swapped on a full-mirror trim took the
+    basic plane. A trim reads the rows of the parts it actually fits.
+    """
+    rows = dict(authored_mirror_rows(context))
+    for part_id in sorted(part_ids):
+        found = part_body_for_context(context, part_id)
+        array_text = (
+            transform_helpers.extract_named_array(found[0], "mirrors") if found is not None else None
+        )
+        for line in (array_text or "").splitlines():
+            mesh = mirror_row_mesh(line)
+            if mesh and mesh != "mesh":
+                rows[mesh] = line.strip()
+    return rows
+
+
 def part_slot_defs_for_context(context: VehicleContext, part_id: str) -> list[SlotDef]:
     cached = context.part_slot_defs_cache.get(part_id)
     if cached is not None:
@@ -1206,18 +1228,36 @@ def _side_pair_counterpart_part(
     ref: str,
     source_part: str,
     target_slot_def: SlotDef,
-) -> str:
+    *,
+    by_mesh: bool = False,
+) -> str | None:
     """The part a counterpart row names, resolving a mesh row to its owner.
 
     A row that already names a part is taken as written. A mesh row can be
     carried by more than one part -- ``racingseat_base`` sits in both bx race
     buckets -- so the owner that fits the slot the swap is aiming at wins, and
     the source part's own mirrored name breaks any remaining tie.
+
+    2026-10-21: ``by_mesh`` says the source answered the row through one of its
+    meshes, so the far side names the twin mesh even where a part shares its
+    name. The Percheron calls the mesh, the plain painted part and the slot all
+    ``percheron_mirror_R``: taking the row as a part fitted the plain mirror
+    over the two-tone trim's ``percheron_mirror_R_twotone``, moved the original
+    parts out of the generated pass and cancelled the mirrors' Swap Mesh.
+
+    2026-10-22: and only the source variant's own twin answers a mesh row --
+    its mirrored id, or a unique side-less identity match. ``None`` says the
+    vehicle authors no twin of this variant even though the slot takes the
+    mesh's family, so the caller relocates the source across instead: the
+    Percheron flatbed's basic black left mirror has no right-hand part, and
+    the right one is made from it exactly as a swapped wing mirror is, rather
+    than being stood in for by the full painted mirror.
     """
     part_id = _side_pair_base_ref(ref)
     if not part_id:
         return ""
-    if part_body_for_context(context, part_id) is not None:
+    named_part = part_body_for_context(context, part_id) is not None
+    if named_part and not by_mesh:
         return part_id
 
     owners = _mesh_owner_part_index(context).get(part_id, ())
@@ -1238,6 +1278,11 @@ def _side_pair_counterpart_part(
     mirrored = mirror_lateral_node_id(source_part)
     if mirrored in candidates:
         return mirrored
+    if by_mesh and fitting:
+        twin = _sideless_counterpart(context, source_part, target_slot_def)
+        return twin if twin in fitting else None
+    if named_part and part_id in candidates:
+        return part_id
     return candidates[0]
 
 
@@ -1449,9 +1494,27 @@ def resolve_side_pair_plan(
             lifted["targetPart"]
             if lifted is not None
             else _side_pair_counterpart_part(
-                context, counterpart_ref, source_part, target_slot_def
+                context, counterpart_ref, source_part, target_slot_def,
+                by_mesh=carries_the_mesh,
             )
         )
+        if target_part is None:
+            # 2026-10-22: no twin of this variant exists, so the source is made
+            # into one on the far side. It is the part the row's mesh belongs
+            # to, not an assembly carrying it, so the guard below does not hold.
+            covered.add(source_part)
+            handled_sources.add(source_slot)
+            relocations.append(
+                {
+                    "sourceSlotId": source_slot,
+                    "sourceSlotPath": source_path,
+                    "slotId": target_slot,
+                    "slotPath": target_path,
+                    "partId": source_part,
+                }
+            )
+            occupied_targets.add(target_slot)
+            continue
         if not target_part:
             continue
 
@@ -2271,4 +2334,4 @@ def auto_delta_source_refs(context: VehicleContext, conversion: dict[str, object
 
 STEERING_PROP_STR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
 
-__all__ = ['find_part_body', 'part_body_for_context', 'part_named_array_for_context', 'part_mesh_names_for_context', 'authored_mirror_rows', 'mesh_owner_parts', 'part_slot_defs_for_context', 'parts_fitting_slot', 'load_context_pc', 'load_context_info', 'vehicle_namespace_main_part', 'resolve_selected_parts', 'selected_parts_for_config', 'find_hand_authored_opposite_group', 'resolve_slot_pair_plan', 'resolve_side_pair_plan', 'slot_pair_plans_for_variants', 'slot_pair_plan_relocations', 'authored_group_source_parts', 'authored_group_meshes', 'part_variable_scope', '_NODE_ROW_RE', 'selected_part_instances', 'part_instance_options', 'part_instance_variable_scope', 'iter_node_rows', 'jbeam_group_names', 'iter_jbeam_table_rows', 'node_group_names', 'vehicle_node_group_names', 'wheel_group_names', 'flexbody_row_groups', 'populated_node_groups', 'node_groups_for_selection', 'flexbody_row_is_bound', 'selected_parts_in_merge_order', 'selected_node_positions_for_config', 'selected_node_positions_for_parts', 'prop_row_mesh', 'prop_row_nodes_present', 'selected_prop_mesh_positions', 'mesh_roles_for_config', 'selected_mesh_roles', 'active_part_modes', 'TEXTURE_CORRECTION_MODES', 'texture_correction_applies', 'active_texture_correction_mesh_ids', 'texture_correction_atlas_dependencies', 'whole_mesh_mirror_correction_ids', 'texture_flip_mesh_ids', 'structural_mirror_source_for_settings', 'structural_mirror_sources', 'fallback_structural_part_modes', 'selected_steering_refs', 'auto_delta_source_refs', 'STEERING_PROP_STR_RE']
+__all__ = ['find_part_body', 'part_body_for_context', 'part_named_array_for_context', 'part_mesh_names_for_context', 'authored_mirror_rows', 'mirror_rows_for_parts', 'mesh_owner_parts', 'part_slot_defs_for_context', 'parts_fitting_slot', 'load_context_pc', 'load_context_info', 'vehicle_namespace_main_part', 'resolve_selected_parts', 'selected_parts_for_config', 'find_hand_authored_opposite_group', 'resolve_slot_pair_plan', 'resolve_side_pair_plan', 'slot_pair_plans_for_variants', 'slot_pair_plan_relocations', 'authored_group_source_parts', 'authored_group_meshes', 'part_variable_scope', '_NODE_ROW_RE', 'selected_part_instances', 'part_instance_options', 'part_instance_variable_scope', 'iter_node_rows', 'jbeam_group_names', 'iter_jbeam_table_rows', 'node_group_names', 'vehicle_node_group_names', 'wheel_group_names', 'flexbody_row_groups', 'populated_node_groups', 'node_groups_for_selection', 'flexbody_row_is_bound', 'selected_parts_in_merge_order', 'selected_node_positions_for_config', 'selected_node_positions_for_parts', 'prop_row_mesh', 'prop_row_nodes_present', 'selected_prop_mesh_positions', 'mesh_roles_for_config', 'selected_mesh_roles', 'active_part_modes', 'TEXTURE_CORRECTION_MODES', 'texture_correction_applies', 'active_texture_correction_mesh_ids', 'texture_correction_atlas_dependencies', 'whole_mesh_mirror_correction_ids', 'texture_flip_mesh_ids', 'structural_mirror_source_for_settings', 'structural_mirror_sources', 'fallback_structural_part_modes', 'selected_steering_refs', 'auto_delta_source_refs', 'STEERING_PROP_STR_RE']

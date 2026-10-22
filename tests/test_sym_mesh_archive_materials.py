@@ -838,6 +838,138 @@ class SymMeshArchiveMaterialTests(unittest.TestCase):
 
 
 
+class OpacityFallbackChoiceTests(unittest.TestCase):
+    """2026-10-22: the Percheron's ``percheron_chrome`` badge has no colour
+    texture -- PERCHERON is its opacity cut-out and normal relief -- so the
+    opacity map is searched, but only for a part with nothing else to search."""
+
+    MEMBERS = (
+        "vehicles/truck/truck_logo_op.data.dds",
+        "vehicles/truck/truck_logo_nm.normal.dds",
+        "vehicles/truck/truck_paint_b.color.dds",
+    )
+
+    def test_a_colourless_material_is_indexed_through_its_opacity_map(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive_path = root / "truck.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("vehicles/truck/truck.dae", "<COLLADA/>")
+                for member in self.MEMBERS:
+                    archive.writestr(member, b"dds")
+                archive.writestr(
+                    "vehicles/truck/main.materials.json",
+                    """{
+                      "truck_chrome": {
+                        "name": "truck_chrome", "mapTo": "truck_chrome",
+                        "Stages": [{
+                          "baseColorFactor": [0.8, 0.8, 0.8, 1],
+                          "normalMap": "/vehicles/truck/truck_logo_nm.normal.png",
+                          "opacityMap": "/vehicles/truck/truck_logo_op.data.png"
+                        }]
+                      },
+                      "truck_plastic": {
+                        "name": "truck_plastic", "mapTo": "truck_plastic",
+                        "Stages": [{"baseColorFactor": [0.1, 0.1, 0.1, 1]}]
+                      }
+                    }""",
+                )
+            scanned = scan_vehicle_archive(archive_path, root / "scan")
+
+        self.assertEqual(
+            [(record.key, record.base_colour_reference, record.opacity_fallback)
+             for record in scanned.materials],
+            [("truck_chrome", "/vehicles/truck/truck_logo_op.data.png", True)],
+        )
+
+    @staticmethod
+    def _part(*materials: str) -> tuple[LoadedDae, DaePart]:
+        library = "".join(
+            f'<material id="{material}-material" name="{material}"/>' for material in materials
+        )
+        bindings = "".join(
+            f'<instance_material symbol="{material}-material" target="#{material}-material"/>'
+            for material in materials
+        )
+        tree = ET.ElementTree(ET.fromstring(
+            f"""<COLLADA>
+              <library_materials>{library}</library_materials>
+              <library_geometries><geometry id="Mesh_1-mesh"/></library_geometries>
+              <library_visual_scenes><visual_scene>
+                <node id="truck_badge" name="truck_badge">
+                  <instance_geometry url="#Mesh_1-mesh">
+                    <bind_material><technique_common>{bindings}</technique_common></bind_material>
+                  </instance_geometry>
+                </node>
+              </visual_scene></library_visual_scenes>
+            </COLLADA>"""
+        ))
+        loaded = LoadedDae(
+            path=Path("vehicles/truck/truck.dae"), tree=tree, namespace="",
+            unit_scale=1.0, parts=[], geometries={},
+        )
+        part = DaePart(
+            key="truck_badge", label="truck_badge", node_id="truck_badge",
+            node_name="truck_badge", matrix=np.eye(4),
+            instances=(GeometryInstance("Mesh_1-mesh"),),
+        )
+        return loaded, part
+
+    def _archive(self) -> VehicleArchive:
+        return VehicleArchive(
+            path=Path("truck.zip"),
+            members=self.MEMBERS,
+            member_by_lower={member.lower(): member for member in self.MEMBERS},
+            member_sizes={},
+            dae_members=("vehicles/truck/truck.dae",),
+            materials=(
+                ArchiveMaterialRecord(
+                    key="truck_chrome", name="truck_chrome", map_to="truck_chrome",
+                    materials_member="vehicles/truck/main.materials.json",
+                    base_colour_reference="/vehicles/truck/truck_logo_op.data.png",
+                    opacity_fallback=True,
+                ),
+                ArchiveMaterialRecord(
+                    key="truck_paint", name="truck_paint", map_to="truck_paint",
+                    materials_member="vehicles/truck/main.materials.json",
+                    base_colour_reference="/vehicles/truck/truck_paint_b.color.png",
+                ),
+            ),
+            workspace=Path("."),
+        )
+
+    def test_a_part_with_nothing_else_to_search_falls_back_to_opacity(self) -> None:
+        loaded, part = self._part("truck_chrome")
+        choices = archive_texture_choices_for_part(self._archive(), loaded, part)
+        self.assertEqual(
+            [(choice.material_key, choice.texture_member) for choice in choices],
+            [("truck_chrome", "vehicles/truck/truck_logo_op.data.dds")],
+        )
+
+    def test_a_part_with_a_colour_layer_never_reaches_the_fallback(self) -> None:
+        loaded, part = self._part("truck_paint", "truck_chrome")
+        choices = archive_texture_choices_for_part(self._archive(), loaded, part)
+        self.assertEqual([choice.material_key for choice in choices], ["truck_paint"])
+
+    def test_a_fallback_record_is_never_another_states_detection_map(self) -> None:
+        from mesh_segmentation_transform.mirror_texture_for_rhd import (
+            _material_state_detection_maps,
+        )
+
+        archive = self._archive()
+        record = next(record for record in archive.materials if record.opacity_fallback)
+        replaced = ArchiveMaterialRecord(
+            key=record.key, name=record.name, map_to=record.map_to,
+            materials_member=record.materials_member,
+            base_colour_reference=record.base_colour_reference,
+            source_material={"Stages": [{"opacityMap": record.base_colour_reference}]},
+            opacity_fallback=True,
+        )
+        self.assertEqual(
+            _material_state_detection_maps(archive, [replaced], "on", "other.dds", set()), []
+        )
+
+
 class ExtensionlessTextureReferenceTests(unittest.TestCase):
     """A material may name a texture without naming its file type.
 

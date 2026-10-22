@@ -881,6 +881,88 @@ class EquivalentPartPlanTests(unittest.TestCase):
         )
 
 
+def flexbodies(*meshes: str) -> str:
+    rows = "".join(f', ["{mesh}", ["body"]]' for mesh in meshes)
+    return f',\n"flexbodies": [["mesh", "[group]:"]{rows}]'
+
+
+# 2026-10-21: the Percheron's wing mirrors. Each mesh shares its name with the
+# plain part that renders it, and every paint variant renders the same mesh.
+WING_MIRROR_PARTS = {
+    "car": (
+        part("car", "main", "Car", (("mirror_L", "mirror_L"), ("mirror_R", "mirror_R"))),
+        "car.jbeam",
+    ),
+    **{
+        part_id: (part(part_id, slot, part_id, extra=flexbodies(slot)), "mirrors.jbeam")
+        for slot in ("mirror_L", "mirror_R")
+        for part_id in (slot, f"{slot}_twotone")
+    },
+}
+
+
+class MeshRowNamingAPartTests(unittest.TestCase):
+    def test_a_mesh_row_reaches_the_fitted_twin_not_the_part_sharing_its_name(self) -> None:
+        # Read as a part, the row fitted the plain mirrors over the two-tone
+        # pair and moved both originals out of the generated pass.
+        context = context_with_parts(WING_MIRROR_PARTS, {"trim": selection((
+            ("car", "main", "/"),
+            ("mirror_L_twotone", "mirror_L", "/mirror_L/"),
+            ("mirror_R_twotone", "mirror_R", "/mirror_R/"),
+        ))})
+        plan = core.resolve_side_pair_plan(
+            context,
+            "trim",
+            [{"left": "mirror_L", "right": "mirror_R", "kind": "mirror"}],
+        )
+        self.assertIsNone(plan)
+
+    def test_a_variant_with_no_far_side_twin_is_relocated_not_substituted(self) -> None:
+        # 2026-10-22: the Percheron flatbed fits a basic mirror on the left and
+        # a full one on the right; no basic right mirror is authored. The right
+        # slot gets the basic one made across, not the full painted stand-in.
+        parts = dict(WING_MIRROR_PARTS)
+        parts["mirror_L_basic"] = (
+            part("mirror_L_basic", "mirror_L", "Basic Mirror", extra=flexbodies("mirror_L")),
+            "mirrors.jbeam",
+        )
+        context = context_with_parts(parts, {"trim": selection((
+            ("car", "main", "/"),
+            ("mirror_L_basic", "mirror_L", "/mirror_L/"),
+            ("mirror_R_twotone", "mirror_R", "/mirror_R/"),
+        ))})
+        plan = core.resolve_side_pair_plan(
+            context,
+            "trim",
+            [{"left": "mirror_L", "right": "mirror_R", "kind": "mirror"}],
+        )
+        assert plan is not None
+        self.assertEqual(
+            [(entry["slotId"], entry["partId"]) for entry in plan["relocations"]],
+            [("mirror_R", "mirror_L_basic")],
+        )
+        self.assertEqual(
+            [(entry["slotId"], entry["partId"]) for entry in plan["selections"]],
+            [("mirror_L", "mirror_L_twotone")],
+        )
+
+    def test_a_row_naming_the_part_itself_is_still_taken_as_written(self) -> None:
+        context = context_with_parts(WING_MIRROR_PARTS, {"trim": selection((
+            ("car", "main", "/"),
+            ("mirror_L", "mirror_L", "/mirror_L/"),
+        ))})
+        plan = core.resolve_side_pair_plan(
+            context,
+            "trim",
+            [{"left": "mirror_L", "right": "mirror_R", "kind": "mirror"}],
+        )
+        assert plan is not None
+        self.assertEqual(
+            [(entry["slotId"], entry["partId"]) for entry in plan["selections"]],
+            [("mirror_R", "mirror_R")],
+        )
+
+
 class SlotPairSettingsTests(unittest.TestCase):
     def test_pairing_is_a_bijection(self) -> None:
         conversion: dict[str, object] = {"slotPairs": []}
