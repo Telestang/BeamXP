@@ -25,6 +25,7 @@ from glyph_lab.detect import (
     sampling_mask,
     sparse_field,
 )
+from glyph_lab.hulls import convex_hull
 from glyph_lab.mask_compute import (
     compute_backend,
     pipeline_candidate,
@@ -101,6 +102,9 @@ NORMAL_STAGE_OF = {
     "panel_solid_min_minor_span_px": 8,
     "panel_solid_min_fill": 8,
     "panel_solid_min_hull_fill": 8,
+    "panel_solid_max_aspect": 8,
+    "rectangle_group_min_members": 8,
+    "rectangle_group_min_rectangularity": 8,
     "rectangle_chain_tolerance_degrees": 10,
     "rectangle_min_axis_lead_ratio": 10,
     "final_padding_px": 11,
@@ -166,6 +170,29 @@ class NormalMapConfig:
     panel_solid_min_minor_span_px: int = 40
     panel_solid_min_fill: float = 0.60
     panel_solid_min_hull_fill: float = 0.65
+    # 2026-10-23: a word is long and thin, a control face is not.  Grouping
+    # paints corridors between letters, so a word large enough to clear the
+    # minor-span floor reads as solid: the Ardente's sill ARDENTE groups to
+    # 41x503 at fill 0.70.  Every non-text region the solid signature refuses
+    # across the corpus plus the Percheron and Ardente interiors measures at
+    # most 3.36:1 (the etk800's pair of pill buttons); the sill word is 12.3:1.
+    # Measured along the least-area rectangle, so text set at an angle or on
+    # its side counts the same.
+    panel_solid_max_aspect: float = 5.0
+    # 2026-10-22: a group whose every member is a filled rectangle is a run of
+    # switch recesses, not a word.  Each member is the slope ring around one
+    # recess, so it is measured filled in, against its least-area oriented
+    # rectangle.  Every member has to pass: one letter that is not a
+    # rectangle keeps the whole word, so an O or 0 within or at the end of a
+    # word is never what decides it.  Measured with the normal map as the
+    # grouping reference, as production runs it: the Percheron's two switch
+    # panels are 14 recesses each at 0.928-0.978, and a third run of three
+    # vertical slots scores 0.916-0.944.  ARDENTE's members score 0.54-0.96 --
+    # D and E reach recess values on their own, AR, N and T do not.  An
+    # ellipse is 0.785; a squircle O (superellipse n=4) is 0.927, so a group
+    # made of nothing but squarish O's and 0's would be refused.
+    rectangle_group_min_members: int = 2
+    rectangle_group_min_rectangularity: float = 0.90
     # 2026-09-01: text baselines often have a few rasterised hull steps, but
     # a permissive angle follows a nearby glyph side rather than the baseline.
     rectangle_chain_tolerance_degrees: float = 5.0
@@ -534,6 +561,7 @@ def clear_of_normal_panel_face(
     solid_minor = max(int(config.panel_solid_min_minor_span_px), 0)
     solid_fill = float(config.panel_solid_min_fill)
     solid_hull_fill = float(config.panel_solid_min_hull_fill)
+    solid_max_aspect = float(config.panel_solid_max_aspect)
     if not regions or (sparse_span <= 0 and solid_minor <= 0):
         return regions
     kept: list[Region] = []
@@ -553,9 +581,108 @@ def clear_of_normal_panel_face(
             and minor >= solid_minor
             and region.fill >= solid_fill
             and hull_fill >= solid_hull_fill
+            and (solid_max_aspect <= 0.0 or oriented_aspect(region) < solid_max_aspect)
         )
         if not broad_sparse_perimeter and not solid_control_face:
             kept.append(region)
+    return kept
+
+
+def least_area_rectangle(mask: np.ndarray) -> tuple[float, float]:
+    """The long and short sides of a mask's least-area oriented rectangle.
+
+    Measured on texel corners so a raster rectangle is its full size rather
+    than half a texel short along every side.  Rotating calipers over the
+    hull: the least-area rectangle has one side on a hull edge.
+    """
+    rows, columns = np.nonzero(mask)
+    if rows.size == 0:
+        return 0.0, 0.0
+    corners = np.concatenate([
+        np.column_stack((columns + dx, rows + dy))
+        for dx in (0, 1) for dy in (0, 1)
+    ]).astype(np.float64)
+    hull = convex_hull(corners)
+    if len(hull) < 3:
+        return 0.0, 0.0
+    best: tuple[float, float, float] | None = None
+    for index in range(len(hull)):
+        edge = hull[(index + 1) % len(hull)] - hull[index]
+        length = float(np.hypot(edge[0], edge[1]))
+        if length <= 1e-9:
+            continue
+        along = edge / length
+        across = np.array((-along[1], along[0]))
+        first, second = float(np.ptp(hull @ along)), float(np.ptp(hull @ across))
+        if best is None or first * second < best[0]:
+            best = (first * second, max(first, second), min(first, second))
+    return (0.0, 0.0) if best is None else (best[1], best[2])
+
+
+def oriented_aspect(region: Region) -> float:
+    """Long side over short side of the region's least-area rectangle."""
+    long_side, short_side = least_area_rectangle(region.mask)
+    return long_side / short_side if short_side > 0.0 else 0.0
+
+
+def filled_rectangularity(region: Region) -> float:
+    """The region filled in, over its least-area oriented rectangle."""
+    filled = region.filled
+    long_side, short_side = least_area_rectangle(filled)
+    area = long_side * short_side
+    if area <= 0.0:
+        return 0.0
+    return float(np.count_nonzero(filled)) / area
+
+
+def group_members(group: Region, ungrouped: list[Region]) -> list[Region]:
+    """The pre-grouping regions a grouped region was built from.
+
+    A merged mask is the union of its members' masks plus the corridors drawn
+    between them, so a member is exactly a region lying wholly inside it.
+    """
+    members = []
+    for region in ungrouped:
+        if region.domain != group.domain:
+            continue
+        left, top = region.x - group.x, region.y - group.y
+        if (
+            left < 0 or top < 0
+            or left + region.width > group.width
+            or top + region.height > group.height
+        ):
+            continue
+        inside = group.mask[top:top + region.height, left:left + region.width]
+        if not np.any(region.mask & ~inside):
+            members.append(region)
+    return members
+
+
+def clear_of_rectangle_group(
+    regions: list[Region], ungrouped: list[Region], config: NormalMapConfig,
+) -> list[Region]:
+    """Refuse a group made of nothing but rectangles.
+
+    2026-10-22: the Percheron's two switch panels each grouped their 14
+    engraved recesses into one region.  That one region authorised turning
+    the whole panel's UV island over about the island's own axis, which sits
+    off the recess grid's centre, so every recess slid up to 2.8 mm from the
+    mirrored rocker it frames.  See ``rectangle_group_min_rectangularity``.
+    The members go with the group: each is a recess on its own, and a lone
+    recess would authorise the same island flip.
+    """
+    minimum_members = int(config.rectangle_group_min_members)
+    threshold = float(config.rectangle_group_min_rectangularity)
+    if minimum_members < 2 or threshold <= 0.0:
+        return regions
+    kept = []
+    for region in regions:
+        members = group_members(region, ungrouped)
+        if len(members) >= minimum_members and all(
+            filled_rectangularity(member) >= threshold for member in members
+        ):
+            continue
+        kept.append(region)
     return kept
 
 
@@ -702,6 +829,7 @@ def detect_normal(
                                 if capture:
                                     stage_masks[NORMAL_CLEAR_OF_STRIPE][window] |= accepted_kept
                                     stage_outlines[NORMAL_CLEAR_OF_STRIPE][window] |= accepted_outline
+                                ungrouped = accepted
                                 if stop != 6:
                                     before_group = time.perf_counter()
                                     accepted = group_regions_across_flat_ground(
@@ -721,6 +849,9 @@ def detect_normal(
                                 if stop not in (6, 7):
                                     before_panel = time.perf_counter()
                                     accepted = clear_of_normal_panel_face(accepted, config)
+                                    accepted = clear_of_rectangle_group(
+                                        accepted, ungrouped, config,
+                                    )
                                     accepted_outline, accepted_kept = paint_holes(
                                         accepted, sample.shape, (x, y), config,  # type: ignore[arg-type]
                                     )

@@ -27,7 +27,10 @@ from glyph_lab.normal_detect import (
     clear_of_normal_panel_face,
     clear_of_normal_rim,
     clear_of_normal_stripe,
+    clear_of_rectangle_group,
     detect_normal,
+    filled_rectangularity,
+    oriented_aspect,
     past_normal_size_floor,
 )
 
@@ -177,6 +180,22 @@ class NormalSlopeDetectorTests(unittest.TestCase):
 
         self.assertEqual(kept, [word])
 
+    def test_its_panel_filter_keeps_a_large_word_joined_into_a_solid_bar(self) -> None:
+        # 2026-10-23: the Ardente's sill ARDENTE groups to 41x503 at fill 0.70.
+        sill_word = Region((10, 10, 41, 503), np.ones((503, 41), dtype=bool), 1)
+        pill_pair = Region((10, 10, 148, 44), np.ones((44, 148), dtype=bool), 1)
+
+        kept = clear_of_normal_panel_face([sill_word, pill_pair], NormalMapConfig())
+
+        self.assertEqual(kept, [sill_word])
+
+    def test_oriented_aspect_follows_a_slanted_bar(self) -> None:
+        rows, columns = np.mgrid[0:200, 0:200]
+        u = (columns - 100) * np.cos(0.6) + (rows - 100) * np.sin(0.6)
+        v = -(columns - 100) * np.sin(0.6) + (rows - 100) * np.cos(0.6)
+        bar = Region((0, 0, 200, 200), (np.abs(u) <= 90) & (np.abs(v) <= 9), 1)
+        self.assertGreater(oriented_aspect(bar), 8.0)
+
     def test_the_panel_stage_is_captured_separately(self) -> None:
         found = detect_normal(edge_texture(), NormalMapConfig(), capture=True)
         self.assertIn(NORMAL_CLEAR_OF_PANEL, found.stages)
@@ -211,3 +230,73 @@ class NormalSlopeDetectorTests(unittest.TestCase):
 
         self.assertGreater(len(found.regions), 0)
         self.assertTrue(found.fired.any())
+
+
+def _ring(mask: np.ndarray) -> np.ndarray:
+    """The slope outline a filled shape leaves on a normal map."""
+    inner = np.zeros_like(mask)
+    inner[1:-1, 1:-1] = (
+        mask[1:-1, 1:-1] & mask[:-2, 1:-1] & mask[2:, 1:-1]
+        & mask[1:-1, :-2] & mask[1:-1, 2:]
+    )
+    return mask & ~inner
+
+
+def _rounded_recess(width: int = 33, height: int = 50, radius: int = 4) -> np.ndarray:
+    rows, columns = np.mgrid[0:height, 0:width]
+    dx = np.maximum(np.maximum(radius - columns, columns - (width - 1 - radius)), 0)
+    dy = np.maximum(np.maximum(radius - rows, rows - (height - 1 - radius)), 0)
+    return _ring(dx * dx + dy * dy <= radius * radius)
+
+
+def _letter_o(width: int = 33, height: int = 50) -> np.ndarray:
+    rows, columns = np.mgrid[0:height, 0:width]
+    cx, cy = (width - 1) / 2, (height - 1) / 2
+    outer = ((columns - cx) / (width / 2)) ** 2 + ((rows - cy) / (height / 2)) ** 2 <= 1
+    return _ring(outer)
+
+
+def _row(masks: list[np.ndarray], gap: int = 8) -> tuple[Region, list[Region]]:
+    members, x = [], 0
+    for mask in masks:
+        members.append(Region((x, 0, mask.shape[1], mask.shape[0]), mask, 1))
+        x += mask.shape[1] + gap
+    height = max(mask.shape[0] for mask in masks)
+    union = np.zeros((height, x - gap), dtype=bool)
+    for member in members:
+        union[: member.height, member.x : member.x + member.width] |= member.mask
+    union[height // 2, :] = True  # the corridor grouping draws between members
+    return Region((0, 0, union.shape[1], height), union, 1), members
+
+
+class RectangleGroupTests(unittest.TestCase):
+    """2026-10-22: a run of switch recesses is not a word."""
+
+    def test_rectangularity_separates_a_recess_from_a_letter_o(self) -> None:
+        recess = Region((0, 0, 33, 50), _rounded_recess(), 1)
+        letter = Region((0, 0, 33, 50), _letter_o(), 1)
+        self.assertGreater(filled_rectangularity(recess), 0.95)
+        self.assertLess(filled_rectangularity(letter), 0.82)
+
+    def test_rectangularity_follows_a_rotated_rectangle(self) -> None:
+        rows, columns = np.mgrid[0:60, 0:60]
+        u = (columns - 30) * np.cos(0.5) + (rows - 30) * np.sin(0.5)
+        v = -(columns - 30) * np.sin(0.5) + (rows - 30) * np.cos(0.5)
+        rotated = _ring((np.abs(u) <= 20) & (np.abs(v) <= 10))
+        self.assertGreater(filled_rectangularity(Region((0, 0, 60, 60), rotated, 1)), 0.9)
+
+    def test_a_run_of_recesses_is_refused(self) -> None:
+        group, members = _row([_rounded_recess() for _ in range(7)])
+        self.assertEqual(clear_of_rectangle_group([group], members, NormalMapConfig()), [])
+
+    def test_an_o_at_the_end_keeps_the_word(self) -> None:
+        group, members = _row([_rounded_recess() for _ in range(3)] + [_letter_o()])
+        self.assertEqual(
+            clear_of_rectangle_group([group], members, NormalMapConfig()), [group],
+        )
+
+    def test_a_lone_rectangle_is_not_a_group(self) -> None:
+        recess = Region((0, 0, 33, 50), _rounded_recess(), 1)
+        self.assertEqual(
+            clear_of_rectangle_group([recess], [recess], NormalMapConfig()), [recess],
+        )

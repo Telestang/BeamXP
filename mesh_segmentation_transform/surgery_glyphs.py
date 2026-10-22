@@ -265,11 +265,18 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
 
 
 def gate_surgery_candidates(loaded, tasks, evidence, sweep_cache, config, log):
-    """2026-09-20: Require a glyph on the symmetric host's own faces.
+    """2026-09-20: Require at least one glyph on a candidate before its surgery.
 
-    Adopted attachments keep following a qualified host, but an attachment's
-    label cannot qualify an otherwise blank host. Rejected faces return to
-    the mirrored carrier; every existing geometric safety check stays intact.
+    The gate exists to stop frivolous stitches: a symmetric group carrying no
+    glyph gains nothing from a rigid copy. Rejected faces return to the
+    mirrored carrier; every existing geometric safety check stays intact.
+
+    2026-10-22: a glyph anywhere on the candidate qualifies it, adopted
+    children included. The Percheron prints its dial scales, radio button
+    labels and AC legends on decal quads (``percheron_gauges_decals``) that
+    the sweep adopts onto each host; requiring the glyph on the host's own
+    faces rejected 24 of its 27 dashboard candidates, so those labels were
+    flipped one by one in place and came out in reversed order.
     """
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
 
@@ -296,7 +303,7 @@ def gate_surgery_candidates(loaded, tasks, evidence, sweep_cache, config, log):
                 key = (uv_key, candidate.candidate_id, marks.size)
                 if key not in crop_cache:
                     triangles = []
-                    for face in candidate.host_faces or candidate.faces:
+                    for face in candidate.faces:
                         ref = sweep.topology.source_faces[face]
                         uv = uvs.get((ref.instance_index, ref.primitive_index, ref.triangle_index))
                         if uv is not None:

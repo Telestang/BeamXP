@@ -64,8 +64,13 @@ class CandidateGlyphTests(unittest.TestCase):
         self.assertEqual(result.candidates, [])
         self.assertEqual(result.remaining_faces, (0, 1, 2))
 
-    def test_adopted_child_cannot_qualify_blank_symmetric_host(self):
-        self.assertEqual(self.gate((3, 40, 4, 4), adopted=True).candidates, [])
+    def test_glyph_on_adopted_child_qualifies_its_host(self):
+        # 2026-10-22: a label printed on an adopted decal qualifies the whole
+        # candidate, as the Percheron's dial and radio decals require.
+        result = self.gate((3, 40, 4, 4), adopted=True)
+        self.assertEqual([c.candidate_id for c in result.candidates], [7])
+        self.assertEqual(result.candidates[0].faces, (0, 2))
+        self.assertEqual(result.remaining_faces, (1,))
 
     def test_qualified_host_keeps_its_adopted_child(self):
         result = self.gate((3, 3, 4, 4), adopted=True)
