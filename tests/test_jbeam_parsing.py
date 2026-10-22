@@ -451,6 +451,37 @@ class VariableTableTests(unittest.TestCase):
 
 
 class MirrorPositionTransformTests(unittest.TestCase):
+    def test_prop_conversion_keeps_one_options_column(self):
+        header = ["func", "mesh", "idRef:", "idX:", "idY:", "baseRotation",
+                  "rotation", "translation", "min", "max", "offset", "multiplier"]
+        nodes = {"ref": (0, 0, 0), "axisX": (1, 0, 0), "axisY": (0, 1, 0)}
+        for options in ({"baseRotationGlobal": {"x": 66.9, "y": 0, "z": 10}},
+                        {"deformGroup": "dash", "tagList": ["needle", "unchanged"]}, {}, None):
+            for action in ("translate", "mirrorPosition", "mirror", "global"):
+                with self.subTest(options=options, action=action):
+                    row = ["wheelspeed", "needle", "ref", "axisX", "axisY",
+                           {"x": 0, "y": 0, "z": 0}, {"x": 0, "y": 0, "z": -7.4},
+                           {"x": 0, "y": 0, "z": 0}, 0, 36.1, -18.05, 1]
+                    if options is not None:
+                        row.append(options)
+                    props = sjson.encode_beamng_json([header, row], indent=2)
+                    rewritten = core.rewrite_prop_meshes_with_globals(
+                        props, {"needle": "needle_rhd"}, {"needle": (-.961, 1, 2)},
+                        {} if action == "global" else {"needle": (action, -1.361)},
+                        nodes, mesh_pivots={"needle": (.4, 1, 2)},
+                    )
+                    output = sjson.decode(rewritten)[1]
+                    # 2026-10-22: tableSchema.lua/processJbeamTableRow rejects
+                    # rows longer than the header plus ONE options column.
+                    self.assertEqual(len(output), len(header) + 1)
+                    self.assertEqual(output[2:len(header)], row[2:len(header)])
+                    self.assertEqual(output[1], "needle_rhd")
+                    expected_x = -1.761 if action in ("mirror", "mirrorPosition") else -.961
+                    self.assertEqual(output[-1]["baseTranslationGlobal"], {"x": expected_x, "y": 1, "z": 2})
+                    for key, value in (options or {}).items():
+                        if key != "baseRotationGlobal" or action != "mirror":
+                            self.assertEqual(output[-1][key], value)
+
     def test_multiline_prop_conversion_preserves_modifiers_comments_and_following_row(self):
         props = '''[
             ["func", "mesh", "idRef:", "idX:", "idY:", "baseRotation", "rotation", "translation"],

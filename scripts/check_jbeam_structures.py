@@ -133,6 +133,7 @@ def snapshot(core, context, config, part_sources=None):
     beams = []
     constraints = []
     triggers = {}
+    invalid_prop_rows = []
     for instance in core.selected_part_instances(selected):
         part_id = str(instance.get("part_id") or "")
         found = core.part_body_for_context(context, part_id)
@@ -146,6 +147,15 @@ def snapshot(core, context, config, part_sources=None):
         for section, value in parsed.items():
             if not isinstance(value, list) or not value or not isinstance(value[0], list):
                 continue
+            if section == "props":
+                # 2026-10-22: tableSchema.lua/processJbeamTableRow discards
+                # oversized rows before meshs.lua can create the prop. Pose
+                # comparisons alone previously accepted these missing needles.
+                for index, cells in enumerate(value[1:], 1):
+                    if isinstance(cells, list) and len(cells) > len(value[0]) + 1:
+                        invalid_prop_rows.append({"part": source_part, "row": index,
+                                                  "mesh": cells[1], "columns": len(cells),
+                                                  "maximum": len(value[0]) + 1})
             text = core.part_named_array_for_context(context, part_id, section)
             resolved = core.resolve_jbeam_row_strings(text, variables)
             for _, _, _, authored in _table_rows(sjson.decode(resolved), options):
@@ -228,6 +238,7 @@ def snapshot(core, context, config, part_sources=None):
         "beams": beams,
         "constraints": constraints,
         "triggers": triggers,
+        "invalidPropRows": invalid_prop_rows,
     }
 
 
@@ -374,6 +385,8 @@ def main():
                       "constraintRowViolations": {key: len(value) for key, value in comparison.get("constraintRowViolations", {}).items()}}, indent=2), flush=True)
     if generated["missingParts"]:
         raise AssertionError(f"Generated config has missing parts: {generated['missingParts']}")
+    if generated["invalidPropRows"]:
+        raise AssertionError(f"BeamNG rejects generated prop rows: {generated['invalidPropRows']}")
     if report.get("comparison", {}).get("newUnresolvedNodeReferences"):
         raise AssertionError("Generated conversion introduced missing node references")
     if report.get("comparison", {}).get("changedPlacementMatrices"):

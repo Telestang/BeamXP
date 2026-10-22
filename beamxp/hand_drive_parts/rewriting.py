@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 from collections.abc import Iterable
 from beamxp import transform_helpers
+from beamxp.core import sjson
 from beamxp.core.constants import (
     ACTION_OPPOSITE,
     ACTION_SKIP,
@@ -239,12 +240,23 @@ def replace_or_append_inline_vector(
     values: tuple[float, float, float],
     *,
     preferred_key: str | None = None,
+    options_index: int | None = None,
 ) -> str:
     existing = vector_pattern(key)
     if existing.search(line):
         return existing.sub(format_inline_vector(key, values), line, count=1)
 
     replacement = format_inline_vector(key, values)
+    if options_index is not None:
+        spans = _row_element_spans(line)
+        if len(spans) > options_index:
+            start, _ = spans[options_index]
+            if line[start] == "{":
+                # 2026-10-22: tableSchema.lua/processJbeamTableRow rejects a
+                # second options column. Insert into the header-designated
+                # options object, never a positional rotation/translation.
+                separator = "," if sjson.decode(line[start:spans[options_index][1]]) else ""
+                return line[:start + 1] + replacement + separator + line[start + 1:]
     if preferred_key is not None:
         updated = insert_inline_vector_near_key(line, preferred_key, replacement)
         if updated is not None:
@@ -389,6 +401,7 @@ def rewrite_flexbody_meshes_with_transforms(
 def replace_or_append_prop_translation_global(
     line: str,
     values: tuple[float, float, float],
+    options_index: int | None = None,
 ) -> str:
     existing_translation_property = vector_pattern("baseTranslationGlobal")
     if existing_translation_property.search(line):
@@ -396,18 +409,20 @@ def replace_or_append_prop_translation_global(
     existing_translation_property = vector_pattern("baseTranslation")
     if existing_translation_property.search(line):
         return existing_translation_property.sub(format_inline_vector("baseTranslationGlobal", values), line, count=1)
-    return replace_or_append_inline_vector(line, "baseTranslationGlobal", values)
+    return replace_or_append_inline_vector(line, "baseTranslationGlobal", values, options_index=options_index)
 
 
 def replace_or_append_prop_rotation_global(
     line: str,
     values: tuple[float, float, float],
+    options_index: int | None = None,
 ) -> str:
     return replace_or_append_inline_vector(
         line,
         "baseRotationGlobal",
         values,
         preferred_key="baseTranslationGlobal",
+        options_index=options_index,
     )
 
 
@@ -429,9 +444,14 @@ def rewrite_prop_meshes_with_globals(
     # placement options are appended inside the row's closing bracket.
     out_lines: list[str] = []
     cursor = 0
+    options_index = None
     for start, end in _row_spans(array_text):
         out_lines.append(array_text[cursor:start])
         content = array_text[start:end]
+        if options_index is None:
+            cells = sjson.decode(content)
+            if cells and cells[0] == "func":
+                options_index = len(cells)
 
         matched_old_mesh: str | None = None
         baked_mesh: str | None = None
@@ -479,7 +499,7 @@ def rewrite_prop_meshes_with_globals(
                 target_position = None
             if target_position is not None:
                 jbeam_position = pos_before_node_transforms(content, target_position, inherited_options)
-                content = replace_or_append_prop_translation_global(content, jbeam_position)
+                content = replace_or_append_prop_translation_global(content, jbeam_position, options_index)
                 if action == "mirror":
                     # Mirroring a prop is three things -- the pivot above, the
                     # geometry in the mesh copy, and the rest orientation here.
@@ -500,7 +520,7 @@ def rewrite_prop_meshes_with_globals(
                             mirrored_rotation,
                             inherited_options,
                         )
-                        content = replace_or_append_prop_rotation_global(content, jbeam_rotation)
+                        content = replace_or_append_prop_rotation_global(content, jbeam_rotation, options_index)
         elif matched_old_mesh in prop_row_transforms:
             pass
         elif matched_old_mesh in prop_global_positions:
@@ -512,6 +532,7 @@ def rewrite_prop_meshes_with_globals(
             content = replace_or_append_prop_translation_global(
                 content,
                 jbeam_position,
+                options_index,
             )
         out_lines.append(content)
         cursor = end
