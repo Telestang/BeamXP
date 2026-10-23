@@ -112,6 +112,13 @@ def part_mesh_names_for_context(context: VehicleContext, part_id: str) -> set[st
         return set(cached)
     found = part_body_for_context(context, part_id)
     meshes = transform_helpers.extract_part_mesh_names(found[0]) if found is not None else set()
+    # 2026-10-23: expressionParser.lua/getContext exposes math.random; every
+    # possible mesh needs conversion even though only one spawns. Keep the
+    # declaration lookup independent of this trim's disable conditions.
+    for mesh in tuple(meshes):
+        if mesh.startswith("$=") and "random" in mesh:
+            meshes.update(value for value in expression_alternatives(mesh, {})
+                          if isinstance(value, str))
     context.part_mesh_names_cache[part_id] = set(meshes)
     return set(meshes)
 

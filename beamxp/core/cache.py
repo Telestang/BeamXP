@@ -37,7 +37,9 @@ from beamxp.core.models import VehicleContext
 # cached under 16 were rotated the opposite way on every axis.
 # 2026-10-20: 18 drops rows whose jbeam "disable" is true for the trim;
 # placements cached under 17 still held the Percheron's pump-less PTO panels.
-CONTEXT_CACHE_VERSION = 18
+# 2026-10-23: 19 includes random mesh alternatives in cached part ownership,
+# so existing projects export both Percheron tray/blanking-panel meshes.
+CONTEXT_CACHE_VERSION = 19
 HAND_DETECTION_CACHE_VERSION = 1
 # Bump when the mesh numbering or the flexbody/prop role split changes shape or
 # meaning, so an existing project stops reusing what the old rule produced.

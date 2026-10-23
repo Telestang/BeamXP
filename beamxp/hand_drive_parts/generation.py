@@ -156,6 +156,11 @@ def meshes_the_generated_jbeam_asks_for(output_vehicle_dir: Path) -> set[str]:
                     mesh = row_mesh(row)
                     if mesh and mesh not in {"mesh", "func"}:
                         wanted.add(mesh)
+                        # 2026-10-23: Keep all spawn-time choices in the DAE;
+                        # the expression itself is not a mesh asset name.
+                        if mesh.startswith("$=") and "random" in mesh:
+                            wanted.update(value for value in expression_alternatives(mesh, {})
+                                          if isinstance(value, str))
     return wanted
 
 
@@ -1941,6 +1946,9 @@ def write_generated_jbeam_and_configs(
     slot_pair_plans = slot_pair_plans or {}
     cloned_bodies: list[str] = []
     cloned_part_ids: set[str] = set()
+    clone_identities: dict[str, tuple[str, str]] = {}
+    selected_clone_ids: set[str] = set()
+    pending_configs: list[tuple[VariantInfo, str, str, dict]] = []
     generated_configs: list[str] = []
     structure_reports: dict[str, object] = {}
     relocation_context = (
@@ -2087,9 +2095,12 @@ def write_generated_jbeam_and_configs(
                     slot_updates[slot_type] = new_part_id
                     slot_updates[f"{slot_type}{suffix}"] = new_part_id
 
+            if placed or str(source_part_id) in selected_part_ids:
+                selected_clone_ids.add(new_part_id)
             if new_part_id in cloned_part_ids:
                 continue
             cloned_part_ids.add(new_part_id)
+            clone_identities[new_part_id] = (str(source_part_id), target_hand)
 
             mesh_map = {}
             for mesh in mesh_hits:
@@ -2305,8 +2316,47 @@ def write_generated_jbeam_and_configs(
         pc["parts"] = parts
         apply_authored_group_suffixed_slot_updates(pc, authored_group, target_hand)
         apply_replace_source_slot_updates(context, conversion, selected, pc, target_hand)
+        pending_configs.append((variant, config_name, target_hand, pc))
+
+    # 2026-10-23: Plan per trim, but publish one counterpart per source part.
+    # Actually selected uses determine its physics; inactive default branches
+    # refer to that same part instead of manufacturing extra picker options.
+    from beamxp.generated_part_sharing import replace_references, share_equivalent_parts
+    counterpart_names = {identity: generated_part_name(*identity)
+                         for identity in set(clone_identities.values())}
+    for index, body in enumerate(cloned_bodies):
+        identity = clone_identities.get(clone_body_part_id(body))
+        if identity is None:
+            continue
+        target_hand = identity[1]
+        child_map = {source: name for (source, hand), name in counterpart_names.items()
+                     if hand == target_hand}
+        # 2026-10-23: A child converted in another trim still has one shared
+        # counterpart. Normalize stock defaults as well as scoped clone IDs.
+        for section, column, child_suffix in (("slots", 1, None),
+                                               ("slots2", 3, suffix_for_hand(target_hand))):
+            body = transform_helpers.replace_array_region(
+                body, section,
+                lambda text, column=column, child_suffix=child_suffix, child_map=child_map:
+                    rewrite_child_slot_defaults(text, child_map, column, child_suffix),
+            )
+        cloned_bodies[index] = body
+    cloned_bodies, part_aliases = share_equivalent_parts(
+        cloned_bodies, clone_identities, baked_shared_specs,
+        selected_ids=selected_clone_ids,
+        counterpart_names=counterpart_names,
+    )
+    for report in structure_reports.values():
+        report["generatedParts"] = replace_references(report["generatedParts"], part_aliases)
+    for variant, config_name, target_hand, pc in pending_configs:
+        # 2026-10-23: Preserve explicit choices (including empty and relocated
+        # parts) when another trim's conversion caused a shared slot to rename.
+        pc["parts"] = carry_answers_to_renamed_slots(
+            pc.get("parts", {}), cloned_bodies, suffix_for_hand(target_hand), {},
+        )
         generated_configs.append(write_converted_config(
-            context, output_vehicle_dir, variant, config_name, target_hand, pc
+            context, output_vehicle_dir, variant, config_name, target_hand,
+            replace_references(pc, part_aliases),
         ))
 
     if cloned_bodies:
@@ -2331,6 +2381,12 @@ def write_generated_jbeam_and_configs(
         ]
         contents = "\n".join(header) + "\n" + ",".join(repaired_bodies) + "\n}\n"
         write_text_file(jbeam_dir / "handdrive_visual_conversion.jbeam", contents, encoding="utf-8")
+        if part_aliases:
+            # 2026-10-23: Removed equivalent parts no longer need their private
+            # DAE copies or texture-correction jobs.
+            wanted_meshes = meshes_the_generated_jbeam_asks_for(output_vehicle_dir)
+            baked_shared_specs[:] = [spec for spec in baked_shared_specs
+                                     if spec.output_mesh in wanted_meshes]
     if structure_reports:
         write_text_file(
             output_vehicle_dir / "jbeam" / "structure_fixes.report.json",

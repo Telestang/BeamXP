@@ -5,8 +5,12 @@
 random() a float in [0, 1), random(m) an integer 1..m, random(m, n) m..n.
 """
 
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 
+from beamxp import hand_drive_core as core
 from beamxp.core import sjson
 from beamxp.hand_drive_core import (
     evaluate_jbeam_expression,
@@ -70,6 +74,27 @@ class ConvertedRandomChoiceTest(unittest.TestCase):
     def test_a_partly_converted_choice_is_left_as_authored(self):
         partial = {"percheron_pto_panel_fill": "percheron_pto_panel_fill_xp_rhd"}
         self.assertEqual(rewrite_random_mesh_expressions(self.SECTION, partial), self.SECTION)
+
+    def test_export_discovers_and_retains_both_mesh_assets(self):
+        # 2026-10-23: Exercise the ownership -> clone -> DAE-filter path;
+        # testing the expression rewriter alone missed both export omissions.
+        body = '"dashboard": {"slotType":"dashboard", "flexbodies":' + self.SECTION + '}'
+        context = SimpleNamespace(part_mesh_names_cache={}, part_body_index={
+            "dashboard": (body, "dashboard.jbeam")}, jbeam_texts={})
+        names = core.part_mesh_names_for_context(context, "dashboard")
+        self.assertTrue(set(CONVERTED) <= names)
+        cloned = core.clone_part_for_target(
+            body, "dashboard", core.HAND_RHD, None,
+            {mesh: target for mesh, target in CONVERTED.items() if mesh in names},
+            {}, {}, {}, {}, {},
+        )
+        row = sjson.decode('{' + cloned + '}')["dashboard_xp_rhd"]["flexbodies"][1]
+        self.assertEqual(expression_alternatives(row[0]), list(CONVERTED.values()))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "dashboard.jbeam").write_text('{' + cloned + '}', encoding="utf-8")
+            wanted = core.generate_daes.__globals__["meshes_the_generated_jbeam_asks_for"](root)
+            self.assertTrue(set(CONVERTED.values()) <= wanted)
 
 
 if __name__ == "__main__":
