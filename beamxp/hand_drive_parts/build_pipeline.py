@@ -2798,6 +2798,50 @@ def _rigid_only_material_aliases(
     return rigid - mirrored
 
 
+_DAE_PRIMITIVE_MATERIAL_RE = re.compile(
+    r'<(?:triangles|polylist|polygons|trifans|tristrips)\b[^>]*\bmaterial="([^"]+)"'
+)
+_DAE_INSTANCE_MATERIAL_TAG_RE = re.compile(r"<instance_material\b[^>]*>")
+_DAE_MATERIAL_TAG_RE = re.compile(r"<material\b[^>]*>")
+_XML_ATTRIBUTE_RE = re.compile(r'\b(id|name|symbol|target)="([^"]*)"')
+
+
+def _dae_bound_material_aliases(dae_path: Path) -> set[str] | None:
+    """Every material a corrected mesh's export draws, as a glowMap key names it.
+
+    2026-10-23: ``materials.lua`` switches a glowMap row on every mesh that
+    ``getMeshesContainingMaterial(orgMat)`` returns for its key, so a row only
+    concerns the corrected meshes if one of them draws that key. Read from the
+    per-mesh export, which still carries the source names -- the ``_beamxp_tc``
+    retarget happens later, in the generated DAE. Only materials with geometry
+    count: the Percheron's ``percheron_dash_storage`` binds all twenty cluster
+    lamps in its ``bind_material`` yet draws nothing but its interior.
+    ``None`` when the file cannot be read, so the caller knows the set is
+    incomplete rather than empty.
+    """
+    try:
+        text = dae_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    bound = set(_DAE_PRIMITIVE_MATERIAL_RE.findall(text))
+    targets: set[str] = set()
+    for tag in _DAE_INSTANCE_MATERIAL_TAG_RE.findall(text):
+        attributes = dict(_XML_ATTRIBUTE_RE.findall(tag))
+        if attributes.get("symbol") in bound and attributes.get("target"):
+            targets.add(attributes["target"].lstrip("#"))
+    bound |= targets
+    for tag in _DAE_MATERIAL_TAG_RE.findall(text):
+        attributes = dict(_XML_ATTRIBUTE_RE.findall(tag))
+        if attributes.get("id") in targets and attributes.get("name"):
+            bound.add(attributes["name"])
+    return {
+        alias
+        for value in bound
+        for alias in (_normalise_material_alias(value), _duplicate_safe_material_alias(value))
+        if alias
+    }
+
+
 def _retarget_texture_correction_generated_nodes(
     target_dae: Path,
     source_dae: Path,
@@ -3002,6 +3046,7 @@ def _retarget_unmapped_glowmap_state_entries(
     switch_base_aliases: set[str],
     forked_bases: set[str] | None = None,
     rigid_only_aliases: set[str] | None = None,
+    corrected_mesh_aliases: set[str] | None = None,
 ) -> tuple[str, int]:
     if not alias_to_material:
         return glow_text, 0
@@ -3015,6 +3060,13 @@ def _retarget_unmapped_glowmap_state_entries(
         if key_alias in rigid_only_aliases:
             # This switch's meshes were rotated or translated into place, not
             # reflected, so the stock states are the ones that read correctly.
+            continue
+        if corrected_mesh_aliases is not None and key_alias not in corrected_mesh_aliases:
+            # 2026-10-23: no corrected mesh binds this key, so the row only
+            # switches meshes nothing reflected. The Percheron's cluster lamps
+            # (``AWD``, ``abs``...) switch to the decal atlas the CB radio's
+            # correction rewrote, and the radio's island flip carried its USB
+            # plug over the cluster's "A".
             continue
         if key_alias in forked_bases:
             # This base now has an entry per mesh, so the original is left
@@ -3048,6 +3100,7 @@ def _append_texture_correction_glowmap_entries(
     switch_base_aliases: set[str] | None = None,
     switch_forks: Iterable[SwitchBaseFork] = (),
     rigid_only_aliases: set[str] | None = None,
+    corrected_mesh_aliases: set[str] | None = None,
 ) -> tuple[str, int]:
     entries = _top_level_jbeam_object_entries(glow_text)
     if not entries:
@@ -3069,6 +3122,7 @@ def _append_texture_correction_glowmap_entries(
         switch_base_aliases,
         forked_bases,
         rigid_only_aliases,
+        corrected_mesh_aliases,
     )
     existing_keys = {_normalise_jbeam_material_alias(key) for key, *_ in entries}
     additions: list[str] = []
@@ -3197,6 +3251,7 @@ def _corrected_source_glowmap_entries(
     switch_base_aliases: set[str],
     forked_bases: set[str] | None = None,
     rigid_only_aliases: set[str] | None = None,
+    corrected_mesh_aliases: set[str] | None = None,
 ) -> dict[str, str]:
     combined: dict[str, str] = {}
     for alias_to_material in material_alias_sets:
@@ -3218,6 +3273,17 @@ def _corrected_source_glowmap_entries(
             if key_alias in forked_bases:
                 # Carried per mesh instead; under the shared key this would be
                 # one mesh's states answering for every mesh.
+                continue
+            renamed = key_alias in combined and key_alias not in switch_base_aliases
+            if (
+                not renamed
+                and corrected_mesh_aliases is not None
+                and key_alias not in corrected_mesh_aliases
+            ):
+                # 2026-10-23: kept under the stock key, this row would override
+                # the stock one for meshes nothing corrected -- every part
+                # carrying a corrected mesh receives it, and glowMap is merged
+                # vehicle-wide. A renamed key only reaches corrected meshes.
                 continue
             updated_value = _replace_glow_material_states(
                 value_text,
@@ -3358,6 +3424,7 @@ def _patch_texture_correction_jbeams(
     generated_mesh_sources: dict[str, str] | None = None,
     rigid_only_aliases: Iterable[str] | None = None,
     row_renames: dict[str, str] | None = None,
+    corrected_mesh_aliases: Iterable[str] | None = None,
 ) -> dict[str, object]:
     """Give the corrected meshes' parts the glowMap the correction implies.
 
@@ -3367,6 +3434,10 @@ def _patch_texture_correction_jbeams(
     whole-mesh copy for the prop, so its flexbody and ``mirrors`` rows are
     moved onto the corrected copy beside it. One name for one name, so a
     commented row stays a commented row.
+
+    ``corrected_mesh_aliases`` is every material the corrected meshes bind.
+    A row keyed on anything else keeps its stock states; ``None`` (not known)
+    retargets as before.
     """
     patched_files: list[str] = []
     renamed_rows = 0
@@ -3378,6 +3449,10 @@ def _patch_texture_correction_jbeams(
     generated_mesh_sources = generated_mesh_sources or {}
     rigid_only_aliases = set(rigid_only_aliases or ())
     source_jbeam_texts = tuple(source_jbeam_texts)
+    if corrected_mesh_aliases is not None:
+        corrected_mesh_aliases = {
+            _normalise_jbeam_material_alias(alias) for alias in corrected_mesh_aliases
+        }
     forked_bases = {fork.alias for fork in switch_forks}
     corrected_source_glow_entries = _corrected_source_glowmap_entries(
         source_jbeam_texts,
@@ -3385,6 +3460,7 @@ def _patch_texture_correction_jbeams(
         switch_base_aliases,
         forked_bases,
         rigid_only_aliases,
+        corrected_mesh_aliases,
     )
     fork_source_glow_entries = _switch_fork_source_glowmap_entries(
         source_jbeam_texts,
@@ -3441,6 +3517,7 @@ def _patch_texture_correction_jbeams(
                     switch_base_aliases,
                     switch_forks,
                     rigid_only_aliases,
+                    corrected_mesh_aliases,
                 ),
             )
         if corrected_source_glow_entries or fork_source_glow_entries:
@@ -4837,6 +4914,9 @@ def integrate_texture_correction_artifacts(
     glow_switch_base_aliases: set[str] = set()
     glow_switch_forks: list[SwitchBaseFork] = []
     corrected_piece_materials: dict[str, set[str]] = {}
+    # Every material a corrected mesh binds; None once any export is unreadable,
+    # since an incomplete set would leave a corrected mesh's switch stock.
+    corrected_mesh_aliases: set[str] | None = set()
     generated_mesh_sources: dict[str, str] = {}
     material_sources: dict[str, str] = {}
     hands = sorted(set(target_hands))
@@ -4901,6 +4981,11 @@ def integrate_texture_correction_artifacts(
                 if isinstance(row, dict) and row.get("node_id")
             ]
             source_dae = Path(str(dae_export.get("dae_path") or ""))
+            if corrected_mesh_aliases is not None:
+                bound = _dae_bound_material_aliases(source_dae)
+                corrected_mesh_aliases = (
+                    None if bound is None else corrected_mesh_aliases | bound
+                )
             target_meshes = sorted(texture_correction_targets.get(source_mesh, {source_mesh}))
             structural_target_meshes = [
                 target_mesh
@@ -5034,6 +5119,7 @@ def integrate_texture_correction_artifacts(
         generated_mesh_sources,
         glow_rigid_only_aliases,
         row_renames,
+        corrected_mesh_aliases,
     )
     return {
         "enabled": True,

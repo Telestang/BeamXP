@@ -1818,6 +1818,95 @@ class TextureCorrectionIntegrationTests(unittest.TestCase):
         self.assertIn('"off":"lc500_screen_off_off"', updated)
         self.assertNotIn("lc500_screen_off_off_beamxp_tc", updated)
 
+    def test_jbeam_patch_leaves_switches_no_corrected_mesh_binds_on_stock_states(self) -> None:
+        """The Percheron cluster: a lamp on a mesh the correction never touched.
+
+        The cluster's ``AWD`` lamp switches to ``percheron_gauges_decals``,
+        which the CB radio binds directly and had corrected. Every part
+        carrying a corrected mesh used to receive the ``AWD`` row retargeted
+        to that copy, and the radio's island flip showed on the cluster.
+        """
+        with tempfile.TemporaryDirectory() as raw:
+            vehicle_dir = Path(raw)
+            jbeam = vehicle_dir / "handdrive_visual_conversion.jbeam"
+            jbeam.write_text(
+                """{
+  "percheron_dash_xp_rhd": {
+    "flexbodies": [
+      ["mesh", "[group]:"],
+      ["percheron_cb_radio_xp_rhd", ["dash"]]
+    ],
+    "glowMap":{
+      "AWD":{"simpleFunction":"front_drive", "off":"percheron_gauges_decals", "on":"percheron_gauges_decals_on"},
+      "percheron_nightlights":{"simpleFunction":"nightlights", "off":"percheron_gauges_decals", "on":"percheron_gauges_decals_on"}
+    }
+  }
+}
+""",
+                encoding="utf-8",
+            )
+            source_jbeam = """{
+  "percheron_dash": {
+    "glowMap":{
+      "AWD":{"simpleFunction":"front_drive", "off":"percheron_gauges_decals", "on":"percheron_gauges_decals_on"},
+      "percheron_nightlights":{"simpleFunction":"nightlights", "off":"percheron_gauges_decals", "on":"percheron_gauges_decals_on"}
+    }
+  }
+}"""
+
+            build_pipeline._patch_texture_correction_jbeams(
+                vehicle_dir,
+                {"percheron_cb_radio_xp_rhd"},
+                [
+                    {
+                        "percheron_gauges_decals": "percheron_gauges_decals_beamxp_tc",
+                        "percheron_gauges_decals_on": "percheron_gauges_decals_on_beamxp_tc",
+                    }
+                ],
+                source_jbeam_texts=[source_jbeam],
+                generated_mesh_sources={"percheron_cb_radio_xp_rhd": "percheron_cb_radio"},
+                corrected_mesh_aliases={
+                    "percheron_gauges_decals-material",
+                    "percheron_nightlights-material",
+                },
+            )
+            updated = jbeam.read_text(encoding="utf-8")
+
+        self.assertIn(
+            '"AWD":{"simpleFunction":"front_drive", "off":"percheron_gauges_decals", '
+            '"on":"percheron_gauges_decals_on"}',
+            updated,
+        )
+        self.assertNotIn('"AWD":{"simpleFunction":"front_drive", "off":"percheron_gauges_decals_beamxp_tc"', updated)
+        self.assertIn('"off":"percheron_gauges_decals_beamxp_tc", "on":"percheron_gauges_decals_on_beamxp_tc"', updated)
+
+    def test_dae_bound_material_aliases_reads_only_materials_with_geometry(self) -> None:
+        """``percheron_dash_storage`` binds every cluster lamp and draws none."""
+        with tempfile.TemporaryDirectory() as raw:
+            dae = Path(raw) / "percheron_dash_storage_rhd.dae"
+            dae.write_text(
+                """<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema">
+  <library_materials>
+    <material id="Material_007-material" name="percheron_interior"/>
+    <material id="checkengine-material" name="checkengine"/>
+  </library_materials>
+  <library_geometries><geometry id="g"><mesh>
+    <triangles material="percheron_interior.001-material" count="1"/>
+  </mesh></geometry></library_geometries>
+  <instance_material symbol="percheron_interior.001-material" target="#Material_007-material"/>
+  <instance_material symbol="checkengine-material" target="#checkengine-material"/>
+</COLLADA>""",
+                encoding="utf-8",
+            )
+
+            aliases = build_pipeline._dae_bound_material_aliases(dae)
+            missing = build_pipeline._dae_bound_material_aliases(Path(raw) / "absent.dae")
+
+        self.assertIn("percheron_interior", aliases)
+        self.assertIn("material_007", aliases)
+        self.assertNotIn("checkengine", aliases)
+        self.assertIsNone(missing)
+
     def test_rigid_only_aliases_exclude_materials_a_carrier_still_paints(self) -> None:
         pieces = {
             "lc500_interior__beamxp_mirrored_carrier": {
