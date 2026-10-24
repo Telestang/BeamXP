@@ -230,6 +230,60 @@ def test_controller_latch_and_ungrouped_actuator_arm_follow_the_moving_assembly(
     assert result["torsionHydros"][1][-1]["factor"] == -0.2
 
 
+def latched_net(break_group):
+    documents = window_net()
+    documents["net"]["nodes"].append(["latch", 1, 0.1, 0.1, {"group": ""}])
+    documents["net"]["beams"].extend([["latch", "n2", {"breakGroup": break_group}], ["latch", "n3"]])
+    documents["net"]["controller"] = [["fileName"], ["advancedCouplerControl", {"name": "adjuster"}]]
+    documents["net"]["adjuster"] = {
+        "couplerNodes": [["cid1", "cid2", "breakGroup"], ["latch", "n1", break_group]],
+        "soundNode:": ["n1"],
+    }
+    return documents
+
+
+def test_coupler_break_group_kept_by_the_moving_assembly_is_supported():
+    # 2026-10-24: the Percheron mixer's folding stairs latch on breakGroup
+    # "mixer_ladder", carried only by the ladder's own beams.
+    documents = latched_net("ladder")
+    plan, context = planned(documents)
+    assert {"n1", "latch"} <= set(plan.positions)
+    result = rewritten(plan, context)
+    assert result["adjuster"] == documents["net"]["adjuster"]
+    assert result["beams"][-2][-1] == {"breakGroup": "ladder"}
+
+
+def test_coupler_break_group_renamed_by_its_counterpart_keeps_the_assembly():
+    documents = latched_net("ladder")
+    documents["net"]["beams"][2].append({"breakGroup": "ladder"})
+    documents["frame"]["beams"] = [BEAM_HEADER, ["a", "b", {"breakGroup": "ladder"}], ["a_target", "b_target", {"breakGroup": "cloud"}]]
+    plan, context = planned(documents)
+    assert not plan.edits
+    assert "coupler's breakGroup" in reasons(plan)
+    assert rewritten(plan, context) == documents["net"]
+
+
+def test_moving_coupler_node_shares_its_break_group_with_its_own_beams():
+    # 2026-10-24: the mixer chute's couplerWeld nodes carry "mixer_chute",
+    # the group of the chute's own swing beams.
+    documents = window_net()
+    documents["net"]["nodes"][2].append({"couplerTag": "hinge", "couplerWeld": True, "breakGroup": "swing"})
+    documents["net"]["beams"][3].append({"breakGroup": "swing"})
+    plan, context = planned(documents)
+    assert set(plan.positions) == {"n1", "n2", "n3", "n4"}
+    assert rewritten(plan, context)["nodes"][2][-1]["breakGroup"] == "swing"
+
+
+def test_moving_node_break_group_that_needs_renaming_keeps_the_assembly():
+    documents = window_net()
+    documents["net"]["nodes"][2].append({"couplerTag": "hinge", "couplerWeld": True, "breakGroup": "banana"})
+    documents["net"]["beams"][2].append({"breakGroup": "banana"})
+    documents["frame"]["beams"] = [BEAM_HEADER, ["a", "b", {"breakGroup": "banana"}], ["a_target", "b_target", {"breakGroup": "cloud"}]]
+    plan, _ = planned(documents)
+    assert not plan.edits
+    assert "moving node's breakGroup" in reasons(plan)
+
+
 def test_damage_group_reconnects_by_physical_counterpart_without_name_patterns():
     documents = window_net()
     documents["net"]["beams"][2].append({"breakGroup": "banana", "breakGroupType": 1})

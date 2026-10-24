@@ -126,8 +126,13 @@ class StructurePlan:
         return {key[0] for key in self.edits} | self.visual_parts
 
     def report(self):
+        # 2026-10-24: An assembly can hold nodes on the mirror plane -- the
+        # mixer chute's hinge couplers sit at x=0 -- which belong to it but
+        # map onto themselves; they are planned, not moved.
         return {
-            "movedNodes": sorted(self.positions),
+            "movedNodes": sorted(name for name, point in self.positions.items()
+                                 if name not in self.before_positions
+                                 or _distance(self.before_positions[name], point) > 1e-9),
             "changedParts": sorted(self.required_parts),
             "candidates": self.decisions,
         }
@@ -397,6 +402,7 @@ def _coupler_dependencies(rows, documents):
         config = {**row.effective, **config}
         refs = set()
         valid = True
+        break_groups = set()
         pairs = list(_table_rows(config.get("couplerNodes")))
         if not pairs:
             continue
@@ -405,11 +411,21 @@ def _coupler_dependencies(rows, documents):
                 valid = False
             for key in ("cid1", "cid2", "forceCid1", "forceCid2"):
                 refs.update(_strings(pair.get(key)))
-            if pair.get("breakGroup"):
+            # 2026-10-24: advancedCouplerControl.lua/init registers a pair's
+            # breakGroup by name (beamstate.registerExternalCouplerBreakGroup)
+            # and beamstate detaches the coupler when a beam of that name
+            # breaks. A rigid move keeps the link unless the plan renames the
+            # group, which _candidate_edits refuses. Only a single name is a
+            # registrable key.
+            group = pair.get("breakGroup")
+            if isinstance(group, str):
+                if group:
+                    break_groups.add(group)
+            elif group is not None:
                 valid = False
         refs.update(_strings(config.get("soundNode:")))
         refs.update(_strings(config.get("soundNode:nodes")))
-        dependencies.append((part, name, refs, valid))
+        dependencies.append((part, name, refs, valid, break_groups))
     return dependencies
 
 
@@ -445,7 +461,7 @@ def _assembly_closure(nodes, rows, names, transform, consumers, couplers):
             # remaining references already belong to this moving assembly.
             if row.section in {"torsionbars", "torsionHydros"} and len(row.refs) == 4 and set(row.refs[1:]) <= names:
                 added.add(row.refs[0])
-        for _, _, refs, valid in couplers:
+        for _, _, refs, valid, _ in couplers:
             if valid and refs & names:
                 added.update(refs)
         changed = False
@@ -464,11 +480,18 @@ def _assembly_closure(nodes, rows, names, transform, consumers, couplers):
 def _damage_group_updates(nodes, rows, physical, names, transform):
     """Match damage relationships by their fixed physical rows, never labels."""
     physical_keys = {row.key for row in physical}
+    # 2026-10-24: A moving node's own row moves with the assembly; it is not
+    # fixed structure. Its breakGroup names the group that detaches its coupler
+    # (beamstate.lua init, couplerBreakGroupCache), so the mixer chute's
+    # couplerWeld nodes sharing "mixer_chute" with its swing beams are one
+    # assembly, not a counterpart to find.
+    moving_node_rows = [row for row in rows if row.section == "nodes" and row.effective.get("id") in names]
+    moving_node_keys = {row.key for row in moving_node_rows}
     updates = defaultdict(dict)
     for key in SEMANTIC_GROUPS:
         fixed = defaultdict(list)
         for row in rows:
-            if row.key not in physical_keys and row.section not in VISUAL_SECTIONS:
+            if row.key not in physical_keys | moving_node_keys and row.section not in VISUAL_SECTIONS:
                 for group in set(_strings(row.effective.get(key))) - {""}:
                     fixed[group].append(row)
         groups = set().union(*(set(_strings(row.effective.get(key))) for row in physical)) - {""}
@@ -496,6 +519,9 @@ def _damage_group_updates(nodes, rows, physical, names, transform):
             if len(matches) != 1:
                 return None, f"Shared {key} requires a verified damage-group counterpart."
             remap[group] = matches[0]
+        # The plan rewrites a moving node's position only, never its options.
+        if any(set(_strings(row.effective.get(key))) & remap.keys() for row in moving_node_rows):
+            return None, f"A moving node's {key} would need renaming with its beams."
         for row in physical:
             value = row.effective.get(key)
             if isinstance(value, str) and value in remap:
@@ -559,11 +585,13 @@ def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, e
         if row.section == "mirrors" and not set(row.refs) <= names:
             return None, "A mirror frame mixes moving nodes and stationary anchors."
     supported_couplers = set()
-    for part, section, refs, valid in couplers:
+    coupler_break_groups = set()
+    for part, section, refs, valid, break_groups in couplers:
         if names & refs:
             if not valid or not refs <= names or part in excluded_parts or repeated[part] != 1:
                 return None, "Coupler controller does not have a complete, supported moving frame."
             supported_couplers.add((part, section))
+            coupler_break_groups |= break_groups
     # 2026-10-21: Unknown controllers remain opaque. The known complete
     # advancedCouplerControl frame retains IDs, ranges and node-derived forces.
     # sounds.lua/createSoundscapeSound attaches sound to its live node ID.
@@ -593,6 +621,14 @@ def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, e
     damage_updates, reason = _damage_group_updates(nodes, rows, physical, names, transform)
     if damage_updates is None:
         return None, reason
+    renamed = set()
+    for row in physical:
+        new = damage_updates.get(row.key, {}).get("breakGroup")
+        if new is not None:
+            renamed.update(old for old, value in zip(_strings(row.effective.get("breakGroup")), _strings(new))
+                           if old != value)
+    if coupler_break_groups & renamed:
+        return None, "A coupler's breakGroup would be renamed by the damage-group counterpart."
     changed_mounts = {tuple(key) for key in evidence.get("changedMountingRows", [])}
     edits = {}
     constraint_changes = []
