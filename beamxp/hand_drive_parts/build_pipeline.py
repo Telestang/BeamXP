@@ -2473,12 +2473,39 @@ def _unique_collada_id(base: str, used_ids: set[str]) -> str:
     return candidate
 
 
+def baked_flexbody_copy_placements(
+    baked_shared_specs: Iterable[BakedMeshSpec],
+    translate_magnitudes: dict[str, float],
+) -> dict[str, dict[str, list[list[float]]]]:
+    """Where each mirrored flexbody copy sits relative to the mesh's own copy.
+
+    Grouped correction pieces are laid out where the plain mirrored copy draws
+    -- node ``S*M*S`` over ``S*g``, so ``S*M*g`` -- and a baked copy draws
+    ``baked_dae_matrix(M, spec)`` over the same ``S*g``. Their ratio leaves M
+    out entirely: ``P^-1*T(d)*S*P*S`` when the row's placement is baked, the
+    identity when the row carries it, which is ``baked_dae_matrix`` at M = I.
+
+    Keyed by the plain copy's DAE id, ``safe_id`` of its generated name: a
+    texture job names ``mixer_body_S_controls_R_gas+`` by that id too.
+    """
+    placements: dict[str, dict[str, list[list[float]]]] = {}
+    for spec in baked_shared_specs:
+        if spec.is_prop or spec.mode != MODE_MIRROR:
+            continue
+        plain = safe_id(generated_mesh_name(spec.configured_mesh, spec.target_hand))
+        placements.setdefault(plain, {})[spec.output_mesh] = (
+            baked_dae_matrix(_identity_matrix4(), spec, translate_magnitudes)
+        )
+    return placements
+
+
 def _group_texture_correction_dae(
     target_dae: Path,
     source_dae: Path,
     node_ids: set[str],
     alias_to_material: dict[str, str],
     grouped_node_names: list[str],
+    copies: dict[str, list[list[float]]] | None = None,
 ) -> tuple[list[str], dict[str, set[str]]]:
     """Put the sweep's pieces back into the mesh they were cut out of.
 
@@ -2498,6 +2525,13 @@ def _group_texture_correction_dae(
     Returns the node names written and, per piece, the materials it paints
     with; the caller still has to tell a mirrored piece's materials from a
     rigid one's, which the merged mesh no longer says on its own.
+
+    ``copies`` maps a per-row baked copy to its placement relative to the
+    grouped mesh (see ``baked_flexbody_copy_placements``). 2026-10-24: a
+    flexbody row on a shared (vehicles/common) mesh draws its baked copy, not
+    the plain ``_xp_rhd`` node -- which is not even written until this groups
+    it -- so the Percheron mixer's control panel shipped uncorrected. A copy
+    present in this DAE gets the same pieces under its own name and matrix.
     """
     if not node_ids or not grouped_node_names:
         return [], {}
@@ -2507,6 +2541,11 @@ def _group_texture_correction_dae(
     target_scene = target_root.find(".//c:library_visual_scenes/c:visual_scene", NS)
     if target_geometries is None or target_scene is None:
         raise RuntimeError(f"{target_dae} is missing library_geometries or visual_scene")
+    present = {node.get("id") for node in target_root.findall(".//c:node", NS)}
+    copy_matrices = {
+        name: matrix for name, matrix in (copies or {}).items()
+        if name in present and name not in grouped_node_names
+    }
 
     source_tree = ET.parse(source_dae)
     source_root = source_tree.getroot()
@@ -2583,7 +2622,7 @@ def _group_texture_correction_dae(
             continue
         grouped.append((merged, [instance for _node_id, _geometry, instance in group]))
 
-    grouped_names = list(dict.fromkeys(grouped_node_names))
+    grouped_names = list(dict.fromkeys([*grouped_node_names, *copy_matrices]))
     replaced_ids = set(grouped_names)
     for child in list(target_scene):
         if child.get("id") in replaced_ids or child.get("name") in replaced_ids:
@@ -2598,7 +2637,9 @@ def _group_texture_correction_dae(
     for name in grouped_names:
         node = ET.Element(_collada_q("node"), {"id": name, "name": name, "type": "NODE"})
         matrix = ET.SubElement(node, _collada_q("matrix"))
-        matrix.text = "1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"
+        matrix.text = _format_collada_floats(
+            [value for row in copy_matrices.get(name, _identity_matrix4()) for value in row]
+        )
         for geometry, instances in grouped:
             instance = ET.SubElement(
                 node,
@@ -4902,6 +4943,7 @@ def integrate_texture_correction_artifacts(
     prop_meshes: set[str] | None = None,
     flexbody_meshes: set[str] | None = None,
     baked_mesh_copies: dict[tuple[str, str], list[str]] | None = None,
+    baked_flexbody_copies: dict[str, dict[str, list[list[float]]]] | None = None,
 ) -> dict[str, object]:
     jobs = texture_correction_report.get("jobs", [])
     if not isinstance(jobs, list) or not jobs:
@@ -4925,6 +4967,7 @@ def integrate_texture_correction_artifacts(
     prop_meshes = prop_meshes or set()
     flexbody_meshes = flexbody_meshes or set()
     baked_mesh_copies = baked_mesh_copies or {}
+    baked_flexbody_copies = baked_flexbody_copies or {}
     for job in jobs:
         if not isinstance(job, dict):
             continue
@@ -5020,6 +5063,9 @@ def integrate_texture_correction_artifacts(
             # follow. The Ardente's ``grp_shifter_knob_a`` is the case.
             grouped_node_names: list[str] = []
             job_renames: dict[str, str] = {}
+            # A flexbody row on a shared mesh names its own baked copy, so the
+            # pieces go there too; prop copies stay whole (see above).
+            copy_placements: dict[str, list[list[float]]] = {}
             for target_mesh in row_target_meshes:
                 for hand in hands:
                     generated = generated_mesh_name(target_mesh, hand)
@@ -5029,6 +5075,7 @@ def integrate_texture_correction_artifacts(
                     else:
                         node_name = generated
                     grouped_node_names.append(node_name)
+                    copy_placements.update(baked_flexbody_copies.get(safe_id(generated), {}))
             grouped: list[str] = []
             if grouped_node_names:
                 grouped, piece_materials = _group_texture_correction_dae(
@@ -5037,6 +5084,7 @@ def integrate_texture_correction_artifacts(
                     set(split_nodes),
                     collada_alias_to_material,
                     grouped_node_names,
+                    copy_placements,
                 )
                 if grouped:
                     # Pooled across every job before anything is decided from
@@ -5056,6 +5104,9 @@ def integrate_texture_correction_artifacts(
                             generated = generated_mesh_name(target_mesh, hand)
                             grouped_meshes.add(generated)
                             generated_mesh_sources[generated] = source_mesh
+                    for copy_name in copy_placements.keys() & set(grouped):
+                        grouped_meshes.add(copy_name)
+                        generated_mesh_sources[copy_name] = source_mesh
             retargeted: list[str] = []
             retarget_target_meshes = structural_target_meshes + prop_target_meshes
             if retarget_target_meshes:
@@ -5694,6 +5745,9 @@ def build_batch(
             prop_meshes=prop_meshes,
             flexbody_meshes=flexbody_meshes,
             baked_mesh_copies=baked_mesh_copies_by_target(baked_shared_specs),
+            baked_flexbody_copies=baked_flexbody_copy_placements(
+                baked_shared_specs, translate_magnitudes
+            ),
         )
         texture_correction_report["pruned"] = prune_unused_texture_correction_assets(
             output_root, output_vehicle_dir
@@ -5905,4 +5959,4 @@ def build_batch(
         texture_correction=texture_correction_report,
     )
 
-__all__ = ['generated_mesh_scope', 'relocation_meshes', 'MOD_AUTHOR', 'MOD_VERSION', 'package_stem_for_context', 'package_name_for_context', 'mod_id_for_context', 'showcase_preview_for_build', 'mod_description_bbcode', 'write_mod_info', 'selected_variant_targets', 'selected_output_plans', 'split_authored_hand_drive_targets', 'texture_correction_asset_archives', 'export_texture_correction_artifacts', 'prune_unused_texture_correction_assets', 'baked_mesh_copies_by_target', 'integrate_texture_correction_artifacts', 'build_batch']
+__all__ = ['generated_mesh_scope', 'relocation_meshes', 'MOD_AUTHOR', 'MOD_VERSION', 'package_stem_for_context', 'package_name_for_context', 'mod_id_for_context', 'showcase_preview_for_build', 'mod_description_bbcode', 'write_mod_info', 'selected_variant_targets', 'selected_output_plans', 'split_authored_hand_drive_targets', 'texture_correction_asset_archives', 'export_texture_correction_artifacts', 'prune_unused_texture_correction_assets', 'baked_mesh_copies_by_target', 'baked_flexbody_copy_placements', 'integrate_texture_correction_artifacts', 'build_batch']

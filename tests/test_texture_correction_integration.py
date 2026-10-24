@@ -2450,6 +2450,115 @@ class TextureCorrectionIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(root.find(f".//c:node[@id='{generated}']", core.NS))
         self.assertIsNotNone(root.find(f".//c:node[@id='{corrected}']", core.NS))
 
+    def test_baked_flexbody_copies_carry_the_correction_at_their_own_placement(self) -> None:
+        """2026-10-24: a shared mesh's flexbody row draws its per-row baked copy.
+
+        The Percheron mixer's control panel comes from vehicles/common, so its
+        rows named ``..._xp_rhd__<trim>__mixer_platform__0009`` while only the
+        plain ``_xp_rhd`` node -- which grouping itself writes -- was corrected.
+        A copy present in the DAE gets the pieces under its own name and the
+        placement it was handed; one the DAE does not hold is not invented.
+        """
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            target = tmp / "target.dae"
+            source = tmp / "source.dae"
+            target.write_text(
+                """<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema">
+  <library_geometries>
+    <geometry id="geom_copy"><mesh><triangles material="dash_mat-material" count="0"/></mesh></geometry>
+    <geometry id="geom_other"><mesh><triangles material="dash_mat-material" count="0"/></mesh></geometry>
+  </library_geometries>
+  <library_visual_scenes><visual_scene id="Scene">
+    <node id="dash_xp_rhd__trim__dash__0001" name="dash_xp_rhd__trim__dash__0001">
+      <matrix>1 0 0 9 0 1 0 9 0 0 1 10 0 0 0 1</matrix>
+      <instance_geometry url="#geom_copy"/>
+    </node>
+    <node id="unrelated" name="unrelated">
+      <matrix>1 0 0 9 0 1 0 9 0 0 1 9 0 0 0 1</matrix>
+      <instance_geometry url="#geom_other"/>
+    </node>
+  </visual_scene></library_visual_scenes>
+</COLLADA>
+""",
+                encoding="utf-8",
+            )
+            source.write_text(
+                """<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema">
+  <library_materials><material id="dash_mat-material" name="dash_mat"/></library_materials>
+  <library_geometries>
+    <geometry id="carrier"><mesh>
+      <source id="carrier-positions">
+        <float_array id="carrier-positions-array" count="9">1 1 1 2 2 2 3 3 3</float_array>
+        <technique_common><accessor source="#carrier-positions-array" count="3" stride="3">
+          <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+        </accessor></technique_common>
+      </source>
+      <vertices id="carrier-vertices"><input semantic="POSITION" source="#carrier-positions"/></vertices>
+      <triangles material="dash_mat-material" count="1">
+        <input semantic="VERTEX" offset="0" source="#carrier-vertices"/><p>0 1 2</p>
+      </triangles>
+    </mesh></geometry>
+  </library_geometries>
+  <library_visual_scenes><visual_scene id="Scene">
+    <node id="carrier" name="carrier"><instance_geometry url="#carrier"/></node>
+  </visual_scene></library_visual_scenes>
+</COLLADA>
+""",
+                encoding="utf-8",
+            )
+            lifted = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0]]
+
+            grouped, _ = build_pipeline._group_texture_correction_dae(
+                target,
+                source,
+                {"carrier"},
+                {"dash_mat": "dash_beamxp_tc"},
+                ["dash_xp_rhd"],
+                {"dash_xp_rhd__trim__dash__0001": lifted, "dash_xp_rhd__trim__dash__0002": lifted},
+            )
+
+            self.assertEqual(grouped, ["dash_xp_rhd", "dash_xp_rhd__trim__dash__0001"])
+            root = ET.parse(target).getroot()
+            ns = {"c": "http://www.collada.org/2005/11/COLLADASchema"}
+            nodes = {node.get("id"): node for node in root.findall(".//c:visual_scene/c:node", ns)}
+            self.assertEqual(set(nodes), {"dash_xp_rhd", "dash_xp_rhd__trim__dash__0001", "unrelated"})
+            plain, copy = nodes["dash_xp_rhd"], nodes["dash_xp_rhd__trim__dash__0001"]
+            self.assertEqual(plain.find("c:matrix", ns).text, "1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1")
+            self.assertEqual(copy.find("c:matrix", ns).text, "1 0 0 0 0 1 0 0 0 0 1 1 0 0 0 1")
+            self.assertEqual(
+                copy.find("c:instance_geometry", ns).get("url"),
+                plain.find("c:instance_geometry", ns).get("url"),
+            )
+            self.assertIsNone(root.find(".//c:geometry[@id='geom_copy']", ns))
+            self.assertEqual(nodes["unrelated"].find("c:instance_geometry", ns).get("url"), "#geom_other")
+
+    def test_baked_flexbody_copy_placement_is_the_bake_relative_to_the_plain_copy(self) -> None:
+        def spec(name, *, bake, is_prop=False, mode=core.MODE_MIRROR):
+            return core.BakedMeshSpec(
+                configured_mesh="panel+", source_mesh="panel+", output_mesh=name,
+                target_hand=core.HAND_RHD, mode=mode,
+                placement_matrix=[[1, 0, 0, 0.5], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+                bake_transform_into_dae=bake, is_prop=is_prop,
+            )
+
+        placements = build_pipeline.baked_flexbody_copy_placements(
+            [spec("carried", bake=False), spec("baked", bake=True),
+             spec("prop", bake=False, is_prop=True), spec("slid", bake=True, mode=core.MODE_TRANSLATE)],
+            {},
+        )
+        # Keyed by the plain copy's DAE id, which a texture job also uses.
+        self.assertEqual(set(placements), {"panel__xp_rhd"})
+        copies = placements["panel__xp_rhd"]
+        self.assertEqual(set(copies), {"carried", "baked"})
+        self.assertEqual(copies["carried"], [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])
+        # P^-1 * S * P * S for a row placed at x = 0.5: the reflection about
+        # the row's own origin, seen from the plain copy's frame.
+        self.assertEqual([row[3] for row in copies["baked"]][:3], [-1.0, 0.0, 0.0])
+        self.assertEqual([row[:3] for row in copies["baked"][:3]], [[1, 0, 0], [0, 1, 0], [0, 0, 1]])
+
     def test_the_correction_pieces_are_grouped_into_the_mesh_they_came_from(self) -> None:
         """One node, under the name the flexbody row already had.
 
