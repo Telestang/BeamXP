@@ -2587,24 +2587,33 @@ def twinned_trigger_ids(trigger_ids) -> set[str]:
 _TRIGGER_MESH_OPTION_RE = re.compile(r'("mesh"\s*:\s*)(\[[^\]]*\]|"(?:[^"\\]|\\.)*")')
 
 
-def rewrite_trigger_meshes(array_text: str, mesh_map: dict[str, str]) -> str:
+def rewrite_trigger_meshes(array_text: str, mesh_map: dict[str, str | list[str]]) -> str:
     """Point each trigger's highlight at the mesh the cloned part now draws.
 
     2026-10-19: BeamNG 0.40 triggers name the meshes they highlight in their
     trailing options -- events.lua processTriggers reads ``mesh`` as a string
     or a list and calls setHighlightMeshes with it. A cloned part draws the
     renamed ``_xp_rhd`` copy, so the stock name would light up nothing.
+
+    2026-10-24: A mesh may map to several names -- one baked copy per row that
+    draws it -- and then the highlight lists them all, turning a string option
+    into a list.
     """
     if not mesh_map:
         return array_text
 
+    def quoted(name: str) -> list[str]:
+        target = mesh_map.get(name, name)
+        return [f'"{value}"' for value in ([target] if isinstance(target, str) else target)]
+
     def rename(match: re.Match[str]) -> str:
-        names = re.sub(
-            r'"((?:[^"\\]|\\.)*)"',
-            lambda name: f'"{mesh_map.get(name.group(1), name.group(1))}"',
-            match.group(2),
-        )
-        return match.group(1) + names
+        value = match.group(2)
+        if value.startswith("["):
+            return match.group(1) + re.sub(
+                r'"((?:[^"\\]|\\.)*)"', lambda name: ", ".join(quoted(name.group(1))), value
+            )
+        names = quoted(_row_string_value(value) or "")
+        return match.group(1) + (names[0] if len(names) == 1 else f"[{', '.join(names)}]")
 
     return _TRIGGER_MESH_OPTION_RE.sub(rename, array_text)
 
@@ -3783,6 +3792,7 @@ def clone_part_for_target(
         out = transform_helpers.replace_array_region(
             out, section, lambda text: rewrite_random_mesh_expressions(text, mesh_map)
         )
+    baked_before = len(shared_bake.baked_specs) if shared_bake is not None else 0
     out = transform_helpers.replace_array_region(
         out,
         "flexbodies",
@@ -3836,6 +3846,15 @@ def clone_part_for_target(
     )
     out = note_trigger_frames_in_part(out, frame_notes)
     trigger_node_positions = {**node_positions, **twin_positions}
+    # 2026-10-24: A shared (common/) mesh or a mirrored prop is drawn from a
+    # per-row baked copy, not the plain ``_xp_rhd`` name, so the highlight has
+    # to name the copies this part's rows just made. The Percheron mixer's ten
+    # control triggers all highlighted a mesh nothing drew.
+    highlight_map: dict[str, str | list[str]] = dict(mesh_map)
+    baked_copies: dict[str, list[str]] = {}
+    for spec in (shared_bake.baked_specs[baked_before:] if shared_bake is not None else ()):
+        baked_copies.setdefault(spec.configured_mesh, []).append(spec.output_mesh)
+    highlight_map.update(baked_copies)
     for trigger_section in TRIGGER_SECTIONS:
         out = transform_helpers.replace_array_region(
             out,
@@ -3849,7 +3868,7 @@ def clone_part_for_target(
                     frame_twins,
                     trigger_follows,
                 ),
-                mesh_map,
+                highlight_map,
             ),
         )
     out = transform_helpers.replace_array_region(

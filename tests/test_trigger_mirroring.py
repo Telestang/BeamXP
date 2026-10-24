@@ -1777,6 +1777,61 @@ class GlobalAnchorTriggerTest(unittest.TestCase):
         self.assertEqual(rows[1][2], {"mesh": "ardente_sunvisor_L_xp_rhd", "color": [1, 0.5, 0, 1]})
         self.assertEqual(rows[2][2]["mesh"], ["kept", "ardente_hazard_xp_rhd"])
 
+    def test_a_mesh_with_several_copies_highlights_them_all(self):
+        from beamxp.hand_drive_core import rewrite_trigger_meshes
+
+        section = (
+            '[["id", "idRef:"], ["a", "n1", {"mesh":"lever"}], '
+            '["b", "n2", {"mesh":["kept", "lever"]}]]'
+        )
+        rows = sjson.decode(rewrite_trigger_meshes(section, {"lever": ["lever_0", "lever_1"]}))
+        self.assertEqual(rows[1][2]["mesh"], ["lever_0", "lever_1"])
+        self.assertEqual(rows[2][2]["mesh"], ["kept", "lever_0", "lever_1"])
+
+    def test_highlight_names_the_baked_copy_the_part_draws(self):
+        # 2026-10-24: The Percheron mixer platform comes from vehicles/common,
+        # so its flexbodies draw per-row baked copies; the triggers named the
+        # plain _xp_rhd copy instead and lit up nothing.
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        from beamxp.core.models import SharedBakeContext
+        from beamxp.hand_drive_core import clone_part_for_target
+
+        part = (
+            '"mixer_platform": {\n'
+            '"slotType": "mixer_platform",\n'
+            '"flexbodies": [\n'
+            '    ["mesh", "[group]:", "nonFlexMaterials"],\n'
+            '    ["mixer_start", ["mixer_platform"]],\n'
+            '],\n'
+            '"triggers2": [\n'
+            '    ["id", "label", "idRef:", "idX:", "idY:", "type", "size", "baseRotation", "rotation", "translation", "baseTranslation"],\n'
+            '    ["mixer_start", "", "p1", "p2", "p3", "sphere", 0.02, {"x":0, "y":0, "z":0}, {"x":0, "y":0, "z":0}, '
+            '{"x":0, "y":0, "z":0}, {"x":0.2, "y":0.1, "z":0.1}, {"mesh":"mixer_start"}],\n'
+            '],\n'
+            '}'
+        )
+        context = SimpleNamespace(
+            source_zip=Path("percheron.zip"),
+            objects={"mixer_start": SimpleNamespace(
+                dae_path="vehicles/common/mixer/mixer.dae", dae_source_zip=None
+            )},
+        )
+        bake = SharedBakeContext(
+            context=context, config_name="mixer_A", target_hand=HAND_RHD,
+            source_part_id="mixer_platform", object_modes={"mixer_start": MODE_MIRROR},
+            structural_sources={}, translate_magnitudes={}, baked_specs=[],
+        )
+        out = clone_part_for_target(
+            part, "mixer_platform", HAND_RHD, None,
+            {"mixer_start": "mixer_start_xp_rhd"}, {}, {}, {}, {}, {}, shared_bake=bake,
+        )
+        [spec] = bake.baked_specs
+        self.assertIn(f'["{spec.output_mesh}", ["mixer_platform"]]', out)
+        self.assertIn(f'{{"mesh":"{spec.output_mesh}"}}', out)
+        self.assertNotIn('"mixer_start_xp_rhd"', out)
+
 
 if __name__ == "__main__":
     unittest.main()
