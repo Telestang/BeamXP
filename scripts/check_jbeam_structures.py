@@ -66,9 +66,20 @@ def generate(core, context, conversion, output):
     flex, props, _ = core.selected_mesh_roles(context, configs)
     modes = core.active_part_modes(conversion)
     scope = core.generated_mesh_scope(context, configs, authored, slots)
-    if scope:
+    filter_scope = bool(scope)
+    placed_modes = core.placed_swap_mesh_modes(modes)
+    for config in configs:
+        for part in core.slot_plan_placed_parts(context, config, slots.get(config)):
+            scope.update(core.part_mesh_names_for_context(context, part) & placed_modes.keys())
+    # 2026-10-24: Match build_batch's reflected-twin handling; forcing Mirror
+    # here overwrites Swap Mesh and diagnoses conflicts absent in the app.
+    reflections = core.swap_mesh_reflections(modes, core.structural_mirror_sources(context, conversion, modes))
+    relocated = core.relocation_meshes(context, slots)
+    reflected_by_twin = {mesh for mesh in relocated if mesh in reflections and mesh not in props}
+    scope.update(reflections[mesh] for mesh in reflected_by_twin)
+    if filter_scope:
         modes = {mesh: mode for mesh, mode in modes.items() if mesh in scope}
-    for mesh in core.relocation_meshes(context, slots):
+    for mesh in relocated - reflected_by_twin:
         modes[mesh] = core.MODE_MIRROR
     modes = core.fallback_structural_part_modes(
         context, conversion, modes, selected_configs=configs,
@@ -122,6 +133,33 @@ def reload_generated(core, source, output, config):
     return context
 
 
+def rail_constraint_snapshots(records, nodes, unresolved):
+    # 2026-10-24: stage2.lua/processRails and processSlidenodes bind a named
+    # ordered path to each slider. Include their joint geometry in the round
+    # trip, so an unmoved slider cannot pass merely because rail lengths match.
+    rails = {name: row.get("links:", []) for _, section, name, row in records if section in {"rails", "rails2"}}
+    result = []
+    for part, section, name, row in records:
+        if section in {"rails", "rails2"}:
+            refs = row.get("links:", [])
+            options = {key: value for key, value in row.items() if key not in {"id", "links:"}}
+            options["railName"] = name
+        else:
+            rail_name = row.get("railName")
+            refs = [row.get("id:", row.get("id:nodes")), *rails.get(rail_name, [])]
+            options = {key: value for key, value in row.items() if key not in {"id:", "id:nodes"}}
+            if rail_name not in rails:
+                unresolved[(section, "railName", str(rail_name))] += 1
+        for ref in refs:
+            if ref not in nodes:
+                unresolved[(section, "mechanism", str(ref))] += 1
+        if all(ref in nodes for ref in refs):
+            result.append({"part": part, "section": section, "nodes": refs, "options": options,
+                           "distances": [round(math.dist(nodes[a], nodes[b]), 9)
+                                         for i, a in enumerate(refs) for b in refs[:i]]})
+    return result
+
+
 def snapshot(core, context, config, part_sources=None):
     from beamxp.core import sjson
     from beamxp.jbeam_structures import PHYSICAL_SECTIONS, _node_links, _table_rows
@@ -134,6 +172,7 @@ def snapshot(core, context, config, part_sources=None):
     constraints = []
     triggers = {}
     invalid_prop_rows = []
+    rail_records = []
     for instance in core.selected_part_instances(selected):
         part_id = str(instance.get("part_id") or "")
         found = core.part_body_for_context(context, part_id)
@@ -145,6 +184,10 @@ def snapshot(core, context, config, part_sources=None):
         options = core.part_instance_options(instance)
         parsed = core.parse_beamng_json("{" + body + "}", label=part_id)[part_id]
         for section, value in parsed.items():
+            if section in {"rails", "rails2", "slidenodes"} and isinstance(value, dict):
+                resolved = sjson.decode(core.resolve_jbeam_row_strings(json.dumps(value), variables))
+                rail_records.extend((source_part, section, name, row) for name, row in resolved.items())
+                continue
             if not isinstance(value, list) or not value or not isinstance(value[0], list):
                 continue
             if section == "props":
@@ -164,6 +207,8 @@ def snapshot(core, context, config, part_sources=None):
                     continue
                 links = _node_links(row)
                 refs = [ref for values in links.values() for ref in values]
+                if section in {"rails", "rails2", "slidenodes"}:
+                    rail_records.append((source_part, section, row.get("id"), row))
                 if section in PHYSICAL_SECTIONS and refs and all(ref in nodes for ref in refs):
                     constraints.append({"part": source_part, "section": section, "nodes": refs,
                                         "options": {key: value for key, value in row.items() if key not in links},
@@ -229,6 +274,7 @@ def snapshot(core, context, config, part_sources=None):
                 placements.setdefault(key, []).append(
                     [[round(value, 8) for value in line] for line in matrix] if matrix else None,
                 )
+    constraints.extend(rail_constraint_snapshots(rail_records, nodes, unresolved))
     return {
         "parts": sorted(selected["parts"]),
         "missingParts": sorted(selected.get("missing_parts", [])),

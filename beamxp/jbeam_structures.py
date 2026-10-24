@@ -7,6 +7,7 @@ import json
 import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from itertools import pairwise
 
 from beamxp import transform_helpers
 from beamxp.core import sjson
@@ -23,6 +24,7 @@ PASSIVE_SECTIONS = {"beams", "triangles", "quads"}
 PHYSICAL_SECTIONS = PASSIVE_SECTIONS | MOTION_SECTIONS
 VISUAL_SECTIONS = {"flexbodies", "props"}
 FRAME_SECTIONS = {"props", "mirrors", "triggers", "triggers2"}
+RAIL_SECTIONS = {"rails", "rails2", "slidenodes"}
 SEMANTIC_GROUPS = ("breakGroup", "deformGroup")
 
 
@@ -86,7 +88,7 @@ def _node_links(effective):
 class StructureRow:
     part: str
     section: str
-    index: int
+    index: int | str
     header: list
     values: list
     effective: dict
@@ -170,6 +172,23 @@ def _read_graph(core, context, selected, positions):
             continue
         documents[part] = document
         for section, table in document.items():
+            if section in RAIL_SECTIONS and table and not (
+                isinstance(table, dict) or isinstance(table, list) and isinstance(table[0], list)
+                and all(isinstance(key, str) for key in table[0])
+            ):
+                unreadable.append(part)
+                continue
+            # 2026-10-24: tableSchema.lua/process leaves named dictionaries
+            # intact; sectionMerger.lua/process also accepts named rails2 rows.
+            if section in RAIL_SECTIONS and isinstance(table, dict):
+                for name, raw in table.items():
+                    if not isinstance(raw, dict):
+                        unreadable.append(part)
+                        continue
+                    effective = sjson.decode(core.resolve_jbeam_row_strings(json.dumps(raw), variables))
+                    refs = tuple(ref for links in _node_links(effective).values() for ref in links)
+                    rows.append(StructureRow(part, section, name, [], [], effective, refs, raw))
+                continue
             for index, header, values, raw in _table_rows(table, inherited):
                 effective = sjson.decode(core.resolve_jbeam_row_strings(json.dumps(raw), variables))
                 if effective.get("disable") is True or (
@@ -206,6 +225,74 @@ def _read_graph(core, context, selected, positions):
         if count != 1:
             nodes[name].editable = False
     return nodes, rows, documents, repeated, unreadable
+
+
+def _rail_mechanisms(rows):
+    rails = defaultdict(list)
+    sliders = defaultdict(list)
+    for row in rows:
+        if row.section in {"rails", "rails2"}:
+            name = row.effective.get("id") if row.header else row.index
+            rails[name if isinstance(name, str) else None].append(row)
+        elif row.section == "slidenodes":
+            name = row.effective.get("railName")
+            sliders[name if isinstance(name, str) else None].append(row)
+    return [(name, rails[name], sliders[name]) for name in sorted(rails.keys() | sliders.keys(), key=lambda name: name or "")]
+
+
+def _validate_rails(nodes, rows, names, repeated, excluded_parts):
+    """Keep the complete rail/slider mechanism rigid, including other parts' sliders."""
+    supported = set()
+    evidence = []
+    for name, rails, sliders in _rail_mechanisms(rows):
+        mechanism = rails + sliders
+        if not any(names.intersection(_strings(row.effective)) for row in mechanism):
+            continue
+        if not name or len(rails) != 1:
+            return None, "Rail mechanism has a missing or ambiguous named rail.", []
+        rail = rails[0]
+        links = rail.effective.get("links:")
+        broken = rail.effective.get("broken:", [])
+        if broken == {}:
+            broken = []
+        if (not isinstance(links, list) or len(links) < 2
+                or not all(isinstance(ref, str) and ref in nodes for ref in links)
+                or not isinstance(broken, list) or not all(isinstance(ref, str) and ref in links for ref in broken)):
+            return None, "Rail has unresolved links or broken-link markers.", []
+        # 2026-10-24: vehicle/jbeam/stage2.lua/processRails preserves link
+        # order, caps and broken markers, removing a repeated closing link on
+        # loops. Reflection changes node positions, not this ordered topology.
+        looped = rail.effective.get("looped") in (1, True)
+        path = links[:-1] if looped and links[0] == links[-1] else links
+        edges = list(pairwise(path))
+        if looped and path:
+            edges.append((path[-1], path[0]))
+        if len(set(path)) < 2 or any(_distance(nodes[a].position, nodes[b].position) < 1e-8 for a, b in edges):
+            return None, "Rail contains a degenerate segment.", []
+        refs = set(links)
+        for slider in sliders:
+            node = slider.effective.get("id:", slider.effective.get("id:nodes"))
+            slider_links = _node_links(slider.effective)
+            if not isinstance(node, str) or node not in nodes or set(slider_links) not in ({"id:"}, {"id:nodes"}):
+                return None, "Slide node has unresolved or unsupported node references.", []
+            refs.add(node)
+        for row in mechanism:
+            known = {"links:", "broken:"} if row is rail else {"id:", "id:nodes"}
+            other = {key: value for key, value in row.effective.items() if key not in known}
+            if names.intersection(_strings(other)) or set(_node_links(row.effective)) - known:
+                return None, "Rail mechanism has unsupported node consumers.", []
+            if row.part in excluded_parts or repeated[row.part] != 1:
+                return None, "Rail mechanism is separately relocated or multiply instanced.", []
+        if not refs <= names:
+            return None, "Rail and every slide node must belong to the same moving assembly.", []
+        # 2026-10-24: stage2.lua/processSlidenodes passes id, railName and
+        # scalar attachment/spring/strength settings to addSlidenode. A common
+        # rigid transform preserves all slider-to-segment distances and travel;
+        # no rail reordering, node-link rewrite or actuator sign change applies.
+        supported.update(row.key for row in mechanism)
+        evidence.append({"name": name, "part": rail.part, "links": links,
+                         "sliders": [row.effective.get("id:", row.effective.get("id:nodes")) for row in sliders]})
+    return supported, "", evidence
 
 
 def _mesh_transform(core, context, config_name, mesh, modes, magnitudes, hand):
@@ -271,6 +358,8 @@ def _seed_candidates(core, context, config_name, nodes, rows, modes, magnitudes,
     # is atomic for an assembly, including its ungrouped prop-frame nodes.
     changed = True
     connections = [set(row.refs) for row in rows if row.section in PASSIVE_SECTIONS | {"hydros", "torsionbars", "torsionHydros"}]
+    connections.extend({ref for row in rails + sliders for ref in row.refs}
+                       for _, rails, sliders in _rail_mechanisms(rows))
     while changed:
         changed = False
         for i, (meshes, names, transform) in enumerate(safe_seeds):
@@ -322,6 +411,26 @@ def _coupler_dependencies(rows, documents):
         refs.update(_strings(config.get("soundNode:nodes")))
         dependencies.append((part, name, refs, valid))
     return dependencies
+
+
+def _sound_controller_sections(rows, documents, names):
+    # 2026-10-24: controller.lua/init merges the named section into its row.
+    # propAnimation/singleAxisLever.lua/init and updateGFX use shiftSoundNode
+    # only as a live CID for playSFXOnceCT; moving that node needs no rewrite.
+    supported = set()
+    for row in rows:
+        if row.section != "controller" or row.effective.get("fileName") != "propAnimation/singleAxisLever":
+            continue
+        section = row.effective.get("name", row.effective["fileName"])
+        definitions = [(part, doc[section]) for part, doc in documents.items() if isinstance(doc.get(section), dict)]
+        if len(definitions) != 1:
+            continue
+        part, config = definitions[0]
+        other = {key: value for key, value in {**row.effective, **config}.items()
+                 if key not in {"shiftSoundNode:", "shiftSoundNode:nodes"}}
+        if not names.intersection(_strings(other)):
+            supported.add((part, section))
+    return supported
 
 
 def _assembly_closure(nodes, rows, names, transform, consumers, couplers):
@@ -434,11 +543,14 @@ def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, e
     if all(any(_distance(nodes[other].position, target) < 1e-7 for other in names) for target in targets.values()):
         return None, "Existing structure already covers the transformed geometry."
     touched = [row for row in rows if names.intersection(row.refs)]
+    supported_rails, reason, rail_evidence = _validate_rails(nodes, rows, names, repeated, excluded_parts)
+    if supported_rails is None:
+        return None, reason
     positions = {name: node.position for name, node in nodes.items()}
     for row in touched:
         if row.part in excluded_parts or repeated[row.part] != 1:
             return None, "A dependent part is relocated, authored separately or instanced more than once."
-        if row.section not in PHYSICAL_SECTIONS | FRAME_SECTIONS | {"soundscape"}:
+        if row.section not in PHYSICAL_SECTIONS | FRAME_SECTIONS | {"soundscape"} and row.key not in supported_rails:
             return None, f"Unsupported physical or positional dependency: {row.section}."
         if row.section in FRAME_SECTIONS:
             from beamxp.jbeam_structure_visuals import supported_structure_visual_frame
@@ -455,10 +567,11 @@ def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, e
     # 2026-10-21: Unknown controllers remain opaque. The known complete
     # advancedCouplerControl frame retains IDs, ranges and node-derived forces.
     # sounds.lua/createSoundscapeSound attaches sound to its live node ID.
-    known_sections = PHYSICAL_SECTIONS | VISUAL_SECTIONS | FRAME_SECTIONS | {"nodes", "soundscape"}
+    known_sections = PHYSICAL_SECTIONS | VISUAL_SECTIONS | FRAME_SECTIONS | RAIL_SECTIONS | {"nodes", "soundscape"}
+    sound_sections = _sound_controller_sections(rows, documents, names)
     for part, document in documents.items():
         for section, value in document.items():
-            if section in known_sections or (part, section) in supported_couplers:
+            if section in known_sections or (part, section) in supported_couplers | sound_sections:
                 continue
             if isinstance(value, list) and value and isinstance(value[0], list):
                 continue
@@ -546,8 +659,9 @@ def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, e
         node_row = next(row for row in rows if row.part == node.part and row.section == "nodes" and row.index == node.index)
         edits[(node.part, "nodes", node.index)] = {node_row.header.index(key): round(value, 9) for key, value in zip(("posX", "posY", "posZ"), local)}
     evidence["visualParts"] = sorted({row.part for row in touched if row.section in FRAME_SECTIONS})
-    evidence["controllers"] = sorted(section for _, section in supported_couplers)
+    evidence["controllers"] = sorted(section for _, section in supported_couplers | sound_sections)
     evidence["constraints"] = constraint_changes
+    evidence["rails"] = rail_evidence
     return (targets, edits, mapping, evidence), "Verified attachments with intact moving mechanisms and compensated visual frames."
 
 

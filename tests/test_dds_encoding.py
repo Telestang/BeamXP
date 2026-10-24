@@ -55,6 +55,10 @@ class _FakeIspc:
         self.calls.append("bc7")
         return _blocks_for(surface, 16)
 
+    def compress_blocks_bc1(self, surface) -> bytes:
+        self.calls.append("bc1")
+        return _blocks_for(surface, 8)
+
     def compress_blocks_bc4(self, surface) -> bytes:
         self.calls.append("bc4")
         return _blocks_for(surface, 8)
@@ -108,7 +112,7 @@ class DdsEncodingTests(unittest.TestCase):
     def test_cheap_codecs_stay_serial(self) -> None:
         """BC4/BC5 encode fast enough that band dispatch costs more than it saves."""
         image = _image(512, 256)
-        for codec in ("bc4", "bc5"):
+        for codec in ("bc1", "bc1_srgb", "bc4", "bc5"):
             with self.subTest(codec=codec):
                 serial, serial_calls = self._write(codec, image, workers=1)
                 threaded, threaded_calls = self._write(codec, image, workers=8)
@@ -118,7 +122,7 @@ class DdsEncodingTests(unittest.TestCase):
     def test_every_codec_routed_to_bc7_is_eligible_for_banding(self) -> None:
         """The gate is the complement of the cheap codecs, so it cannot drift."""
         for key, fmt in mt.DDS_CODECS.items():
-            routed_to_bc7 = fmt.name not in {"bc4", "bc5"}
+            routed_to_bc7 = fmt.name in {"bc7", "bc7_srgb"}
             eligible = fmt.name not in mt._DDS_SERIAL_CODECS
             self.assertEqual(
                 eligible,
@@ -176,7 +180,7 @@ class PartialReencodeTests(unittest.TestCase):
 
     def test_partial_matches_a_full_encode_byte_for_byte(self):
         original = _image(256, 256)
-        for codec in ("bc7", "bc7_srgb", "bc4", "bc5"):
+        for codec in ("bc1", "bc1_srgb", "bc7", "bc7_srgb", "bc4", "bc5"):
             with self.subTest(codec=codec), tempfile.TemporaryDirectory() as raw:
                 source = self._source(Path(raw), codec, original)
                 corrected = original.copy()

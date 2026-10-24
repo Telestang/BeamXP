@@ -1948,6 +1948,7 @@ def write_generated_jbeam_and_configs(
     cloned_part_ids: set[str] = set()
     clone_identities: dict[str, tuple[str, str]] = {}
     selected_clone_ids: set[str] = set()
+    selected_clone_uses: dict[str, set[str]] = {}
     pending_configs: list[tuple[VariantInfo, str, str, dict]] = []
     generated_configs: list[str] = []
     structure_reports: dict[str, object] = {}
@@ -2097,6 +2098,7 @@ def write_generated_jbeam_and_configs(
 
             if placed or str(source_part_id) in selected_part_ids:
                 selected_clone_ids.add(new_part_id)
+                selected_clone_uses.setdefault(new_part_id, set()).add(config_name)
             if new_part_id in cloned_part_ids:
                 continue
             cloned_part_ids.add(new_part_id)
@@ -2341,14 +2343,19 @@ def write_generated_jbeam_and_configs(
                     rewrite_child_slot_defaults(text, child_map, column, child_suffix),
             )
         cloned_bodies[index] = body
+    configuration_variables: dict[str, dict] = {}
     cloned_bodies, part_aliases = share_equivalent_parts(
         cloned_bodies, clone_identities, baked_shared_specs,
         selected_ids=selected_clone_ids,
         counterpart_names=counterpart_names,
+        selected_uses=selected_clone_uses,
+        configuration_variables=configuration_variables,
     )
     for report in structure_reports.values():
         report["generatedParts"] = replace_references(report["generatedParts"], part_aliases)
     for variant, config_name, target_hand, pc in pending_configs:
+        if config_name in configuration_variables:
+            pc["vars"] = {**pc.get("vars", {}), **configuration_variables[config_name]}
         # 2026-10-23: Preserve explicit choices (including empty and relocated
         # parts) when another trim's conversion caused a shared slot to rename.
         pc["parts"] = carry_answers_to_renamed_slots(

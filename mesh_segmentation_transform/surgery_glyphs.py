@@ -8,7 +8,8 @@ from functools import partial
 from threading import Lock
 
 import numpy as np
-from PIL import Image
+
+from beamxp.core.texture_image import open_texture_image
 
 
 def evidence_key(member, material, layer_scope):
@@ -169,7 +170,7 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
                 continue
             if member not in sizes:
                 try:
-                    with Image.open(rhd.extract_archive_member(archive, member)) as image:
+                    with open_texture_image(rhd.extract_archive_member(archive, member)) as image:
                         sizes[member] = image.size
                 except Exception as exc:
                     log(f"  ! cannot read surgery glyph source {member}: {exc}")

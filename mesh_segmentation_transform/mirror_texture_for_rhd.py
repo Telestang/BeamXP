@@ -45,7 +45,7 @@ the stored component along the flipped axis -- x for a horizontal flip, y for
 a vertical one -- or the emboss is inverted.
 
 Outputs a PNG for inspection in Blender and a DDS with a ``_rhd`` suffix for
-BeamNG, in the same block format the source used: BC7 for colour, BC5 for a
+BeamNG, in the same block format the source used: BC1/BC7 for colour, BC5 for a
 normal map, BC4 for a single-channel data map.
 
 Usage:
@@ -79,6 +79,8 @@ from PIL import Image
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from beamxp.core.texture_image import open_texture_image
 
 from mesh_segmentation_transform.annotate_texture_regions import (  # noqa: E402
     DEFAULT_CONFIG,
@@ -5509,6 +5511,8 @@ class DdsCodec:
 
 
 DDS_CODECS: dict[str, DdsCodec] = {
+    "bc1": DdsCodec("bc1", b"DX10", 71, 8, "RGBA1"),
+    "bc1_srgb": DdsCodec("bc1_srgb", b"DX10", 72, 8, "RGBA1"),
     "bc7": DdsCodec("bc7", b"DX10", DXGI_FORMAT_BC7_UNORM, 16, "RGBA"),
     "bc7_srgb": DdsCodec("bc7_srgb", b"DX10", DXGI_FORMAT_BC7_UNORM_SRGB, 16, "RGBA"),
     "bc5": DdsCodec("bc5", b"BC5U", 0, 16, "RG"),
@@ -5521,11 +5525,13 @@ DDS_CODECS: dict[str, DdsCodec] = {
 # BC7 would work but store two channels in a four-channel format, at twice the
 # size, and BC4 as BC7 at four times; and a BC7 colour map written UNORM where
 # the original was UNORM_SRGB comes back into the game washed out.  So the
-# source's own format is read back and matched.  Anything else -- a DXT source,
+# source's own format is read back and matched. 2026-10-24: DX10 BC1 UNORM
+# and sRGB now retain their format too. Anything else -- a legacy DXT source,
 # an uncompressed one -- falls back to BC7, which carries all of them at no
 # quality loss, so the fallback is safe even where it is not thrifty.
 _FOURCC_CODECS = {b"BC5U": "bc5", b"ATI2": "bc5", b"BC4U": "bc4", b"ATI1": "bc4"}
 _DXGI_CODECS = {
+    71: "bc1", 72: "bc1_srgb",
     98: "bc7", 99: "bc7_srgb", 83: "bc5", 84: "bc5", 80: "bc4", 81: "bc4",
 }
 
@@ -5579,13 +5585,12 @@ def mip_chain(rgba: np.ndarray) -> list[np.ndarray]:
 # Bands are kept well above the worker count so an expensive strip of atlas
 # cannot leave the other threads idle at the end.
 #
-# Only the BC7 encoder is worth splitting. BC4 and BC5 encode a 4096-square in
+# 2026-10-24: Only BC7 uses row banding; BC1 joins the cheaper serial codecs.
+# BC4 and BC5 encode a 4096-square in
 # well under a second, and banding those cost more in dispatch than it saved:
 # the companion maps (which are all BC4/BC5) went from 10.2s to 15.6s per build
-# before this was restricted. Named as the complement rather than as {"bc7"} so
-# it tracks the encode branch below -- every codec that is not BC4 or BC5 goes
-# to compress_blocks_bc7, including the bc7_srgb the colour atlases actually use.
-_DDS_SERIAL_CODECS = frozenset({"bc4", "bc5"})
+# before this was restricted. Both BC7 colour-space variants remain banded.
+_DDS_SERIAL_CODECS = frozenset({"bc1", "bc1_srgb", "bc4", "bc5"})
 _DDS_MIN_BANDED_ROWS = 256
 _DDS_BANDS_PER_WORKER = 4
 # Below this many touched blocks the gather costs more than the threads save.
@@ -5856,6 +5861,39 @@ def _timed_write_dds(*args, **kwargs) -> dict[str, object]:
         return write_dds(*args, **kwargs)
 
 
+def _encode_bc1(surface, pixels: np.ndarray) -> bytes:
+    import ispc_texcomp
+
+    height, width = pixels.shape[:2]
+    count = height * width // 16
+    # 2026-10-24: ispc_texcomp's BC1 binding allocates one byte per pixel,
+    # while CompressBlocksBC1 writes eight bytes per 4x4 block. Discard the
+    # unwritten buffer tail, including for padded 1x1 and 2x2 mip levels.
+    encoded = ispc_texcomp.compress_blocks_bc1(surface)[:count * 8]
+    if not (pixels[:, :, 3] < 128).any():
+        return encoded
+    # 2026-10-24: ISPC CompressBlockBC1 loads RGB only. BC1 punch-through
+    # transparency needs ascending RGB565 endpoints and index 3 for transparent
+    # texels. Refit indices against the three-colour palette on affected blocks
+    # with numpy; opaque blocks retain the native encoder's four-colour result.
+    blocks = pixels.reshape(height // 4, 4, width // 4, 4, 4).transpose(0, 2, 1, 3, 4).reshape(count, 16, 4)
+    affected = np.flatnonzero((blocks[:, :, 3] < 128).any(axis=1))
+    words = np.frombuffer(encoded, dtype="<u2").reshape(count, 4).copy()
+    endpoints = np.sort(words[affected, :2], axis=1)
+    components = np.stack(((endpoints >> 11) & 31, (endpoints >> 5) & 63, endpoints & 31), axis=-1).astype(np.int32)
+    colours = (components << (3, 2, 3)) | (components >> (2, 4, 2))
+    palette = np.concatenate((colours, colours.sum(axis=1, keepdims=True) // 2), axis=1)
+    texels = blocks[affected]
+    distances = ((texels[:, :, None, :3].astype(np.int32) - palette[:, None, :, :]) ** 2).sum(axis=-1)
+    indices = distances.argmin(axis=2).astype(np.uint32)
+    indices[texels[:, :, 3] < 128] = 3
+    packed = np.bitwise_or.reduce(indices << (2 * np.arange(16, dtype=np.uint32)), axis=1)
+    words[affected, :2] = endpoints
+    words[affected, 2] = (packed & 65535).astype(np.uint16)
+    words[affected, 3] = (packed >> 16).astype(np.uint16)
+    return words.tobytes()
+
+
 def write_dds(
     path: Path,
     rgba: np.ndarray,
@@ -5867,9 +5905,8 @@ def write_dds(
     """Write a block-compressed DDS with a full mip chain.
 
     ``ispc_texcomp`` returns raw blocks only, so the container is written here.
-    BC7 carries a DX10 extended header because that is the only way to say
-    which of its two colour spaces is meant; the rest name themselves in the
-    legacy FourCC, exactly as the shipped textures do.
+    2026-10-24: BC1 and BC7 carry a DX10 header to preserve UNORM versus sRGB;
+    BC4/BC5 name themselves in the legacy FourCC used by the shipped textures.
 
     ``profile`` is an effort tier; whether the alpha-searching variant of it is
     used is decided here from the image itself.
@@ -5928,6 +5965,8 @@ def write_dds(
             return ispc_texcomp.compress_blocks_bc4(surface)
         if format.name == "bc5":
             return ispc_texcomp.compress_blocks_bc5(surface)
+        if format.name in {"bc1", "bc1_srgb"}:
+            return _encode_bc1(surface, pixels)
         return ispc_texcomp.compress_blocks_bc7(surface, settings)
 
     levels = mip_chain(rgba)
@@ -7755,7 +7794,7 @@ def rebuild_companion_map(
     there is no honest place to put the reflection axis.
     """
     source = extract_archive_member(archive, companion.member)
-    with Image.open(source) as image:
+    with open_texture_image(source) as image:
         size = image.size
         rgba = np.asarray(image.convert("RGBA"), dtype=np.uint8).copy()
     expected = (mirror_mask.shape[1], mirror_mask.shape[0])
@@ -7905,7 +7944,7 @@ def _ordinary_layer_evidence_for_opacity_fallback(
                 sources.setdefault(layer.texture_member, []).append((part, layer))
     sizes = {}
     for member in sources:
-        with Image.open(extract_archive_member(archive, member)) as image:
+        with open_texture_image(extract_archive_member(archive, member)) as image:
             sizes[member] = image.size
     reference = detection_size or (
         max(size[0] for size in sizes.values()), max(size[1] for size in sizes.values())
@@ -8018,7 +8057,7 @@ def build_rhd_texture(
     )
     with timed("extract archive member"):
         texture_path = extract_archive_member(archive, texture_member)
-    with timed("load texture"), Image.open(texture_path) as image:
+    with timed("load texture"), open_texture_image(texture_path) as image:
         width, height = image.size
         rgba = np.asarray(image.convert("RGBA"), dtype=np.uint8).copy()
     rgb = rgba[:, :, :3]
@@ -8478,7 +8517,7 @@ def build_rhd_texture(
     for normal_map in normal_maps:
         normal_name = PurePosixPath(normal_map.member).name
         try:
-            with Image.open(extract_archive_member(archive, normal_map.member)) as image:
+            with open_texture_image(extract_archive_member(archive, normal_map.member)) as image:
                 normal_size = image.size
                 normal_rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
             if normal_size != (width, height):
@@ -8603,7 +8642,7 @@ def build_rhd_texture(
                 mask_name = PurePosixPath(visibility_mask.member).name
                 source_name = f"opacityMap:{mask_name}"
                 try:
-                    with Image.open(
+                    with open_texture_image(
                         extract_archive_member(archive, visibility_mask.member)
                     ) as image:
                         mask_size = image.size
@@ -8795,7 +8834,7 @@ def build_rhd_texture(
         companion_name = PurePosixPath(companion.member).name
         source_name = f"{companion.stage_key}:{companion_name}"
         try:
-            with Image.open(extract_archive_member(archive, companion.member)) as image:
+            with open_texture_image(extract_archive_member(archive, companion.member)) as image:
                 companion_size = image.size
                 companion_bgr = companion_detection_bgr(image)
         except Exception as exc:
@@ -8899,7 +8938,7 @@ def build_rhd_texture(
             f":{state_map.stage_key}:{state_name}"
         )
         try:
-            with Image.open(extract_archive_member(archive, state_map.member)) as image:
+            with open_texture_image(extract_archive_member(archive, state_map.member)) as image:
                 state_size = image.size
                 state_bgr = companion_detection_bgr(image)
         except Exception as exc:
@@ -11011,7 +11050,7 @@ def export_parts_preview(
             continue
         log(f"\n{texture_name}")
         try:
-            with Image.open(extract_archive_member(archive, member)) as image:
+            with open_texture_image(extract_archive_member(archive, member)) as image:
                 size = image.size
             # A UV layout belongs to one mesh's use of one material, so that
             # is the unit a domain is measured over.  Measuring above it is
@@ -11205,7 +11244,7 @@ def export_parts_preview(
     def member_size(member: str) -> tuple[int, int] | None:
         if member not in _member_sizes:
             try:
-                with Image.open(extract_archive_member(archive, member)) as image:
+                with open_texture_image(extract_archive_member(archive, member)) as image:
                     _member_sizes[member] = image.size
             except Exception:
                 _member_sizes[member] = None
@@ -11822,7 +11861,7 @@ def build_all_rhd_textures(
                 if layer.texture_member == member
             )
             symbols = frozenset(material_symbols_for_binding(loaded, binding))
-            with Image.open(extract_archive_member(archive, member)) as image:
+            with open_texture_image(extract_archive_member(archive, member)) as image:
                 size = image.size
             key = (symbols, size, tuple(sorted(part.key for part in parts)))
             masks = mask_cache.get(key)

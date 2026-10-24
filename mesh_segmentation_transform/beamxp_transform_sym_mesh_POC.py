@@ -1135,13 +1135,15 @@ def _blend_archive_preview_texture(
         return base_texture
     try:
         from PIL import Image
+
+        from beamxp.core.texture_image import open_texture_image
     except ImportError as exc:
         raise RuntimeError(
             "Baking layered BeamNG materials for Blender requires Pillow. "
             "Install it with: python -m pip install Pillow"
         ) from exc
 
-    with Image.open(base_texture) as base_image:
+    with open_texture_image(base_texture) as base_image:
         base_rgba = base_image.convert("RGBA")
     base_array = np.asarray(base_rgba, dtype=np.float32) / 255.0
     composite = base_array[:, :, :3].copy()
@@ -1164,12 +1166,12 @@ def _blend_archive_preview_texture(
 
         layer_texture = extract_archive_member(archive, layer_member)
         opacity_texture = extract_archive_member(archive, opacity_member)
-        with Image.open(layer_texture) as layer_image:
+        with open_texture_image(layer_texture) as layer_image:
             layer_rgba = layer_image.convert("RGBA")
             if layer_rgba.size != base_rgba.size:
                 resampling = getattr(Image, "Resampling", Image).LANCZOS
                 layer_rgba = layer_rgba.resize(base_rgba.size, resampling)
-        with Image.open(opacity_texture) as opacity_image:
+        with open_texture_image(opacity_texture) as opacity_image:
             opacity_luma = opacity_image.convert("L")
             if opacity_luma.size != base_rgba.size:
                 resampling = getattr(Image, "Resampling", Image).LANCZOS
@@ -4777,13 +4779,13 @@ def _copy_or_convert_blender_texture(texture_path: Path, output_dae: Path) -> tu
     if texture_path.suffix.lower() == ".dds":
         target = output_dae.parent / f"{texture_path.stem}.png"
         try:
-            from PIL import Image
+            from beamxp.core.texture_image import open_texture_image
         except ImportError as exc:
             raise RuntimeError(
                 "Exporting a DDS texture for Blender requires Pillow. "
                 "Install it with: python -m pip install Pillow"
             ) from exc
-        with Image.open(texture_path) as image:
+        with open_texture_image(texture_path) as image:
             image.save(target, format="PNG")
         return target, "DDS converted to PNG with Pillow"
 

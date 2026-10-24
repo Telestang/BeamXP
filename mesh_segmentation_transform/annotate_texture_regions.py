@@ -38,7 +38,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image as _PILImage
 
 if __package__ in (None, ""):  # this module is also run directly as a script
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -962,7 +961,9 @@ def load_image(path: Path) -> np.ndarray:
         raise FileNotFoundError(f"Texture not found: {path}")
 
     if path.suffix.lower() == ".dds":
-        with _PILImage.open(path) as pil_image:
+        from beamxp.core.texture_image import open_texture_image
+
+        with open_texture_image(path) as pil_image:
             rgba = pil_image.convert("RGBA")
         return cv2.cvtColor(np.asarray(rgba, dtype=np.uint8), cv2.COLOR_RGBA2BGR)
 

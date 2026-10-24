@@ -333,6 +333,19 @@ def test_disabled_actuator_does_not_make_a_passive_candidate_unsupported():
     assert set(plan.positions) == {"n1", "n2", "n3", "n4"}
 
 
+def test_single_axis_lever_sound_follows_its_moved_node():
+    documents = window_net()
+    documents["net"]["controller"] = [["fileName"], ["propAnimation/singleAxisLever", {"name": "selector"}]]
+    documents["net"]["selector"] = {"shiftSoundNode:": ["n1"], "gearCoordinates": [["gearIndex", "value"], [1, 1]]}
+    plan, context = planned(documents)
+    assert set(plan.positions) == {"n1", "n2", "n3", "n4"}
+    assert rewritten(plan, context)["selector"] == documents["net"]["selector"]
+    documents["net"]["selector"]["unknownFrameNode"] = "n2"
+    rejected, _ = planned(documents)
+    assert not rejected.positions
+    assert "Unsupported node consumer: selector" in reasons(rejected)
+
+
 @pytest.mark.parametrize("group_key", ["breakGroup", "deformGroup"])
 def test_shared_damage_group_prevents_reconnecting_to_the_wrong_side(group_key):
     documents = window_net()

@@ -19,15 +19,18 @@ def replace_references(value, aliases):
     return value
 
 
-def share_equivalent_parts(bodies, identities, baked_specs, *, selected_ids=None, counterpart_names=None):
+def share_equivalent_parts(bodies, identities, baked_specs, *, selected_ids=None, counterpart_names=None,
+                           selected_uses=None, configuration_variables=None):
     """Return shared counterparts and references without discarding active physics.
 
     2026-10-23: Compare complete decoded bodies within one source part/hand.
     Equivalent baked geometry may have different per-trim output names.
     With selected-use provenance, active copies supply one counterpart and all
-    child references normalize together. Incompatible active uses are reported,
-    never silently substituted. Without provenance, only fully equivalent
-    copies share, from leaves to parents. Original formatting is retained.
+    child references normalize together. 2026-10-24: Per-configuration provenance
+    permits conditional table rows for incompatible active uses; without it,
+    those differences are reported, never silently substituted. Without provenance,
+    only fully equivalent copies share, from leaves to parents. Unchanged bodies
+    retain their original formatting.
     """
     if selected_ids is None and len(set(identities.values())) == len(identities):
         return list(bodies), {}
@@ -77,8 +80,25 @@ def share_equivalent_parts(bodies, identities, baked_specs, *, selected_ids=None
         # solely because their generated child defaults had per-trim IDs.
         for identity, candidates in representatives.items():
             expected = replace_references(documents[candidates[0]], aliases)
+            actuals = {name: replace_references(documents[name], aliases) for name in candidates}
+            if selected_uses is not None and configuration_variables is not None and any(
+                actual != expected for actual in actuals.values()
+            ):
+                from beamxp.generated_part_conditions import conditional_counterpart
+
+                # 2026-10-24: Explicit per-config gates retain every validated
+                # physical body under one part ID. Missing provenance and
+                # non-table differences still fail instead of choosing a body.
+                try:
+                    merged, variables = conditional_counterpart(identity, actuals, selected_uses)
+                except ValueError as error:
+                    raise ValueError(f"Cannot export one {identity[1]} counterpart for {identity[0]}: {error}") from error
+                original_bodies[candidates[0]] = json.dumps({candidates[0]: merged}, indent=2)[1:-1]
+                for config, values in variables.items():
+                    configuration_variables.setdefault(config, {}).update(values)
+                continue
             for name in candidates[1:]:
-                actual = replace_references(documents[name], aliases)
+                actual = actuals[name]
                 if actual != expected:
                     sections = sorted(key for key in actual.keys() | expected.keys()
                                       if actual.get(key) != expected.get(key))
