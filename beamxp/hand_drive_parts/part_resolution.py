@@ -107,9 +107,10 @@ def part_named_array_for_context(context: VehicleContext, part_id: str, array_ke
 
 
 def part_mesh_names_for_context(context: VehicleContext, part_id: str) -> set[str]:
+    from beamxp.component_meshes import component_mesh_names
     cached = context.part_mesh_names_cache.get(part_id)
     if cached is not None:
-        return set(cached)
+        return set(cached) | component_mesh_names(context, part_id)
     found = part_body_for_context(context, part_id)
     meshes = transform_helpers.extract_part_mesh_names(found[0]) if found is not None else set()
     # 2026-10-23: expressionParser.lua/getContext exposes math.random; every
@@ -120,7 +121,7 @@ def part_mesh_names_for_context(context: VehicleContext, part_id: str) -> set[st
             meshes.update(value for value in expression_alternatives(mesh, {})
                           if isinstance(value, str))
     context.part_mesh_names_cache[part_id] = set(meshes)
-    return set(meshes)
+    return set(meshes) | component_mesh_names(context, part_id)
 
 
 _MIRROR_ROW_INDEX_ATTR = "_authored_mirror_row_index"

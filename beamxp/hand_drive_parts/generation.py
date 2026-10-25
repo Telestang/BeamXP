@@ -140,11 +140,13 @@ def meshes_the_generated_jbeam_asks_for(output_vehicle_dir: Path) -> set[str]:
     superseded it.
     """
     wanted: set[str] = set()
+    component_bodies = {}
     for path in sorted(output_vehicle_dir.rglob("*.jbeam")):
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        component_bodies[str(path)] = text
         for section, row_mesh in (("flexbodies", flexbody_row_mesh), ("props", prop_row_mesh)):
             for match in re.finditer(rf'"{section}"\s*:\s*\[', text):
                 start = text.index("[", match.end() - 1)
@@ -161,6 +163,14 @@ def meshes_the_generated_jbeam_asks_for(output_vehicle_dir: Path) -> set[str]:
                         if mesh.startswith("$=") and "random" in mesh:
                             wanted.update(value for value in expression_alternatives(mesh, {})
                                           if isinstance(value, str))
+    from beamxp.component_meshes import component_mesh_index
+    # 2026-10-25: Component values may be defined by a different generated
+    # part than the flexbody expression. Index the complete written set.
+    component_parts = {}
+    for text in component_bodies.values():
+        component_parts.update({part: body for part, (body, _) in build_part_body_index({"generated": text}).items()})
+    component_names, _ = component_mesh_index(component_parts)
+    wanted.update(mesh for names in component_names.values() for mesh in names)
     return wanted
 
 
@@ -2236,6 +2246,8 @@ def write_generated_jbeam_and_configs(
                 part_structure.rewrite(str(source_part_id), part_body)
                 if part_structure is not None else part_body
             )
+            from beamxp.component_meshes import rewrite_component_meshes
+            physical_body = rewrite_component_meshes(context, str(source_part_id), physical_body, mesh_map)
             cloned_body = clone_part_for_target(
                     physical_body,
                     str(source_part_id),
