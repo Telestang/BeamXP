@@ -313,9 +313,21 @@ def compare(baseline, current):
         for row in evidence.get("mountingBeams", []):
             mounts[(row["part"], row["section"], tuple(row["sourceNodes"]))] = row
     removed = old_nodes.keys() - new_nodes.keys()
+    rider_frames = []
     for name in removed:
-        if name in current["original"]["nodes"] or not any(math.dist(old_nodes[name], new_nodes[other]) < 1e-7 for other in fixes.get("movedNodes", [])):
+        if name in current["original"]["nodes"]:
             raise AssertionError(f"Removed node is not a superseded converted trigger frame: {name}")
+        if any(math.dist(old_nodes[name], new_nodes[other]) < 1e-7 for other in fixes.get("movedNodes", [])):
+            continue
+        # 2026-10-25: a Move child riding on a reflected structure (the
+        # Percheron's stalks on its mirrored dash) had its frame node built at
+        # the Move position; the reflection puts its source node elsewhere.
+        # Only that source node's own copy may go, and the prop/trigger pose
+        # checks below still have to pass.
+        source = next((node for node in fixes.get("movedNodes", []) if name.startswith(node + "_xp_")), None)
+        if source is None:
+            raise AssertionError(f"Removed node is not a superseded converted trigger frame: {name}")
+        rider_frames.append({"node": name, "source": source})
     if new_nodes.keys() - old_nodes.keys():
         raise AssertionError("Unexpected new physical nodes")
     expected = Counter()
@@ -354,6 +366,11 @@ def compare(baseline, current):
                 length_violations.append({"before": old, "after": new})
             else:
                 remounted.append(mount)
+        elif old["section"] in {"triangles", "quads"}:
+            # 2026-10-25: stage2.lua/processTriangles hands obj:setTriangle node
+            # ids with aero, pressure and collision settings; a triangle has no
+            # rest shape to keep. Its row identity is still checked above.
+            continue
         elif sorted(old["distances"]) != sorted(new["distances"]):
             if len(old["distances"]) != len(new["distances"]) or any(abs(a - b) > max(1e-8, min(0.001, a * 0.002))
                                                                    for a, b in zip(sorted(old["distances"]), sorted(new["distances"]))):
@@ -373,6 +390,7 @@ def compare(baseline, current):
         "movedNodes": sorted(moved),
         "addedNodes": sorted(new_nodes.keys() - old_nodes.keys()),
         "removedNodes": sorted(old_nodes.keys() - new_nodes.keys()),
+        "supersededRiderFrames": sorted(rider_frames, key=lambda item: item["node"]),
         "changedPlacementMatrices": sorted(changed_placements),
         "newUnresolvedNodeReferences": [list(key) + [count] for key, count in sorted((new_refs - old_refs).items())],
         "constraintLengthViolations": length_violations,

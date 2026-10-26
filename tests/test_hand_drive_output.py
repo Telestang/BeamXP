@@ -1005,9 +1005,11 @@ class EquivalentPartsKeepSwapMeshOutputTests(unittest.TestCase):
         car = part("car", "main", "Car", (("mirror_L", "mirror_L_full"), ("mirror_R", "mirror_R_full")))
 
         def variant(side: str, part_id: str, name: str) -> str:
-            return self._mirror(side).replace(f'"mirror_{side}": {{', f'"{part_id}": {{', 1).replace(
+            body = self._mirror(side).replace(f'"mirror_{side}": {{', f'"{part_id}": {{', 1).replace(
                 f'"Mirror {side}"', f'"{name}"'
             )
+            damage = "banana" if side == "L" else "orange"
+            return body[:-1] + f', "beams": [["id1:","id2:"], ["a","b",{{"breakGroup":"{damage}"}}]] }}'
         selected = {
             "parts": {"car", "mirror_L_basic", "mirror_R_full"},
             "main_part": "car",
@@ -1092,6 +1094,13 @@ class EquivalentPartsKeepSwapMeshOutputTests(unittest.TestCase):
         relocated_body = generated_jbeam.split(f'"{relocated}"', 1)[1].split('"slotType"', 2)[1]
         self.assertIn('["mirror_R_xp_rhd"', relocated_body)
         self.assertNotIn('["mirror_L_xp_rhd"', relocated_body)
+        # 2026-10-25: Both L variants use the same breakGroup. The relocated
+        # basic mirror must not share it with the full L mirror fitted beside it.
+        document = core.parse_beamng_json(generated_jbeam, label="relocated mirrors")
+        left_group = document["mirror_L_full_xp_rhd"]["beams"][1][2]["breakGroup"]
+        right_group = document[relocated]["beams"][1][2]["breakGroup"]
+        self.assertEqual(left_group, "banana")
+        self.assertNotEqual(right_group, left_group)
 
 
 class GeneratedJbeamIsLoadableTests(unittest.TestCase):

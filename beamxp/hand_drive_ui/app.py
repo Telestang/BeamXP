@@ -139,6 +139,7 @@ class HandDriveToolApp(
         self.texture_quality_var = tk.StringVar(value="")
         self.rear_window_sticker_var = tk.BooleanVar(value=False)
         self.fix_jbeam_structures_var = tk.BooleanVar(value=False)
+        self.structure_tolerance_var = tk.StringVar(value="0")
         self.texture_quality_to_tier: dict[str, str] = {}
         self.preview_output_var = tk.StringVar(value="")
         self.derived_output_var = tk.StringVar(value="")

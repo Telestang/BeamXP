@@ -364,6 +364,10 @@ class SceneData:
     # Group names of the drawn trigger boxes, so the app can tell a box
     # apart from a mesh when one is clicked.
     trigger_names: list[str] = field(default_factory=list)
+    # 2026-10-25: instance groups kept out of their mesh's group (relocated
+    # Equivalent Parts clones); drawn whenever that mesh is, never selected
+    # with it.
+    detached: set[str] = field(default_factory=set)
 
     @property
     def triangle_count(self) -> int:
@@ -444,6 +448,7 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
             mesh_counts[mesh_name] = mesh_counts.get(mesh_name, 0) + 1
     mesh_ordinals: dict[str, int] = {}
     pick_names: list[str] = []
+    detached: set[str] = set()
     alias_to_mesh: dict[str, str] = {}
     pick_to_row: dict[str, str] = {}
     pick_to_parent: dict[str, str] = {}
@@ -507,14 +512,25 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
             if instance_ref and mesh_counts.get(mesh_name, 0) > 1
             else f"{mesh_name}@@{ordinal}" if mesh_counts.get(mesh_name, 0) > 1 else mesh_name
         )
-        modes.setdefault(mesh_name, mode)
+        # 2026-10-25: a relocated clone can share its source mesh with another
+        # placement. Keep it out of that mesh's group; a supplied row_mesh
+        # identifies the Swap Mesh row controlling this placement instead.
+        relocated = bool(inst.get("relocated"))
+        if not relocated:
+            modes.setdefault(mesh_name, mode)
         modes.setdefault(instance_name, mode)
         alias_to_mesh.setdefault(mesh_name, mesh_name)
         alias_to_mesh[instance_name] = mesh_name
         row_mesh = str(inst.get("row_mesh") or "")
         if row_mesh:
-            pick_to_row[mesh_name] = row_mesh
+            # 2026-10-25: a relocation can share its source mesh with another
+            # part while answering to the opposite Swap Mesh row. Its mapping
+            # must not redirect the other part's base mesh selection.
+            if not relocated:
+                pick_to_row[mesh_name] = row_mesh
             pick_to_row[instance_name] = row_mesh
+            if relocated:
+                alias_to_mesh[instance_name] = row_mesh
         row_parent_mesh = str(inst.get("row_parent_mesh") or "")
         if row_parent_mesh:
             pick_to_parent[mesh_name] = row_parent_mesh
@@ -552,6 +568,16 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
             center_x = float((stock_points[:, 0].min() + stock_points[:, 0].max()) * 0.5)
             delta = np.array([-2.0 * center_x, 0.0, 0.0], dtype=np.float64)
             draw_entries = [(conv + delta, stock, triangles) for conv, stock, triangles in draw_entries]
+        # 2026-10-25: an instance only one view has (an Equivalent Parts part
+        # the stock tree lacks, or the stock part a relocation replaces)
+        # collapses to a point in the other: zero-area triangles draw nothing.
+        view = str(inst.get("view") or "")
+        if view in ("converted", "stock"):
+            draw_entries = [
+                (conv, np.repeat(conv[:1], len(conv), axis=0), triangles) if view == "converted"
+                else (np.repeat(stock[:1], len(stock), axis=0), stock, triangles)
+                for conv, stock, triangles in draw_entries
+            ]
         for conv, stock, triangles in draw_entries:
             verts_conv.append(conv.astype(np.float32))
             verts_stock.append(stock.astype(np.float32))
@@ -564,8 +590,15 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
             skipped.append(mesh_name)
             continue
         span = (inst_tri_start, tri_base, inst_vert_start, vert_base)
-        groups.setdefault(mesh_name, []).append(span)
-        if instance_name != mesh_name:
+        if not relocated:
+            groups.setdefault(mesh_name, []).append(span)
+        elif row_mesh:
+            groups.setdefault(row_mesh, []).append(span)
+        else:
+            detached.add(instance_name)
+        # 2026-10-25: A lone relocation keeps the base mesh's pick identity,
+        # but still needs a span when no controlling Swap Mesh row exists.
+        if instance_name != mesh_name or (relocated and not row_mesh):
             groups.setdefault(instance_name, []).append(span)
         pick_names.append(instance_name)
 
@@ -634,6 +667,7 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
         pick_to_parent=pick_to_parent,
         pick_names=pick_names,
         trigger_names=trigger_names,
+        detached=detached,
     )
 
 
@@ -770,6 +804,9 @@ def visible_group_names(
     invisible however far you zoom in.
     """
     names = set(mesh_names or ())
+    # 2026-10-25: a detached instance (a relocated clone) is in no row's group,
+    # so it is shown whenever the mesh it renders is.
+    names.update(name for name in scene.detached if scene.alias_to_mesh.get(name) in names)
     if triggers_visible:
         names.update(scene.trigger_names)
     return names

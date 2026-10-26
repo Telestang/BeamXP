@@ -91,12 +91,13 @@ def context_for(documents, *, inherited=None):
     return context, selected
 
 
-def planned(documents, *, modes=None, magnitudes=None, inherited=None, excluded_parts=()):
+def planned(documents, *, modes=None, magnitudes=None, inherited=None, excluded_parts=(), symmetry_tolerance=0.0,
+            swap_sources=None):
     context, selected = context_for(documents, inherited=inherited)
     plan = jbeam_structures.plan_jbeam_structures(
         core, context, "config", selected,
         {"net_mesh": core.MODE_MIRROR} if modes is None else modes,
-        magnitudes or {}, core.HAND_RHD, excluded_parts,
+        magnitudes or {}, core.HAND_RHD, excluded_parts, symmetry_tolerance, swap_sources,
     )
     return plan, context
 
@@ -135,7 +136,16 @@ def test_reflected_window_net_reconnects_and_preserves_physical_properties():
 def test_shared_binding_requires_every_mesh_to_agree(other_mode):
     documents = window_net()
     documents["net"]["flexbodies"].append(["other_mesh", ["net"]])
-    plan, context = planned(documents, modes={"net_mesh": core.MODE_MIRROR, "other_mesh": other_mode})
+    # 2026-10-25: a real Move distance; a Move of 0 maps the net onto itself
+    # and is honestly existing support for that mesh.
+    plan, context = planned(documents, modes={"net_mesh": core.MODE_MIRROR, "other_mesh": other_mode},
+                            magnitudes={"other_mesh": 0.3})
+    if other_mode == core.MODE_TRANSLATE:
+        # 2026-10-25: a reflection now outranks a translation on shared nodes
+        # (Ashley's ruling for the Percheron dash cage); the Move mesh rides.
+        assert set(plan.positions) == {"n1", "n2", "n3", "n4"}
+        assert jbeam_structures.RIDES_ON_MOVED_REASON in reasons(plan)
+        return
     assert not plan.positions
     assert not plan.edits
     assert "shared" in reasons(plan)
@@ -310,7 +320,7 @@ def test_small_asymmetric_mount_is_reattached_with_explicit_rest_length_evidence
     assert evidence["mountingBeams"][0]["afterLength"] == pytest.approx((0.08 ** 2 + 0.1 ** 2) ** 0.5)
 
 
-@pytest.mark.parametrize("problem", ["connectivity", "hydro", "bounded", "too_far"])
+@pytest.mark.parametrize("problem", ["connectivity", "hydro", "bounded", "support_extent", "too_far"])
 def test_approximate_mounts_do_not_relax_mechanism_or_connectivity_checks(problem):
     documents = asymmetric_mounts()
     if problem == "connectivity":
@@ -318,11 +328,26 @@ def test_approximate_mounts_do_not_relax_mechanism_or_connectivity_checks(proble
     elif problem == "hydro":
         documents["net"]["hydros"] = [BEAM_HEADER, ["n1", "a", {"inputSource": "latch"}]]
     elif problem == "bounded":
-        documents["net"]["beams"][2].append({"beamType": "|SUPPORT"})
+        # 2026-10-25: was |SUPPORT, which now remounts (see the test below).
+        documents["net"]["beams"][2].append({"beamType": "|BOUNDED"})
+    elif problem == "support_extent":
+        documents["net"]["beams"][2].append({"beamType": "|SUPPORT", "beamLongExtent": 0.1})
     else:
         documents["frame"]["nodes"][3][2] = 0.21
     plan, _ = planned(documents)
     assert not plan.edits
+
+
+def test_a_support_beam_remounts_like_an_ordinary_spring():
+    # 2026-10-25: stage2.lua sets |SUPPORT as anisotropic with no expansion
+    # stiffness; its beamLongBound is a ratio of the new rest length. The
+    # Percheron blind-spot mirror braces onto the cab's off-mirror c21rr.
+    documents = asymmetric_mounts()
+    documents["net"]["beams"][2].append({"beamType": "|SUPPORT", "beamLongBound": 4})
+    plan, context = planned(documents)
+    assert rewritten(plan, context)["beams"][2][:2] == ["n1", "a_target"]
+    evidence = next(d["attachments"] for d in plan.decisions if d["status"] == "fixed")
+    assert evidence["changedMountingRows"] == [["net", "beams", 2]]
 
 
 def test_window_net_reattaches_to_opposite_articulated_door_and_follows_its_swing():
@@ -387,9 +412,10 @@ def test_disabled_actuator_does_not_make_a_passive_candidate_unsupported():
     assert set(plan.positions) == {"n1", "n2", "n3", "n4"}
 
 
-def test_single_axis_lever_sound_follows_its_moved_node():
+@pytest.mark.parametrize("controller", ["propAnimation/singleAxisLever", "propAnimation/hPattern"])
+def test_shifter_sound_follows_its_moved_node(controller):
     documents = window_net()
-    documents["net"]["controller"] = [["fileName"], ["propAnimation/singleAxisLever", {"name": "selector"}]]
+    documents["net"]["controller"] = [["fileName"], [controller, {"name": "selector"}]]
     documents["net"]["selector"] = {"shiftSoundNode:": ["n1"], "gearCoordinates": [["gearIndex", "value"], [1, 1]]}
     plan, context = planned(documents)
     assert set(plan.positions) == {"n1", "n2", "n3", "n4"}
@@ -435,7 +461,9 @@ def test_candidates_cannot_use_another_moving_candidate_as_a_fixed_anchor():
 def test_already_relocated_parts_are_not_transformed_twice():
     plan, _ = planned(window_net(), excluded_parts={"net"})
     assert not plan.edits
-    assert "ownership" in reasons(plan)
+    # 2026-10-25: was the ownership refusal; an excluded part's mesh is now
+    # recorded as converted by its own path rather than as visual-only.
+    assert [(d["meshes"], d["status"]) for d in plan.decisions] == [(["net_mesh"], "separate")]
 
 
 def test_header_node_links_override_colliding_inline_options():
@@ -523,3 +551,154 @@ def test_unresolved_node_in_a_shared_group_cannot_be_silently_omitted():
     documents["net"]["nodes"].append(["unresolved", "$missing", 0.2, 0.2])
     plan, _ = planned(documents)
     assert not plan.edits
+
+
+def test_a_reflection_outranks_a_translation_riding_on_the_same_cage():
+    # 2026-10-25: the Percheron dash cage carries the dashboard (Mirror) and
+    # the gauges (Move) on one group; the cage follows the reflection.
+    documents = window_net()
+    documents["gauges"] = {"slotType": "gauges", "flexbodies": [["mesh", "[group]:"], ["gauge_mesh", ["net"]]]}
+    plan, _ = planned(documents, modes={"net_mesh": core.MODE_MIRROR, "gauge_mesh": core.MODE_TRANSLATE},
+                      magnitudes={"gauge_mesh": 1.5})
+    assert plan.positions["n1"] == (-1, 0.1, 0.1)
+    [gauge] = [d for d in plan.decisions if d["meshes"] == ["gauge_mesh"]]
+    assert gauge["status"] == "visual-only"
+    assert gauge["reason"] == jbeam_structures.RIDES_ON_MOVED_REASON
+
+
+def test_an_untouched_consumer_still_holds_a_reflected_cage():
+    documents = window_net()
+    documents["trim"] = {"slotType": "trim", "flexbodies": [["mesh", "[group]:"], ["trim_mesh", ["net"]]]}
+    plan, _ = planned(documents, modes={"net_mesh": core.MODE_MIRROR})
+    assert not plan.positions
+    assert jbeam_structures.SHARED_BINDING_REASON in reasons(plan)
+
+
+def test_a_translated_structure_in_the_same_part_is_reflected_with_it():
+    # 2026-10-25: the Percheron dashboard part also owns the steering column
+    # (Move, from the wheel), beamed to its cage; both are reflected together.
+    documents = window_net()
+    net = documents["net"]
+    net["nodes"].extend([{"group": "column"}, ["k1", 1, 0.2, 0.5], ["k2", 1, 0.25, 0.5], ["k3", 1, 0.2, 0.6]])
+    net["beams"].extend([["k1", "n3"], ["k2", "n3"], ["k3", "n4"], ["k1", "k2"], ["k2", "k3"]])
+    net["flexbodies"].append(["wheel_mesh", ["column"]])
+    plan, _ = planned(documents, modes={"net_mesh": core.MODE_MIRROR, "wheel_mesh": core.MODE_TRANSLATE},
+                      magnitudes={"wheel_mesh": 2.0})
+    assert plan.positions["k2"] == (-1, 0.25, 0.5)
+    [decision] = [d for d in plan.decisions if d["status"] == "fixed"]
+    assert set(decision["meshes"]) == {"net_mesh", "wheel_mesh"}
+
+
+@pytest.mark.parametrize("move,tolerance,status", [(0.3, 0.0, "visual-only"), (1.98, 0.03, "existing")])
+def test_a_merged_move_mesh_must_validate_its_support(monkeypatch, move, tolerance, status):
+    documents = window_net()
+    net = documents["net"]
+    points = [(1, 0.2, 0.5), (1, 0.25, 0.5), (1, 0.2, 0.6)]
+    net["nodes"].extend([{"group": "column"}, *[[f"k{i}", *point] for i, point in enumerate(points)]])
+    net["beams"].extend([["k0", "n3"], ["k1", "n3"], ["k2", "n4"], ["k0", "k1"], ["k1", "k2"]])
+    net["flexbodies"].append(["wheel_mesh", ["column"]])
+    measured = []
+
+    def cloud(context, mesh, placement, max_points=350):
+        measured.append(mesh)
+        return points if mesh == "wheel_mesh" else None
+
+    monkeypatch.setattr(core, "vertex_cloud_for_resolved_placement", cloud)
+    plan, _ = planned(documents, modes={"net_mesh": core.MODE_MIRROR, "wheel_mesh": core.MODE_TRANSLATE},
+                      magnitudes={"wheel_mesh": move}, symmetry_tolerance=tolerance)
+    assert plan.positions["k1"] == (-1, 0.25, 0.5)
+    assert "wheel_mesh" in measured
+    [wheel] = [decision for decision in plan.decisions if "wheel_mesh" in decision["meshes"]]
+    assert wheel["status"] == status
+    if status == "visual-only":
+        assert wheel["reason"] == jbeam_structures.RIDES_ON_MOVED_REASON
+    else:
+        assert wheel["supportChange"] == pytest.approx(0.02)
+
+
+def test_a_collision_triangle_across_near_mirror_mounts_does_not_block():
+    # 2026-10-25: stage2.lua/processTriangles stores no rest shape. The
+    # Percheron cab's c21ll/c21rr sit 30.9 mm off mirror under the dash cage.
+    documents = window_net()
+    frame = documents["frame"]
+    frame["nodes"][7] = ["c_target", -1, 0.52, 0]
+    frame["beams"] = [BEAM_HEADER, ["a", "c"], ["b", "c"], ["a_target", "c_target"], ["b_target", "c_target"]]
+    documents["net"]["triangles"].append(["n1", "a", "c"])
+    plan, _ = planned(documents)
+    assert plan.positions["n1"] == (-1, 0.1, 0.1)
+    [decision] = [d for d in plan.decisions if d["status"] == "fixed"]
+    anchors = {a["source"]: a for a in decision["attachments"]["anchors"]}
+    assert anchors["c"]["target"] == "c_target"
+    assert anchors["c"]["error"] == pytest.approx(0.02)
+
+
+def rider_net(z=(-1, 0.3, 0.12)):
+    # 2026-10-25: a Move mesh ("gauge") on a group that mixes the reflected
+    # net with an untouched frame node; the net alone moves with its art.
+    documents = window_net()
+    documents["net"]["nodes"][1]["group"] = ["net", "wide"]
+    documents["frame"]["nodes"].extend([{"group": ["frame", "wide"]}, ["z", *z]])
+    documents["gauges"] = {"slotType": "gauges", "flexbodies": [["mesh", "[group]:"], ["gauge_mesh", ["wide"]]]}
+    return documents
+
+
+GAUGE_ART = [(1, 0.12, 0.1), (1, 0.3, 0.12), (1, 0.28, 0.3), (1, 0.1, 0.28)]
+
+
+def planned_rider(monkeypatch, documents, art=GAUGE_ART, move=2.0, **options):
+    monkeypatch.setattr(core, "vertex_cloud_for_resolved_placement",
+                        lambda context, mesh, placement, max_points=350: art if mesh == "gauge_mesh" else None)
+    return planned(documents, modes={"net_mesh": core.MODE_MIRROR, "gauge_mesh": core.MODE_TRANSLATE},
+                   magnitudes={"gauge_mesh": move}, **options)
+
+
+def test_a_rider_rebinds_onto_the_group_that_moved_with_its_art(monkeypatch):
+    plan, context = planned_rider(monkeypatch, rider_net())
+    [gauge] = [d for d in plan.decisions if d["meshes"] == ["gauge_mesh"]]
+    assert gauge["status"] == "rebound"
+    assert gauge["sourceGroups"] == ["wide"] and gauge["targetGroups"] == ["net"]
+    assert "supportChange" not in gauge
+    assert rewritten(plan, context, "gauges")["flexbodies"][1][1] == ["net"]
+
+
+def test_a_rider_whose_own_group_moved_with_it_is_existing(monkeypatch):
+    # The untouched node is never the nearest one, before or after.
+    plan, _ = planned_rider(monkeypatch, rider_net(z=(1, 3, 3)))
+    [gauge] = [d for d in plan.decisions if d["meshes"] == ["gauge_mesh"]]
+    assert gauge["status"] == "existing"
+    assert ("gauges", "flexbodies", 1) not in plan.edits
+
+
+def test_a_rider_off_its_new_support_needs_the_tolerance(monkeypatch):
+    # A 2.02 m Move lands the art 20 mm past the mirrored net: 8.3 mm of
+    # support change on the net, 20 mm on its current group.
+    documents = rider_net(z=(-1.02, 0.3, 0.12))
+    plan, _ = planned_rider(monkeypatch, documents, move=2.02)
+    [gauge] = [d for d in plan.decisions if d["meshes"] == ["gauge_mesh"]]
+    assert gauge["status"] == "visual-only"
+    assert gauge["reason"] == jbeam_structures.RIDES_ON_MOVED_REASON
+
+    plan, _ = planned_rider(monkeypatch, documents, move=2.02, symmetry_tolerance=0.015)
+    [gauge] = [d for d in plan.decisions if d["meshes"] == ["gauge_mesh"]]
+    assert gauge["status"] == "rebound" and gauge["targetGroups"] == ["net"]
+    assert gauge["supportChange"] == pytest.approx(0.0083, abs=1e-4)
+
+
+def test_a_rider_is_not_rebound_onto_support_much_further_from_its_art(monkeypatch):
+    documents = rider_net()
+    documents["net"]["nodes"] = [NODE_HEADER, {"group": ["net", "wide"], "nodeWeight": 0.1, "selfCollision": False},
+                                 ["n1", 1, 0.1, 0.1], ["n2", 1, 0.3, 0.1], ["n3", 1, 0.3, 0.3], ["n4", 1, 0.1, 0.3]]
+    # The far-side node is the gauge's nearest support before conversion;
+    # the net sits well over 110% as far away.
+    documents["frame"]["nodes"][-1] = ["z", 1, 0.2, 0.2]
+    plan, _ = planned_rider(monkeypatch, documents, art=[(1, 0.2, 0.21)])
+    [gauge] = [d for d in plan.decisions if d["meshes"] == ["gauge_mesh"]]
+    assert gauge["status"] == "visual-only"
+
+
+def test_a_rider_inside_the_tolerance_still_takes_a_better_fitting_group(monkeypatch):
+    # 2026-10-25: the Percheron shift base fits its dash group within 50 mm
+    # (22.7 mm) but its console moved with it exactly.
+    plan, _ = planned_rider(monkeypatch, rider_net(), symmetry_tolerance=0.05)
+    [gauge] = [d for d in plan.decisions if d["meshes"] == ["gauge_mesh"]]
+    assert gauge["status"] == "rebound" and gauge["targetGroups"] == ["net"]

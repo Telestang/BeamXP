@@ -102,7 +102,22 @@ def conditional_counterpart(identity, documents, uses):
                 else:
                     variants = [value[index] for value in entries]
                     for branch, (_, header, values, effective) in enumerate(variants):
-                        output.append(_conditional_row(header, values, effective, gate, branch))
+                        if len(values) < len(header):
+                            # 2026-10-25: tableSchema.lua/processJbeamTableRow
+                            # accepts short rows, preserving omitted columns
+                            # from persistent options. An inline gate would
+                            # occupy a header cell, so scope a modifier around
+                            # the unchanged row instead. Aligned branches have
+                            # identical persistent modifiers; restore disable
+                            # immediately so this gate cannot leak to later rows.
+                            disabled = _disabled_expression(effective.get("disable"))
+                            output.extend([
+                                {"disable": f"$=({gate} ~= {branch}) or {disabled}"},
+                                copy.deepcopy(values),
+                                {"disable": copy.deepcopy(effective.get("disable", False))},
+                            ])
+                        else:
+                            output.append(_conditional_row(header, values, effective, gate, branch))
         else:
             for branch, entries in enumerate(rows):
                 for _, header, values, effective in entries:

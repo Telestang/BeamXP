@@ -171,3 +171,6 @@ class BuildResult:
     plate_summary: dict[str, object] = field(default_factory=dict)
     installed_plates_zip: Path | None = None
     texture_correction: dict[str, object] = field(default_factory=dict)
+    # 2026-10-25: summary of structure_fixes_concerns.txt when the JBeam
+    # structure pass ran: its path and how many concerns of each kind.
+    structure_concerns: dict[str, object] = field(default_factory=dict)

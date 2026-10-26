@@ -1073,6 +1073,14 @@ class PartsWorkflowMixin:
                         visible_ids.add(str(preview_mesh))
             visible_ids |= set(getattr(scene, "extra", ()) or ()) & selected_meshes
             current_mesh_ids = {self._part_row_mesh_id(row_id) for row_id in self.current_part_ids}
+            # 2026-10-25: mapped preview instances belong to their table row
+            # for dimming as well as visibility and picking. A converted-only
+            # wide mirror otherwise dims despite its controlling row being shown.
+            if isinstance(pick_to_row, dict):
+                current_mesh_ids.update(
+                    str(preview_mesh) for preview_mesh, row_mesh in pick_to_row.items()
+                    if str(row_mesh) in current_mesh_ids
+                )
             # 2026-09-06: Missing rows only mean "filtered out" after the current
             # table has arrived. A scene can finish first during a vehicle load.
             table_ready = (

@@ -622,11 +622,32 @@ def _reflected_mirror_plane(
     )
 
 
+# 2026-10-25: ui-vue/src/modules/vehicleConfig/views/Mirrors.vue shows a
+# mirrors row's icon and label as written and places it by UiColumn (falling
+# back to the mesh name's _L/_R). The game's icon set and position labels come
+# in left/right pairs (mirrorLeftBig/mirrorRightBig, position.topleft/
+# position.topright), so a row that crosses the car swaps them.
+MIRROR_ROW_SIDE_FIELDS = (("icon", "Left", "Right"), ("label", "left", "right"), ("UiColumn", "left", "right"))
+
+
+def _swap_mirror_row_side(content: str) -> str:
+    for key, left, right in MIRROR_ROW_SIDE_FIELDS:
+        content = re.sub(
+            rf'("{key}"\s*:\s*")([^"]*)(")',
+            lambda match, left=left, right=right: (
+                match.group(1) + swap_token_pair(match.group(2), left, right) + match.group(3)
+            ),
+            content,
+        )
+    return content
+
+
 def rewrite_mirror_rows(
     array_text: str,
     mesh_map: dict[str, str],
     mirror_plane_sources: dict[str, str],
     node_positions: dict[str, tuple[float, float, float]] | None = None,
+    crossing: bool = False,
 ) -> str:
     """Carry a part's ``mirrors`` rows onto its converted meshes.
 
@@ -645,6 +666,11 @@ def rewrite_mirror_rows(
     reflects. A swapped mount inherits the opposite row, measured from its own
     reference node (2026-10-22: every Swap Mesh; Replace Source only where the
     mounts are asymmetric).
+
+    2026-10-25: ``crossing`` is a part relocated to the opposite slot, whose
+    node ids the relocation renames to their mirror twins (links.lua resolves
+    the row's ``idRef:``/``id1:``/``id2:`` like any other node link). Its plane
+    is measured from that mirrored reference, and its UI side swaps.
     """
     node_positions = node_positions or {}
     out_lines: list[str] = []
@@ -662,10 +688,13 @@ def rewrite_mirror_rows(
             if source_row is not None:
                 reference = mirror_row_node_ids(source_row)
                 target_reference = mirror_row_node_ids(content)
+                target_position = node_positions.get(target_reference[0]) if target_reference else None
+                if crossing and target_position is not None:
+                    target_position = (-target_position[0], target_position[1], target_position[2])
                 offset, rotation, normal = _reflected_mirror_plane(
                     source_row,
                     node_positions.get(reference[0]) if reference else None,
-                    node_positions.get(target_reference[0]) if target_reference else None,
+                    target_position,
                 )
                 if offset is not None:
                     key = (
@@ -681,6 +710,8 @@ def rewrite_mirror_rows(
                     )
                 if normal is not None:
                     content = replace_or_append_inline_vector(content, "normal", normal)
+            if crossing:
+                content = _swap_mirror_row_side(content)
             new_mesh = mesh_map.get(mesh)
             if new_mesh and new_mesh != mesh:
                 content = MIRROR_ROW_MESH_RE.sub(
@@ -949,6 +980,43 @@ def relocated_reference(value: str, mirror_map: dict[str, str], known: set[str])
     return value
 
 
+def _is_node_link(key: object) -> bool:
+    """Whether a table header cell is a node link, as the game reads one.
+
+    2026-10-25: links.lua/prepareLinksDestructive treats a cell key of the form
+    ``name:section`` as a link into that section (``nodes`` when empty), unless
+    the name is bracketed like a flexbody's ``[group]:``.
+    """
+    if not isinstance(key, str):
+        return False
+    parts = key.split(":")
+    return len(parts) == 2 and not re.search(r"\[.*\]", parts[0]) and parts[1] in ("", "nodes")
+
+
+def _node_link_sections(part_body: str) -> tuple[str, ...]:
+    """Every section of a part whose rows link to nodes.
+
+    2026-10-25: links.lua resolves node links in every section, not a fixed
+    list. A relocated Percheron mirror kept its ``mirrors`` row on the left
+    mirror's ``mi11l`` because that section was not in the list, so its view
+    plane hung off the other door.
+    """
+    sections = set(_NODE_REFERENCE_ARRAYS)
+    try:
+        decoded = sjson.decode(part_body)
+    except (ValueError, TypeError):
+        return tuple(sorted(sections))
+    bodies = decoded.values() if isinstance(decoded, dict) else ()
+    for body in bodies:
+        if not isinstance(body, dict):
+            continue
+        for section, table in body.items():
+            if (section != "nodes" and isinstance(table, list) and table and isinstance(table[0], list)
+                    and any(_is_node_link(cell) for cell in table[0])):
+                sections.add(section)
+    return tuple(sorted(sections))
+
+
 def mirror_quoted_references(
     array_text: str,
     mirror_map: dict[str, str],
@@ -1121,7 +1189,7 @@ def relocate_part_for_slot(
             text, node_mirror_map, known_nodes, group_map, known_groups
         ),
     )
-    for key in _NODE_REFERENCE_ARRAYS:
+    for key in _node_link_sections(out):
         out = transform_helpers.replace_array_region(
             out,
             key,
@@ -3785,6 +3853,7 @@ def clone_part_for_target(
     light_pattern_slot_types: frozenset[str] = frozenset(),
     beam_options: dict[tuple[str, str], str] | None = None,
     physical_nodes: Iterable[str] = (),
+    mirror_rows_crossing: bool = False,
 ) -> str:
     new_part_id = new_part_id or generated_part_name(source_part_id, target_hand)
     out = transform_helpers.replace_first(part_body, f'"{source_part_id}"', f'"{new_part_id}"')
@@ -3822,7 +3891,7 @@ def clone_part_for_target(
         out,
         "mirrors",
         lambda text: rewrite_mirror_rows(
-            text, mesh_map, mirror_plane_sources or {}, node_positions
+            text, mesh_map, mirror_plane_sources or {}, node_positions, mirror_rows_crossing
         ),
     )
     if beam_options:

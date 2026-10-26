@@ -64,6 +64,82 @@ class MeshPreviewSceneTests(unittest.TestCase):
             ["racingseat_base@@/seat_FL/", "racingseat_base@@/seat_FR/"],
         )
 
+    def test_a_relocated_clone_is_not_selected_with_the_row_it_shares_a_mesh_with(self) -> None:
+        # 2026-10-25: the Percheron 8x8 draws two mirror_L instances, the
+        # Equivalent Parts left mirror and the relocated left basic one on the
+        # right. Selecting the mirror_L row highlighted both.
+        geometry = mesh_preview.DaeGeometry(
+            geoms={"geom": (np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32),
+                            np.array([[0, 1, 2]], dtype=np.int32))},
+            nodes={"mirror_node": [(np.eye(4), "geom")]},
+            node_matrices={"mirror_node": np.eye(4)},
+        )
+        instance = {"dae": 0, "node": "mirror_node", "mesh": "mirror_L", "kind": "flex",
+                    "matrix": np.eye(4).reshape(-1).tolist()}
+        payload = {"dae_files": [{"path": "dummy.dae"}], "instances": [
+            {**instance, "instance_ref": "mirror_L@@/door_L/mirror_L/", "mode": core.MODE_MIRROR_STRUCTURAL},
+            {**instance, "instance_ref": "mirror_L@@relocated:/door_L/mirror_L/", "mode": "equivalent",
+             "relocated": True},
+        ]}
+        with patch.object(mesh_preview, "load_dae_geometry", return_value=geometry):
+            scene = mesh_preview.build_scene(payload, Path("cache"))
+
+        self.assertEqual(scene.groups["mirror_L"], scene.groups["mirror_L@@/door_L/mirror_L/"])
+        self.assertIn("mirror_L@@relocated:/door_L/mirror_L/", scene.groups)
+        self.assertEqual(scene.modes["mirror_L"], core.MODE_MIRROR_STRUCTURAL)
+        # Left out of the row's selection, but still drawn when the row is shown.
+        self.assertIn("mirror_L@@relocated:/door_L/mirror_L/", mesh_preview.visible_group_names(scene, {"mirror_L"}))
+        self.assertNotIn("mirror_L@@relocated:/door_L/mirror_L/", mesh_preview.visible_group_names(scene, {"door"}))
+
+        # 2026-10-25: when the exporter uses mirror_R's Swap Mesh output,
+        # this placement is selectable through R, independently of L.
+        payload["instances"][1].update(row_mesh="mirror_R", mode=core.MODE_MIRROR_STRUCTURAL)
+        with patch.object(mesh_preview, "load_dae_geometry", return_value=geometry):
+            scene = mesh_preview.build_scene(payload, Path("cache"))
+        name = "mirror_L@@relocated:/door_L/mirror_L/"
+        self.assertEqual(scene.pick_to_row[name], "mirror_R")
+        self.assertNotIn("mirror_L", scene.pick_to_row)
+        self.assertEqual(scene.groups["mirror_R"], scene.groups[name])
+        self.assertEqual(scene.groups["mirror_L"], scene.groups["mirror_L@@/door_L/mirror_L/"])
+        self.assertNotIn(name, scene.detached)
+        self.assertEqual(scene.modes[name], core.MODE_MIRROR_STRUCTURAL)
+
+        # 2026-10-25: A lone relocation without a Swap Mesh row still needs
+        # a drawable and pickable group, including payloads without an alias.
+        for instance_ref in ("seat@@relocated:/seat_L/", ""):
+            payload["instances"] = [{**instance, "mesh": "seat", "instance_ref": instance_ref,
+                                     "mode": "equivalent", "relocated": True}]
+            with patch.object(mesh_preview, "load_dae_geometry", return_value=geometry):
+                scene = mesh_preview.build_scene(payload, Path("cache"))
+            [name] = scene.pick_names
+            self.assertEqual(name, "seat")
+            self.assertEqual(len(scene.groups[name]), 1)
+            self.assertIn(name, mesh_preview.visible_group_names(scene, {"seat"}))
+
+
+class OneViewInstanceTests(unittest.TestCase):
+    def test_an_instance_for_one_view_draws_nothing_in_the_other(self) -> None:
+        # 2026-10-25: Original layout is the stock tree, the converted view the
+        # build; a part only one of them holds collapses in the other.
+        geometry = mesh_preview.DaeGeometry(
+            geoms={"geom": (np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32),
+                            np.array([[0, 1, 2]], dtype=np.int32))},
+            nodes={"node": [(np.eye(4), "geom")]},
+            node_matrices={"node": np.eye(4)},
+        )
+        base = {"dae": 0, "node": "node", "kind": "flex", "mode": "skip", "matrix": np.eye(4).reshape(-1).tolist()}
+        payload = {"dae_files": [{"path": "dummy.dae"}], "instances": [
+            {**base, "mesh": "placed", "view": "converted"},
+            {**base, "mesh": "replaced", "view": "stock"},
+        ]}
+        with patch.object(mesh_preview, "load_dae_geometry", return_value=geometry):
+            scene = mesh_preview.build_scene(payload, Path("cache"))
+        placed, replaced = (scene.groups[name][0] for name in ("placed", "replaced"))
+        self.assertEqual(np.ptp(scene.verts_stock[placed[2]:placed[3]], axis=0).max(), 0.0)
+        self.assertGreater(np.ptp(scene.verts_converted[placed[2]:placed[3]], axis=0).max(), 0.0)
+        self.assertEqual(np.ptp(scene.verts_converted[replaced[2]:replaced[3]], axis=0).max(), 0.0)
+        self.assertGreater(np.ptp(scene.verts_stock[replaced[2]:replaced[3]], axis=0).max(), 0.0)
+
 
 class TriggerBoxSceneTests(unittest.TestCase):
     """Trigger shapes are drawn geometry, not loaded geometry.

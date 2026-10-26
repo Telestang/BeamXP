@@ -7,6 +7,7 @@ Original source lines 3209-3520. Import the public orchestration module
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from beamxp.core.constants import (
     ACTION_OPPOSITE,
@@ -491,6 +492,20 @@ def texture_quality_setting(conversion: dict[str, object]) -> str:
     return normalized_texture_quality(conversion.get("textureQuality"))
 
 
+def normalized_symmetry_tolerance_mm(value: object) -> float:
+    """A saved existing-support tolerance in millimetres; 0 means exact.
+
+    2026-10-25: the JBeam structure pass accepts an existing symmetric node
+    group as support for a reflected mesh only when every bound node has a
+    mirror image. Cabs are not authored perfectly symmetric (the Percheron's
+    c21ll/c21rr sit 28 mm off), so the user chooses how far is still a mirror.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    value = float(value)
+    return value if math.isfinite(value) and value > 0.0 else 0.0
+
+
 def base_conversion_config(context: VehicleContext) -> dict[str, object]:
     return {
         "toolVersion": TOOL_VERSION,
@@ -504,6 +519,7 @@ def base_conversion_config(context: VehicleContext) -> dict[str, object]:
         "textureQuality": DEFAULT_BC7_QUALITY,
         "rearWindowSticker": False,
         "fixJbeamStructures": False,
+        "structureSymmetryToleranceMm": 0.0,
         "delta": {
             "manual": False,
             "magnitude": None,
@@ -800,6 +816,9 @@ def merge_with_current_inventory(context: VehicleContext, data: dict[str, object
     merged["textureQuality"] = normalized_texture_quality(data.get("textureQuality"))
     merged["rearWindowSticker"] = data.get("rearWindowSticker") is True
     merged["fixJbeamStructures"] = data.get("fixJbeamStructures") is True
+    merged["structureSymmetryToleranceMm"] = normalized_symmetry_tolerance_mm(
+        data.get("structureSymmetryToleranceMm")
+    )
 
     old_delta = data.get("delta", {})
     if isinstance(old_delta, dict):
@@ -892,6 +911,10 @@ def import_matching_conversion(
         out["plate"] = plate_generator.normalized_plate_binding(imported["plate"])
     if "fixJbeamStructures" in imported:
         out["fixJbeamStructures"] = imported["fixJbeamStructures"] is True
+    if "structureSymmetryToleranceMm" in imported:
+        out["structureSymmetryToleranceMm"] = normalized_symmetry_tolerance_mm(
+            imported["structureSymmetryToleranceMm"]
+        )
     return out, counts
 
 
@@ -903,6 +926,9 @@ def save_conversion(context: VehicleContext, conversion: dict[str, object]) -> P
     conversion["sidePairs"] = normalized_side_pairs(conversion.get("sidePairs"))
     conversion["triggers"] = normalized_trigger_modes(conversion.get("triggers"))
     conversion["fixJbeamStructures"] = conversion.get("fixJbeamStructures") is True
+    conversion["structureSymmetryToleranceMm"] = normalized_symmetry_tolerance_mm(
+        conversion.get("structureSymmetryToleranceMm")
+    )
     variants = conversion.get("variants", {})
     if isinstance(variants, dict):
         for settings in variants.values():
@@ -1007,4 +1033,4 @@ def set_slot_pair(conversion: dict[str, object], slot_type: str, partner: str) -
     conversion["slotPairs"] = normalized_slot_pairs(pairs)
 
 
-__all__ = ['normalized_slot_pairs', 'normalized_side_pairs', 'set_side_pair', 'clear_side_pairs', 'TRIGGER_MODES', 'TRIGGER_OFFSET_MODES', 'trigger_position_key', 'trigger_offset_value', 'normalized_trigger_modes', 'trigger_mode_map', 'trigger_offset_map', 'set_trigger_mode', 'set_trigger_offset', 'clear_trigger_mode', 'clear_trigger_modes', 'active_slot_pairs', 'slot_pair_partner', 'set_slot_pair', 'default_part_setting', 'default_part_settings', 'default_variant_settings', 'variant_build_mode', 'set_variant_build_mode', 'BC7_QUALITY_TIERS', 'DEFAULT_BC7_QUALITY', 'TEXTURE_QUALITY_LABELS', 'normalized_texture_quality', 'texture_quality_setting', 'base_conversion_config', 'conversion_path', 'plates_path', 'read_plate_document', 'plate_document', 'apply_plate_document', 'portable_asset_path', 'resolved_asset_path', 'shareable_path', 'source_summary', 'map_asset_paths', 'sparse_part_settings', 'sparse_variant_settings', 'CONVERSION_FORMAT', 'PART_SETTING_KEYS', 'VARIANT_SETTING_KEYS', 'load_or_create_conversion', 'merge_with_current_inventory', 'import_matching_conversion', 'save_conversion', 'load_app_settings', 'save_app_settings']
+__all__ = ['normalized_slot_pairs', 'normalized_symmetry_tolerance_mm', 'normalized_side_pairs', 'set_side_pair', 'clear_side_pairs', 'TRIGGER_MODES', 'TRIGGER_OFFSET_MODES', 'trigger_position_key', 'trigger_offset_value', 'normalized_trigger_modes', 'trigger_mode_map', 'trigger_offset_map', 'set_trigger_mode', 'set_trigger_offset', 'clear_trigger_mode', 'clear_trigger_modes', 'active_slot_pairs', 'slot_pair_partner', 'set_slot_pair', 'default_part_setting', 'default_part_settings', 'default_variant_settings', 'variant_build_mode', 'set_variant_build_mode', 'BC7_QUALITY_TIERS', 'DEFAULT_BC7_QUALITY', 'TEXTURE_QUALITY_LABELS', 'normalized_texture_quality', 'texture_quality_setting', 'base_conversion_config', 'conversion_path', 'plates_path', 'read_plate_document', 'plate_document', 'apply_plate_document', 'portable_asset_path', 'resolved_asset_path', 'shareable_path', 'source_summary', 'map_asset_paths', 'sparse_part_settings', 'sparse_variant_settings', 'CONVERSION_FORMAT', 'PART_SETTING_KEYS', 'VARIANT_SETTING_KEYS', 'load_or_create_conversion', 'merge_with_current_inventory', 'import_matching_conversion', 'save_conversion', 'load_app_settings', 'save_app_settings']

@@ -232,6 +232,18 @@ class PreviewTableReadinessTests(unittest.TestCase):
                 PartsWorkflowMixin._refresh_viewer(app)
                 app.viewer.set_dimmed_ids.assert_called_with(dimmed)
 
+    def test_mapped_instances_follow_their_rows_filter_state(self):
+        app = self.make_app()
+        app.viewer.scene.pick_to_row = {"wide_L": "wheel", "wheel@@/placed/": "wheel"}
+        app.part_table_snapshot = {"rows": ["body", "wheel"]}
+        app.part_table_snapshot_key = "new_table"
+        for rows, dimmed in ((["body", "wheel"], set()),
+                             (["body"], {"wheel", "wide_L", "wheel@@/placed/"})):
+            with self.subTest(rows=rows):
+                app.current_part_ids = rows
+                PartsWorkflowMixin._refresh_viewer(app)
+                app.viewer.set_dimmed_ids.assert_called_with(dimmed)
+
 
 class PartTableCompletionTests(unittest.TestCase):
     def make_app(self):

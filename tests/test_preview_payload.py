@@ -4,6 +4,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 from beamxp import hand_drive_core as core
 
@@ -90,8 +91,14 @@ def conversion_with(modes: dict[str, dict[str, object]]) -> dict[str, object]:
     return ctx_conversion
 
 
-def instances_by_mesh(payload: dict[str, object]) -> dict[str, dict[str, object]]:
-    return {str(inst["mesh"]): inst for inst in payload["instances"]}
+def instances_by_mesh(payload: dict[str, object], view: str = "converted") -> dict[str, dict[str, object]]:
+    """Each mesh's instance as one preview view draws it.
+
+    2026-10-25: a row whose converted geometry is another mesh is two
+    instances, a converted-only one and a stock-only one with its own mesh.
+    """
+    other = "stock" if view == "converted" else "converted"
+    return {str(inst["mesh"]): inst for inst in payload["instances"] if inst.get("view") != other}
 
 
 class SwapMeshPreviewTests(unittest.TestCase):
@@ -123,6 +130,10 @@ class SwapMeshPreviewTests(unittest.TestCase):
         instances = instances_by_mesh(payload)
         self.assertEqual(instances["mesh_L"]["node"], "mesh_R")
         self.assertEqual(instances["mesh_R"]["node"], "mesh_L")
+        # Original layout shows the stock tree: each row's own mesh.
+        stock = instances_by_mesh(payload, "stock")
+        self.assertEqual(stock["mesh_L"]["node"], "mesh_L")
+        self.assertEqual(stock["mesh_R"]["node"], "mesh_R")
 
     def test_a_swapped_flexbody_is_reflected_not_left_where_it_stood(self) -> None:
         payload = self._payload(conversion_with({
@@ -147,6 +158,66 @@ class SwapMeshPreviewTests(unittest.TestCase):
         inst = instances_by_mesh(payload)["mesh_L"]
         self.assertEqual(inst["node"], "mesh_L")
         self.assertEqual(inst["matrix"][3], -0.7)
+
+    def test_a_relocated_part_draws_its_own_art_reflected_in_place_of_the_slot(self) -> None:
+        # 2026-10-25: the Percheron 8x8's Equivalent Parts plan relocates its
+        # left basic mirror to the right slot, with both mirrors on Swap Mesh.
+        # The build fits only the relocated clone there, its own meshes
+        # reflected (_relocation_clone_body); the preview drew the twin's art
+        # back on the left and kept the right slot's original part as well.
+        plan = {"selections": [], "clears": [], "sourceParts": ["panel_L", "panel_R"],
+                "relocations": [{"sourceSlotId": "panel_L", "sourceSlotPath": "/panel_L/",
+                                 "slotId": "panel_R", "slotPath": "/panel_R/", "partId": "panel_L"}]}
+        swapped = conversion_with({
+            "mesh_L": {"mode": core.MODE_MIRROR_STRUCTURAL, "mirrorSource": "mesh_R"},
+            "mesh_R": {"mode": core.MODE_MIRROR_STRUCTURAL, "mirrorSource": "mesh_L"},
+        })
+        namespace = core.full_vehicle_preview_payload.__globals__
+        with mock.patch.dict(namespace, {"slot_pair_plans_for_variants": lambda *_args: {"trim": plan}}):
+            payload = self._payload(swapped)
+        relocated = [inst for inst in payload["instances"] if inst.get("relocated")]
+        self.assertEqual([(inst["mesh"], inst["node"], inst["mode"]) for inst in relocated],
+                         [("mesh_L", "mesh_L", core.MODE_MIRROR_STRUCTURAL)])
+        self.assertEqual(relocated[0]["row_mesh"], "mesh_R")
+        # Its own identity: the source slot may hold another part's mesh_L.
+        self.assertNotIn(relocated[0]["instance_ref"],
+                         [inst["instance_ref"] for inst in payload["instances"] if not inst.get("relocated")])
+        self.assertEqual(relocated[0]["matrix"][3], -0.7)
+        # The slot's stock part is not built; Original layout still shows it.
+        self.assertEqual([(inst["node"], inst.get("view")) for inst in payload["instances"] if inst["part"] == "panel_R"],
+                         [("mesh_R", "stock")])
+
+    def test_experimental_structure_setting_does_not_change_preview(self) -> None:
+        conversion = conversion_with({
+            "mesh_L": {"mode": core.MODE_MIRROR_STRUCTURAL, "mirrorSource": "mesh_R"},
+            "mesh_R": {"mode": core.MODE_MIRROR_STRUCTURAL, "mirrorSource": "mesh_L"},
+        })
+        conversion["fixJbeamStructures"] = False
+        original = self._payload(conversion)
+        conversion["fixJbeamStructures"] = True
+        self.assertEqual(self._payload(conversion), original)
+
+    def test_a_placed_parts_unlisted_mesh_answers_to_the_row_it_draws(self) -> None:
+        # 2026-10-25: the Percheron 8x8's Equivalent Parts left black mirror
+        # carries a wide mirror the trim's left part lacks, so the parts table
+        # has no row for it and the table filter hid it in the converted view.
+        plan = {"selections": [{"sourceSlotId": "panel_R", "sourceSlotPath": "/panel_R/", "slotId": "panel_L",
+                                "slotPath": "/panel_L/", "partId": "panel_L_wide"}],
+                "relocations": [], "clears": [], "sourceParts": ["panel_L"]}
+        parts = {**PARTS, "panel_L_wide": (part("panel_L_wide", "panel_L", "wide_L", 0.7), "doors.jbeam")}
+        conversion = conversion_with({
+            "wide_L": {"mode": core.MODE_MIRROR_STRUCTURAL, "mirrorSource": "mesh_R"},
+        })
+        ctx = context(self.root)
+        ctx.part_body_index = parts
+        ctx.objects["wide_L"] = obj("wide_L", 0.7)
+        namespace = core.full_vehicle_preview_payload.__globals__
+        with mock.patch.dict(namespace, {"slot_pair_plans_for_variants": lambda *_args: {"trim": plan}}):
+            payload = core.full_vehicle_preview_payload(ctx, conversion, "trim", self.root / "run")
+        [placed] = [inst for inst in payload["instances"] if inst["mesh"] == "wide_L"]
+        self.assertEqual((placed["view"], placed["node"], placed["row_mesh"]), ("converted", "mesh_R", "mesh_R"))
+        self.assertEqual(set(instances_by_mesh(payload, "stock")), {"mesh_L", "mesh_R"})
+        self.assertEqual(set(instances_by_mesh(payload)), {"wide_L", "mesh_R"})
 
     def test_an_untouched_mesh_keeps_its_placement(self) -> None:
         payload = self._payload(conversion_with({}))

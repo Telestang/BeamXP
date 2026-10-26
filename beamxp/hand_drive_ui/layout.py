@@ -660,15 +660,31 @@ class LayoutMixin:
             command=self._rear_window_sticker_changed,
         ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
+        # 2026-10-25: how far from an exact mirror image a node may sit and
+        # still count as existing support for a reflected mesh; 0 is exact.
+        structures = ttk.Frame(controls)
+        structures.grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Label(structures, text="Symmetry tolerance (mm)").grid(row=0, column=0, sticky="w")
+        self.structure_tolerance_spin = ttk.Spinbox(
+            structures,
+            textvariable=self.structure_tolerance_var,
+            from_=0.0,
+            to=100.0,
+            increment=0.5,
+            width=6,
+            command=self._structure_tolerance_changed,
+            state="disabled",
+        )
+        self.structure_tolerance_spin.grid(row=0, column=1, sticky="w", padx=(6, 12))
+        self.structure_tolerance_spin.bind("<Return>", lambda _event: self._structure_tolerance_changed())
+        self.structure_tolerance_spin.bind("<FocusOut>", lambda _event: self._structure_tolerance_changed())
         self.fix_jbeam_structures_check = ttk.Checkbutton(
-            controls, text="Fix JBeam structures (experimental)",
+            structures, text="Fix JBeam structures (experimental)",
             variable=self.fix_jbeam_structures_var,
             command=self._fix_jbeam_structures_changed,
             state="disabled",
         )
-        self.fix_jbeam_structures_check.grid(
-            row=7, column=0, columnspan=3, sticky="w", pady=(6, 0)
-        )
+        self.fix_jbeam_structures_check.grid(row=0, column=2, sticky="w")
 
         buttons = ttk.Frame(parent)
         buttons.grid(row=2, column=0, sticky="ew", pady=(8, 0))

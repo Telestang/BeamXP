@@ -110,12 +110,54 @@ class WorkerHandlersMixin:
                 self.status_var.set(
                     f"Built {result.package_zip}; {len(result.generated_configs)} config(s){plate_note}"
                 )
+            concerns = getattr(result, "structure_concerns", None)
+            if concerns:
+                self.after_idle(lambda: self._show_structure_concerns(concerns))
         elif kind == "preview_success":
             self.status_var.set(f"Blender preview launched: {payload}")
         else:
             self._show_error("Operation failed", str(payload))
             self.status_var.set("Operation failed")
         self._refresh_all()
+
+    def _show_structure_concerns(self, summary: dict[str, object]) -> None:
+        """2026-10-25: After a build with JBeam structure fixes, say what needs a look.
+
+        Only the concerns -- visual-only fallbacks and corrections accepted
+        through the wider symmetry tolerance -- with the full list in a text
+        file the button opens.
+        """
+        visual = int(summary.get("visualOnly") or 0)
+        tolerant = int(summary.get("toleranceUsed") or 0)
+        remounted = int(summary.get("remounted") or 0)
+        path = Path(str(summary.get("path") or ""))
+        dialog = tk.Toplevel(self)
+        dialog.title("JBeam structure fixes")
+        dialog.transient(self)
+        dialog.resizable(False, False)
+        if visual or tolerant or remounted:
+            text = (
+                f"{visual} mesh(es) fell back to visual only.\n"
+                f"{tolerant} correction(s) relied on the symmetry tolerance beyond an exact mirror.\n"
+                f"{remounted} correction(s) moved onto near-mirror mounts."
+            )
+        else:
+            text = "Every transformed mesh was handled physically with exact mirrors."
+        ttk.Label(dialog, text=text, justify="left").grid(row=0, column=0, columnspan=2, sticky="w", padx=12, pady=(12, 8))
+
+        def open_report() -> None:
+            try:
+                os.startfile(path)  # type: ignore[attr-defined]
+            except (AttributeError, OSError) as exc:
+                self._show_error("Could not open report", f"{path}\n{exc}", parent=dialog)
+
+        report_button = ttk.Button(dialog, text="Open report", command=open_report)
+        report_button.grid(row=1, column=0, sticky="ew", padx=(12, 4), pady=(0, 12))
+        if not path.is_file():
+            report_button.configure(state="disabled")
+        ttk.Button(dialog, text="Close", command=dialog.destroy).grid(
+            row=1, column=1, sticky="ew", padx=(4, 12), pady=(0, 12)
+        )
 
     def _handle_build_progress(self, payload: object) -> None:
         """Show a build stage, and place it on the bar as part of the whole run.

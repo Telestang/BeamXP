@@ -19,7 +19,8 @@ def _signature(node):
                  ("nodeWeight", "nodeMaterial", "collision", "selfCollision", "fixed"))
 
 
-def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equivalent_owners=None):
+def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equivalent_owners=None, moving_anchors=None):
+    moving_anchors = moving_anchors or {}
     physical = [row for row in rows if row.section in PHYSICAL_SECTIONS and names.intersection(row.refs)]
     external = set().union(*(set(row.refs) for row in physical)) - names
     if not external:
@@ -28,11 +29,14 @@ def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equival
         return None, "Attachment references an unresolved node.", {}
     if any(nodes[name].part in excluded_parts for name in external):
         return None, "Attachment belongs to a separately converted physical part.", {}
+    moving_external = external & moving_anchors.keys()
+    fixed_external = external - moving_external
+    occupied = names | moving_anchors.keys()
     owners = {}
 
     def exact(source, placement):
         expected = _point(placement, nodes[source].position)
-        matches = [name for name, node in nodes.items() if name not in names
+        matches = [name for name, node in nodes.items() if name not in occupied
                    and _signature(node) == _signature(nodes[source])
                    and math.dist(expected, node.position) <= EXACT_TOLERANCE]
         same_owner = [name for name in matches if nodes[name].part == nodes[source].part]
@@ -47,9 +51,9 @@ def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equival
                 result.append(name)
         return result
 
-    mapping = {name: name for name in names}
+    mapping = {name: name for name in names | moving_external}
     all_exact = True
-    for source in sorted(external):
+    for source in sorted(fixed_external):
         matches = exact(source, transform)
         if len(matches) > 1:
             return None, "Attachment has no unique equivalent node at its destination.", {}
@@ -70,10 +74,10 @@ def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equival
                 return None, "Attachment has no unique equivalent node at its destination.", {}
             placement = (-1.0, 0.0)
         strategy = "opposite-mount-layout"
-        mapping = {name: name for name in names}
+        mapping = {name: name for name in names | moving_external}
         fixed_edges = defaultdict(set)
         for row in rows:
-            if row.section == "beams" and len(row.refs) == 2 and not names.intersection(row.refs):
+            if row.section == "beams" and len(row.refs) == 2 and not occupied.intersection(row.refs):
                 a, b = row.refs
                 if a in nodes and b in nodes:
                     fixed_edges[a].add(b)
@@ -83,7 +87,7 @@ def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equival
             node = nodes[source]
             expected = _point(placement, node.position)
             choices = sorted((math.dist(expected, other.position), name) for name, other in nodes.items()
-                             if name not in names and other.part == node.part
+                             if name not in occupied and other.part == node.part
                              and other.groups == node.groups and _signature(other) == _signature(node))
             if not choices or choices[0][0] > MAX_MOUNT_ERROR:
                 return None
@@ -94,7 +98,7 @@ def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equival
             return choices[0][1]
 
         approximate = []
-        for source in sorted(external):
+        for source in sorted(fixed_external):
             matches = exact(source, placement)
             if len(matches) > 1:
                 return None, "Attachment has no unique equivalent node at its destination.", {}
@@ -119,21 +123,35 @@ def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equival
     if any(nodes[mapping[name]].part in excluded_parts for name in external):
         return None, "Destination attachment belongs to a separately converted physical part.", {}
     evidence = {"strategy": strategy, "anchors": [], "mountingBeams": [], "changedMountingRows": []}
-    for name in sorted(external):
+    if moving_external:
+        evidence["movingAnchors"] = sorted(moving_external)
+    for name in sorted(fixed_external):
         evidence["anchors"].append({"source": name, "target": mapping[name],
                                     "error": math.dist(_point(placement, nodes[name].position), nodes[mapping[name]].position)})
     for row in physical:
         if row.section != "beams" or len(row.refs) != 2 or len(set(row.refs) & names) != 1:
             continue
         before = [nodes[name].position for name in row.refs]
-        after = [_point(transform, nodes[name].position) if name in names else nodes[mapping[name]].position for name in row.refs]
+        after = [_point(transform, nodes[name].position) if name in names
+                 else moving_anchors.get(name, nodes[mapping[name]].position) for name in row.refs]
         old, new = math.dist(*before), math.dist(*after)
         if abs(old - new) <= min(EXACT_TOLERANCE, old * 0.002):
             continue
         # 2026-10-21: nodeBeam.lua/processBeams initializes rest length from
         # final node positions. Permit bounded remounting of ordinary springs;
-        # bounded/support beams and internal/actuated geometry stay exact.
-        if strategy == "exact" or row.effective.get("beamType", "|NORMAL") not in ("|NORMAL", "NORMAL"):
+        # bounded beams and internal/actuated geometry stay exact.
+        # 2026-10-25: stage2.lua/pushToPhysics sets a |SUPPORT beam as
+        # anisotropic with no expansion spring or damping, and its
+        # beamLongBound is a ratio of that rest length, so it remounts like an
+        # ordinary spring. beamLongExtent is absolute and stays exact. The
+        # Percheron blind-spot mirror braces onto the cab's c21rr with two.
+        beam_type = row.effective.get("beamType", "|NORMAL")
+        remountable = beam_type in ("|NORMAL", "NORMAL") or (
+            beam_type in ("|SUPPORT", "SUPPORT") and "beamLongExtent" not in row.effective)
+        # 2026-10-26: A brace between independently moved assemblies is a
+        # mounting spring too. Its two final endpoints are known together;
+        # keep the same rest-length/preload limits as opposite-layout mounts.
+        if (strategy == "exact" and not moving_external.intersection(row.refs)) or not remountable:
             return None, "Attachment would change a constraint's rest geometry.", {}
         preload = row.effective.get("beamPrecompression", 1)
         if type(preload) not in (int, float) or not math.isfinite(preload):

@@ -50,6 +50,31 @@ def test_changed_topology_and_nested_disable_preserve_only_selected_branch():
         assert active_rows(merged["nodes"], values[config]) == active_rows(original["nodes"], values[config])
 
 
+@pytest.mark.parametrize("persistent", [{}, {"nonFlexMaterials": ["glass"]}, {"disable": "$=$hidden == 1"}])
+def test_short_flexbody_rows_keep_omitted_columns_and_restore_gate_state(persistent):
+    table = [["mesh", "[group]:", "nonFlexMaterials"]]
+    if persistent:
+        table.append(persistent)
+    table.extend([["gauges_a", ["dashboard"]], ["unchanged", ["dashboard"]]])
+    first = {"flexbodies": table}
+    second = copy.deepcopy(first)
+    second["flexbodies"][-2][0] = "gauges_b"
+    merged, scopes = conditional_counterpart(("gauges", "RHD"), {"a": first, "b": second},
+                                            {"a": {"one"}, "b": {"two"}})
+    for config, original in (("one", first), ("two", second)):
+        for hidden in (0, 1):
+            scope = {**scopes[config], "$hidden": hidden}
+            assert active_rows(merged["flexbodies"], scope) == active_rows(original["flexbodies"], scope)
+
+
+def test_short_rows_with_unaligned_modifier_states_remain_rejected():
+    first = {"flexbodies": [["mesh", "[group]:", "nonFlexMaterials"], ["a", ["dash"]]]}
+    second = copy.deepcopy(first)
+    second["flexbodies"].append(["b", ["dash"]])
+    with pytest.raises(ValueError, match="incomplete table row"):
+        conditional_counterpart(("gauges", "RHD"), {"a": first, "b": second}, {"a": {"one"}, "b": {"two"}})
+
+
 @pytest.mark.parametrize("section", ["slots", "slots2", "variables", "controllerData"])
 def test_early_or_non_table_sections_are_not_silently_specialized(section):
     first, second = ([["name"], ["a"]], [["name"], ["b"]]) if section != "controllerData" else ({"node": "a"}, {"node": "b"})

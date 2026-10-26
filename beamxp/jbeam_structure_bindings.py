@@ -9,6 +9,11 @@ from collections import Counter, defaultdict
 
 from beamxp.jbeam_structure_motion import option_replacements
 
+# 2026-10-25: A mirror image this close is the same node, give or take float
+# noise in the authored coordinates. The user's symmetry tolerance can widen
+# it; anything accepted beyond this is reported as a concern.
+EXACT_MIRROR_TOLERANCE = 1e-7
+
 
 def groups_for(nodes):
     groups = defaultdict(set)
@@ -19,22 +24,36 @@ def groups_for(nodes):
 
 
 def _signature(node):
-    return node.part, tuple(repr(node.effective.get(key)) for key in
-                            ("nodeWeight", "nodeMaterial", "collision", "selfCollision", "fixed"))
+    # 2026-10-25: The declaring part is not compared. A handed twin is always
+    # another part (Percheron door_L/door_R), so keying on it refused every
+    # door although its nodes mirror to 0.00 mm with identical properties.
+    return tuple(repr(node.effective.get(key)) for key in
+                 ("nodeWeight", "nodeMaterial", "collision", "selfCollision", "fixed"))
 
 
-def equivalent_group(nodes, rows, groups, source, transform):
-    """Match the complete bound set and its internal passive constraints."""
+def equivalent_group(nodes, rows, groups, source, transform, tolerance=EXACT_MIRROR_TOLERANCE, deviations=None):
+    """Match the complete bound set and its internal passive constraints.
+
+    ``deviations`` collects, per bound node, how far its match sits from the
+    exact image when that is beyond ``EXACT_MIRROR_TOLERANCE``.
+    """
+    tolerance = max(tolerance, EXACT_MIRROR_TOLERANCE)
     mapping = {}
+    found = {}
     for name in groups[source]:
         point = nodes[name].position
         expected = (transform[0] * point[0] + transform[1], point[1], point[2])
-        matches = [other for other, node in nodes.items()
+        matches = [(math.dist(node.position, expected), other) for other, node in nodes.items()
                    if _signature(node) == _signature(nodes[name])
-                   and math.dist(node.position, expected) < 1e-7]
+                   and math.dist(node.position, expected) < tolerance]
+        if len(matches) > 1:
+            # 2026-10-25: a wider tolerance may take in neighbours; only an
+            # exact image still settles which one is meant.
+            matches = [match for match in matches if match[0] < EXACT_MIRROR_TOLERANCE]
         if len(matches) != 1:
             return None
-        mapping[name] = matches[0]
+        found[name] = matches[0][0]
+        mapping[name] = matches[0][1]
     if not mapping or len(set(mapping.values())) != len(mapping):
         return None
     matches = [group for group, names in groups.items() if names == set(mapping.values())]
@@ -42,11 +61,15 @@ def equivalent_group(nodes, rows, groups, source, transform):
         # 2026-10-25: Rebinding to exactly the same nodes changes neither
         # physics nor visual support; asymmetric internal beam tuning stays
         # where authored. Only spatial coverage is asserted in this case.
-        return source
+        target = source
     elif len(matches) == 1:
         target = matches[0]
     else:
         return None
+    if deviations is not None:
+        deviations.update({name: error for name, error in found.items() if error >= EXACT_MIRROR_TOLERANCE})
+    if target == source:
+        return source
 
     def constraints(names, remap):
         result = Counter()
@@ -54,15 +77,20 @@ def equivalent_group(nodes, rows, groups, source, transform):
             if not row.refs or not set(row.refs) <= names or row.section not in {"beams", "triangles", "quads", "hydros", "torsionbars", "torsionHydros"}:
                 continue
             # 2026-10-25: Reusing support must not equate actuators through
-            # geometry alone. Passive beams supply sufficient evidence here.
-            if row.section != "beams":
+            # geometry alone. Passive beams, triangles and quads supply
+            # sufficient evidence; a collision triangle on the Percheron's
+            # off-road knuckles is compared, not treated as an actuator.
+            if row.section not in {"beams", "triangles", "quads"}:
                 return None
             refs = tuple(sorted(remap.get(name, name) for name in row.refs))
             # 2026-10-25: Damage-group labels stay with the existing support;
             # this operation changes no physics or mesh damage-group fields.
+            # So does a triangle's own ``group``: each Percheron door labels its
+            # collision triangles with its own side's group.
             options = {key: value for key, value in row.effective.items()
-                       if key not in {"id1:", "id2:", "id1:nodes", "id2:nodes", "breakGroup", "deformGroup"}}
-            result[(row.part, refs, json.dumps(options, sort_keys=True))] += 1
+                       if key not in {"breakGroup", "deformGroup", "group"}
+                       and not (":" in key and key.split(":", 1)[1] in ("", "nodes"))}
+            result[(row.section, refs, json.dumps(options, sort_keys=True))] += 1
         return result
 
     before = constraints(groups[source], mapping)
@@ -70,13 +98,76 @@ def equivalent_group(nodes, rows, groups, source, transform):
     return target if before and before == after else None
 
 
-def existing_bindings(core, nodes, rows, transform_for, excluded_parts):
+def swapped_support(core, nodes, rows, groups, row, twin, tolerance=EXACT_MIRROR_TOLERANCE):
+    """Whether a Swap Mesh row's own groups support its twin's reflected art.
+
+    2026-10-25: generation.py renames a swapped flexbody to ``<twin>_xp_rhd``
+    (the twin's geometry reflected) and leaves its ``[group]`` alone, so the
+    art lands on this side's nodes. Those nodes support it when the twin's
+    groups, reflected, are this row's groups: the two handed structures are
+    mirror images, within the user's tolerance. Nothing is edited.
+    """
+    names = list(core.jbeam_group_names(row.effective.get("[group]:")))
+    if not names or any(group not in groups for group in names):
+        return None
+    twin_rows = [other for other in rows if other.section == "flexbodies" and other.effective.get("mesh") == twin]
+    if not twin_rows:
+        return {"meshes": [row.effective.get("mesh")], "status": "visual-only",
+                "reason": "Swap Mesh twin is not bound in this trim."}
+    misses = []
+    for other in twin_rows:
+        twin_groups = list(core.jbeam_group_names(other.effective.get("[group]:")))
+        if not twin_groups or any(group not in groups for group in twin_groups):
+            continue
+        deviations = {}
+        reflected = [equivalent_group(nodes, rows, groups, group, (-1.0, 0.0), tolerance, deviations)
+                     for group in twin_groups]
+        if sorted(map(str, reflected)) == sorted(names):
+            decision = {"meshes": [row.effective.get("mesh")], "status": "existing",
+                        "reason": "Verified the twin's physical groups mirror this row's own.",
+                        "sourceGroups": twin_groups, "targetGroups": names}
+            if deviations:
+                decision["mirrorDeviations"] = {name: round(error, 6) for name, error in sorted(deviations.items())}
+            return decision
+        if len(twin_groups) == len(names):
+            misses.append(mirror_miss(nodes, set().union(*(groups[group] for group in twin_groups)),
+                                      set().union(*(groups[group] for group in names))))
+    decision = {"meshes": [row.effective.get("mesh")], "status": "visual-only",
+                "reason": "Swap Mesh twin's physical groups are not a mirror image of this row's own."}
+    if misses and math.isfinite(min(misses)):
+        decision["mirrorMiss"] = round(min(misses), 6)
+    return decision
+
+
+def mirror_miss(nodes, source, target):
+    """The furthest any source node's reflection sits from a target node.
+
+    2026-10-25: Only for reporting a refusal, so geometry alone: the
+    Percheron's right mirror arm weighs its nodes 0.5 against the left's 0.4,
+    and comparing like nodes only hid its 146 mm miss entirely.
+    """
+    worst = 0.0
+    for name in source:
+        point = nodes[name].position
+        expected = (-point[0], point[1], point[2])
+        worst = max(worst, min((math.dist(nodes[other].position, expected) for other in target), default=math.inf))
+    return worst
+
+
+def existing_bindings(core, nodes, rows, transform_for, excluded_parts, tolerance=EXACT_MIRROR_TOLERANCE,
+                      swap_sources=None):
     groups = groups_for(nodes)
     edits, decisions, handled = {}, [], set()
     for row in rows:
         if row.section != "flexbodies" or row.part in excluded_parts:
             continue
         mesh = row.effective.get("mesh")
+        if mesh in (swap_sources or {}):
+            decision = swapped_support(core, nodes, rows, groups, row, swap_sources[mesh], tolerance)
+            if decision is not None:
+                decisions.append(decision)
+                handled.add(row.key)
+            continue
         transform = transform_for(mesh)
         if transform is None or any(row.effective.get(key) for key in ("breakGroup", "deformGroup")):
             continue
@@ -84,21 +175,147 @@ def existing_bindings(core, nodes, rows, transform_for, excluded_parts):
         if not names or any(group not in groups for group in names):
             continue
         bound = set().union(*(groups[group] for group in names))
-        if any(nodes[name].part == row.part or nodes[name].part in excluded_parts for name in bound):
+        if any(nodes[name].part in excluded_parts for name in bound):
             continue
-        replacements = [equivalent_group(nodes, rows, groups, group, transform) for group in names]
+        deviations = {}
+        replacements = [equivalent_group(nodes, rows, groups, group, transform, tolerance, deviations) for group in names]
         if any(group is None for group in replacements):
             continue
+        # 2026-10-25: No ownership gate. A flexbody's [group] only chooses the
+        # nodes that deform it (meshs.lua/processFlexbodies); it moves no
+        # physics, so a mesh on its own part's nodes is held to the same
+        # evidence as any other. The gate kept the Percheron's off-road
+        # knuckles (FL/FR on axle_F_live) from swapping onto each other's
+        # exactly mirrored groups.
         column = row.header.index("[group]:")
         if column >= len(row.values):
             continue
         if replacements != list(names):
             edits[row.key] = {column: replacements}
         handled.add(row.key)
-        decisions.append({"meshes": [mesh], "status": "rebound" if replacements != list(names) else "existing",
-                          "reason": "Verified existing physical groups support the transformed mesh.",
-                          "sourceGroups": list(names), "targetGroups": replacements})
+        decision = {"meshes": [mesh], "status": "rebound" if replacements != list(names) else "existing",
+                    "reason": "Verified existing physical groups support the transformed mesh.",
+                    "sourceGroups": list(names), "targetGroups": replacements}
+        if deviations:
+            decision["mirrorDeviations"] = {name: round(error, 6) for name, error in sorted(deviations.items())}
+        decisions.append(decision)
     return edits, decisions, handled
+
+
+# 2026-10-25: Ashley's allowance for a rider's new support: its vertices may sit
+# on average up to 110% as far from their nearest node as on their old group.
+SUPPORT_REACH_ALLOWANCE = 1.1
+# Vertex coordinates are authored floats; a change below this is no change.
+SUPPORT_EXACT = 1e-6
+# Evenly strided vertices measured per row; keeps the vertex-by-node distance
+# matrix to tens of megabytes on a dense mesh.
+SUPPORT_MAX_VERTICES = 4000
+
+
+def _distances(points, nodes_xyz):
+    import numpy as np
+
+    squared = (points ** 2).sum(1)[:, None] + (nodes_xyz ** 2).sum(1)[None] - 2 * points @ nodes_xyz.T
+    return np.sqrt(np.maximum(squared, 0.0))
+
+
+def vertex_support_bindings(core, nodes, rows, after, transform_for, meshes, riders, excluded_parts, row_cloud,
+                            tolerance=EXACT_MIRROR_TOLERANCE):
+    """Verify, or rebind, the visual support of meshes no physical plan moved.
+
+    2026-10-25: meshs.lua/processFlexbodies skins a flexbody to its declared
+    groups' nodes and nothing else, so its ``[group]`` is visual support only.
+    A row's art is supported when each vertex's distance to its nearest node
+    of the group changes by no more than the symmetry tolerance once the mesh
+    (``transform_for``) and the nodes (``after``) are both converted. That
+    holds for the Percheron's cab trim on its handed cab group and its leaf
+    U-bolts on axles whose driveline nodes sit off centre.
+
+    A mesh in ``riders`` sits on nodes another transform moved -- a Move mesh
+    on the mirrored dash cage -- and may also rebind onto the existing group
+    that fits it best: the column, where Move and mirror coincide, or the
+    console, moved by the same Move. A replacement may reach no further than
+    ``SUPPORT_REACH_ALLOWANCE`` times the current support, and the current
+    groups stay unless another fits better.
+
+    ``row_cloud(row)`` gives that row's own vertex placement, so a mesh on two
+    axles is measured on both. Every row of a mesh must pass. Returns
+    (edits, decisions).
+    """
+    import numpy as np
+
+    groups = groups_for(nodes)
+    names = sorted(nodes)
+    position = {name: index for index, name in enumerate(names)}
+    before_points = np.array([nodes[name].position for name in names], dtype=float)
+    after_points = np.array([after.get(name, nodes[name].position) for name in names], dtype=float)
+    columns = {group: [position[name] for name in sorted(members)] for group, members in groups.items()
+               if len(members) >= 3 and not any(nodes[name].part in excluded_parts for name in members)}
+    flexbodies = defaultdict(list)
+    for row in rows:
+        if row.section == "flexbodies" and row.effective.get("mesh") in meshes:
+            flexbodies[row.effective["mesh"]].append(row)
+    allowed = max(tolerance, SUPPORT_EXACT)
+    edits, decisions = {}, []
+    for mesh, mesh_rows in sorted(flexbodies.items()):
+        transform = transform_for(mesh)
+        if transform is None or any(row.part in excluded_parts for row in mesh_rows):
+            continue
+        outcomes = []
+        for row in mesh_rows:
+            current = list(core.jbeam_group_names(row.effective.get("[group]:")))
+            cloud = row_cloud(row)
+            if (not current or any(group not in groups for group in current) or "[group]:" not in row.header
+                    or cloud is None or len(cloud) == 0):
+                break
+            source = np.asarray(cloud, dtype=float)[:, :3]
+            source = source[::max(1, -(-len(source) // SUPPORT_MAX_VERTICES))]
+            moved = source.copy()
+            moved[:, 0] = transform[0] * moved[:, 0] + transform[1]
+            reach_before = _distances(source, before_points)
+            reach_after = _distances(moved, after_points)
+
+            def support(index, before=reach_before, after=reach_after):
+                near = before[:, index].min(axis=1)
+                return float(np.abs(after[:, index].min(axis=1) - near).max()), float(near.mean())
+
+            kept_change, kept_reach = support(sorted({position[name] for group in current for name in groups[group]}))
+            best = None
+            if mesh in riders:
+                for group, index in columns.items():
+                    if group in current:
+                        continue
+                    change, reach = support(index)
+                    if reach > SUPPORT_REACH_ALLOWANCE * kept_reach or change > allowed:
+                        continue
+                    if best is None or (change, reach, group) < best:
+                        best = (change, reach, group)
+            # 2026-10-25: The current groups stay unless another fits better; the
+            # Percheron shift base is within a 50 mm tolerance on the dash cage
+            # (22.7 mm) but sits exactly on the console that moved with it.
+            if kept_change <= allowed and (best is None or kept_change <= max(best[0], SUPPORT_EXACT)):
+                outcomes.append((row, current, current, kept_change, kept_reach))
+            elif best is not None:
+                outcomes.append((row, current, [best[2]], best[0], best[1]))
+            else:
+                break
+        else:
+            rebound = False
+            for row, current, target, _, _ in outcomes:
+                if target != current:
+                    edits[row.key] = {row.header.index("[group]:"): target}
+                    rebound = True
+            change = max(outcome[3] for outcome in outcomes)
+            decision = {"meshes": [mesh], "status": "rebound" if rebound else "existing",
+                        "reason": ("Rebound onto an existing group that moved with its art." if rebound
+                                   else "Its art still sits on its existing groups once converted."),
+                        "sourceGroups": [group for outcome in outcomes for group in outcome[1]],
+                        "targetGroups": [group for outcome in outcomes for group in outcome[2]],
+                        "supportReach": round(max(outcome[4] for outcome in outcomes), 6)}
+            if change > SUPPORT_EXACT:
+                decision["supportChange"] = round(change, 6)
+            decisions.append(decision)
+    return edits, decisions
 
 
 def moved_bindings(core, nodes, rows, meshes, targets, mapping, edits):

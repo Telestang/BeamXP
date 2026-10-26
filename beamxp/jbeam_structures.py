@@ -28,6 +28,11 @@ RAIL_SECTIONS = {"rails", "rails2", "slidenodes"}
 SEMANTIC_GROUPS = ("breakGroup", "deformGroup")
 
 
+SHARED_BINDING_REASON = "Binding is shared with an unchanged or differently transformed mesh."
+RIDES_ON_MOVED_REASON = "Rides on a structure another mesh's transform moved; its art keeps its own placement."
+SEPARATE_REASON = "Its part is converted by another path (authored swap, Equivalent Parts or slot move)."
+
+
 def _strings(value):
     if isinstance(value, str):
         yield value
@@ -160,7 +165,8 @@ def _read_graph(core, context, selected, positions):
     rows = []
     documents = {}
     repeated = Counter(str(i.get("part_id")) for i in core.selected_part_instances(selected))
-    counts = Counter()
+    node_rows = {}
+    node_owners = defaultdict(set)
     unreadable = []
     for instance in core.selected_part_instances(selected):
         part = str(instance.get("part_id") or "")
@@ -210,7 +216,8 @@ def _read_graph(core, context, selected, positions):
                 if node_id not in positions:
                     unreadable.append(part)
                     continue
-                counts[node_id] += 1
+                node_rows[node_id] = row
+                node_owners[node_id].add(part)
                 numeric = all(type(raw.get(key)) in (float, int) for key in ("posX", "posY", "posZ"))
                 transform_options = {k: v for k, v in raw.items() if core.node_transform_kind(k)}
                 fixed_transform = not any("$" in text for text in _strings(transform_options))
@@ -226,8 +233,14 @@ def _read_graph(core, context, selected, positions):
                     effective, raw, inherited, variables,
                     numeric and fixed_transform and consistent and repeated[part] == 1,
                 )
-    for name, count in counts.items():
-        if count != 1:
+    # 2026-10-26: slotSystem.lua/unifyParts appends child rows; then
+    # tableSchema.lua/processJbeamTableRow replaces newList[id] with the last
+    # declaration. Only that effective row owns the node and its properties.
+    # Repeated instances remain ambiguous even when the final position agrees.
+    rows = [row for row in rows if row.section != "nodes"
+            or node_rows.get(row.effective.get("id")) is row]
+    for name, owners in node_owners.items():
+        if any(repeated[owner] != 1 for owner in owners):
             nodes[name].editable = False
     return nodes, rows, documents, repeated, unreadable
 
@@ -356,8 +369,15 @@ def _seed_candidates(core, context, config_name, nodes, rows, modes, magnitudes,
     for mesh, names, transform, owner in seeds:
         # 2026-10-20: A broad chassis binding is independent of a dedicated
         # subassembly group on the same mesh. Reject that group, not both.
+        # 2026-10-25: A reflection outranks a translation on shared nodes. Only
+        # a reflection says the structure itself is handed; a moved child (the
+        # Percheron's gauges, column and shifter on its dash cage) keeps its
+        # own visual placement and rides on the reflected nodes. An untouched
+        # consumer still blocks, so cab trim cannot drag the cab shell along.
         conflicts = {name for name in names
-                     if any(other is None or _distance(_apply(other, nodes[name].position), _apply(transform, nodes[name].position)) > 1e-7
+                     if any(other is None or (
+                         _distance(_apply(other, nodes[name].position), _apply(transform, nodes[name].position)) > 1e-7
+                         and not (transform[0] < 0 < other[0]))
                             for _, other in consumers[name])}
         # 2026-10-25: A group can include a mounting node owned by another
         # part (Percheron's tilt box includes a cab-suspension node). Keep
@@ -369,7 +389,7 @@ def _seed_candidates(core, context, config_name, nodes, rows, modes, magnitudes,
             names = names - conflicts
             conflicts = set()
         if conflicts:
-            decisions.append({"meshes": [mesh], "status": "visual-only", "reason": "Binding is shared with an unchanged or differently transformed mesh."})
+            decisions.append({"meshes": [mesh], "status": "visual-only", "reason": SHARED_BINDING_REASON})
             continue
         safe_seeds.append(({mesh}, names, transform))
     # 2026-10-20: Merge compatible ownership and connected groups so validation
@@ -383,10 +403,20 @@ def _seed_candidates(core, context, config_name, nodes, rows, modes, magnitudes,
         for i, (meshes, names, transform) in enumerate(safe_seeds):
             for j in range(i + 1, len(safe_seeds)):
                 other_meshes, other_names, other_transform = safe_seeds[j]
+                merged = transform
                 if transform != other_transform:
-                    continue
+                    # 2026-10-25: One part's connected structure is reflected
+                    # whole when any of it is. The Percheron dashboard part
+                    # owns both its dash cage (Mirror) and the steering column
+                    # beamed to it (Move, from the wheel and stalks); planned
+                    # apart, the two pull the same beams different ways.
+                    reflected = [t for t in (transform, other_transform) if t[0] < 0]
+                    if (len(reflected) != 1
+                            or not {nodes[n].part for n in names} & {nodes[n].part for n in other_names}):
+                        continue
+                    merged = reflected[0]
                 if names & other_names or any(edge & names and edge & other_names for edge in connections):
-                    safe_seeds[i] = meshes | other_meshes, names | other_names, transform
+                    safe_seeds[i] = meshes | other_meshes, names | other_names, merged
                     safe_seeds.pop(j)
                     changed = True
                     break
@@ -470,7 +500,12 @@ def _sound_controller_sections(rows, documents, names):
             if not names.intersection(_strings(other)):
                 supported.add((part, section))
             continue
-        if row.section != "controller" or row.effective.get("fileName") != "propAnimation/singleAxisLever":
+        # 2026-10-26: propAnimation/hPattern.lua/init and updateGFX likewise
+        # use shiftSoundNode only for playSFXOnceCT/debug text. Gear coordinates
+        # drive electrics, independently of that positional sound reference.
+        if row.section != "controller" or row.effective.get("fileName") not in {
+            "propAnimation/singleAxisLever", "propAnimation/hPattern",
+        }:
             continue
         section = row.effective.get("name", row.effective["fileName"])
         definitions = [(part, doc[section]) for part, doc in documents.items() if isinstance(doc.get(section), dict)]
@@ -502,6 +537,25 @@ def _assembly_closure(nodes, rows, names, transform, consumers, couplers):
                 neighbours[b].add(a)
         added.update(name for name, refs in neighbours.items()
                      if len(refs) >= 3 and refs <= names)
+        # 2026-10-26: Internal mass/rigidifier nodes can connect to one
+        # another. Judge their connected component together: it must have
+        # three owned supports and no neighbour outside that assembly.
+        eligible = {name for name, node in nodes.items() if name not in names
+                    and node.part in owners and not node.groups
+                    and not any(other is None or _distance(_apply(other, node.position),
+                                _apply(transform, node.position)) > 1e-7
+                                for _, other in consumers[name])}
+        while eligible:
+            component = {eligible.pop()}
+            frontier = set(component)
+            while frontier:
+                following = set().union(*(neighbours[name] for name in frontier)) & eligible
+                eligible.difference_update(following)
+                component.update(following)
+                frontier = following
+            boundary = set().union(*(neighbours[name] for name in component)) - component
+            if len(boundary) >= 3 and boundary <= names:
+                added.update(component)
         for row in rows:
             # 2026-10-21: stage2.lua/processTorsionhydros uses the first node
             # as the moving arm. Adopt an unbound arm only when all three
@@ -607,10 +661,12 @@ def _equivalent_owners(nodes, rows, source_part, target_part, transform):
     return bool(left) and left == connections(target_part, target, {})
 
 
-def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, excluded_parts, couplers):
+def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, excluded_parts, couplers,
+                     companion_targets=None):
     if any(not nodes[name].editable or nodes[name].part in excluded_parts for name in names):
         return None, "Node ownership, coordinates or inherited transforms are unresolved."
     targets = {name: _apply(transform, nodes[name].position) for name in names}
+    combined_targets = {**(companion_targets or {}), **targets}
     if all(_distance(nodes[name].position, targets[name]) < 1e-7 for name in names):
         return None, "Structure already occupies the requested position."
     if all(any(_distance(nodes[other].position, target) < 1e-7 for other in names) for target in targets.values()):
@@ -627,7 +683,7 @@ def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, e
             return None, f"Unsupported physical or positional dependency: {row.section}."
         if row.section in FRAME_SECTIONS:
             from beamxp.jbeam_structure_visuals import supported_structure_visual_frame
-            if not supported_structure_visual_frame(core, row.section, row.header, row.effective, positions, {**positions, **targets}):
+            if not supported_structure_visual_frame(core, row.section, row.header, row.effective, positions, {**positions, **combined_targets}):
                 return None, "Specialised, degenerate or unresolved visual frame requires unsupported compensation."
         if row.section == "mirrors" and not set(row.refs) <= names:
             return None, "A mirror frame mixes moving nodes and stationary anchors."
@@ -662,6 +718,7 @@ def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, e
     mapping, reason, evidence = attachment_mapping(
         nodes, rows, names, transform, excluded_parts,
         lambda a, b, t: _equivalent_owners(nodes, rows, a, b, t),
+        companion_targets,
     )
     if mapping is None:
         return None, reason
@@ -683,14 +740,20 @@ def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, e
         if any(name not in mapping for name in row.refs):
             return None, "Physical row contains an unresolved node reference."
         old_points = [nodes[name].position for name in row.refs]
-        new_points = [targets.get(name, nodes[mapping[name]].position) for name in row.refs]
+        new_points = [combined_targets.get(name, nodes[mapping[name]].position) for name in row.refs]
         for i in range(len(old_points)):
             for j in range(i):
                 old_length = _distance(old_points[i], old_points[j])
                 new_length = _distance(new_points[i], new_points[j])
                 if old_length < 1e-8 or new_length < 1e-8:
                     return None, "Attachment contains a degenerate constraint."
-                if row.key not in changed_mounts and abs(old_length - new_length) > min(ATTACHMENT_TOLERANCE, old_length * 0.002):
+                # 2026-10-25: stage2.lua/processTriangles hands obj:setTriangle
+                # node ids with aero, pressure and collision settings only; a
+                # triangle (or a quad's pair) stores no rest shape. The
+                # Percheron dash cage's triangles span the cab's c21ll/c21rr,
+                # which sit 30.9 mm off mirror.
+                if (row.section not in {"triangles", "quads"} and row.key not in changed_mounts
+                        and abs(old_length - new_length) > min(ATTACHMENT_TOLERANCE, old_length * 0.002)):
                     return None, "Attachment would change a constraint's rest geometry."
         replacements = {}
         for index, key in enumerate(row.header):
@@ -748,8 +811,15 @@ def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, e
     return (targets, edits, mapping, evidence), "Verified attachments with intact moving mechanisms and compensated visual frames."
 
 
-def plan_jbeam_structures(core, context, config_name, selected, modes, magnitudes, hand, excluded_parts=()):
-    """Plan atomic, evidenced node/constraint changes; rejected candidates no-op."""
+def plan_jbeam_structures(core, context, config_name, selected, modes, magnitudes, hand, excluded_parts=(),
+                          symmetry_tolerance=0.0, swap_sources=None, *, _defer_coupled_bindings=False):
+    """Plan atomic, evidenced node/constraint changes; rejected candidates no-op.
+
+    ``symmetry_tolerance`` (metres) widens only the existing-support check in
+    jbeam_structure_bindings; every acceptance beyond its exact threshold is
+    recorded on the decision as ``mirrorDeviations``. ``swap_sources`` maps
+    each Swap Mesh mesh to the twin whose reflected art it renders.
+    """
     positions = core.selected_node_positions_for_config(context, config_name)
     nodes, rows, documents, repeated, unreadable = _read_graph(core, context, selected, positions)
     if unreadable:
@@ -757,25 +827,97 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
             "meshes": sorted(modes), "status": "visual-only",
             "reason": "Selected JBeam graph could not be fully read.", "parts": sorted(unreadable),
         }])
-    from beamxp.jbeam_structure_bindings import existing_bindings, moved_bindings
+    from beamxp.core.models import ResolvedMeshPosition
+    from beamxp.jbeam_structure_bindings import (
+        SUPPORT_MAX_VERTICES,
+        existing_bindings,
+        moved_bindings,
+    )
+    from beamxp.jbeam_structure_visuals import effective_row_text
+
+    def row_cloud(row, max_points=SUPPORT_MAX_VERTICES):
+        try:
+            matrix = core.flexbody_row_source_matrix(effective_row_text(row.header, row.effective), (), {})
+        except (TypeError, ValueError, KeyError):
+            return None
+        placement = ResolvedMeshPosition((0.0, 0.0, 0.0), (tuple(tuple(line) for line in matrix),))
+        return core.vertex_cloud_for_resolved_placement(context, row.effective["mesh"], placement,
+                                                        max_points=max_points)
+
+    def transform_for(mesh):
+        return _mesh_transform(core, context, config_name, mesh, modes, magnitudes, hand) if isinstance(mesh, str) else None
+
     binding_edits, binding_decisions, handled = existing_bindings(
         core, nodes, rows,
         lambda mesh: _mesh_transform(core, context, config_name, mesh, modes, magnitudes, hand),
         set(excluded_parts),
+        symmetry_tolerance,
+        swap_sources,
     )
-    seeds, decisions, consumers = _seed_candidates(core, context, config_name, nodes, rows, modes, magnitudes, hand, handled)
     couplers = _coupler_dependencies(rows, documents)
+    if _defer_coupled_bindings:
+        whole_seeds, _, whole_consumers = _seed_candidates(
+            core, context, config_name, nodes, rows, modes, magnitudes, hand, set())
+        coupled_nodes = set()
+        for _, names, transform in whole_seeds:
+            names = _assembly_closure(nodes, rows, names, transform, whole_consumers, couplers)
+            if any(valid and refs & names and refs <= names for _, _, refs, valid, _ in couplers):
+                coupled_nodes.update(names)
+        coupled_groups = {group for name in coupled_nodes for group in nodes[name].groups}
+        deferred_meshes = {mesh for decision in binding_decisions
+                           if coupled_groups.intersection(decision.get("sourceGroups", [])
+                                                          + decision.get("targetGroups", []))
+                           for mesh in decision["meshes"]}
+        deferred_rows = {row.key for row in rows if row.section in VISUAL_SECTIONS
+                         and row.effective.get("mesh") in deferred_meshes}
+        handled.difference_update(deferred_rows)
+        binding_edits = {key: value for key, value in binding_edits.items() if key not in deferred_rows}
+        binding_decisions = [decision for decision in binding_decisions
+                             if not deferred_meshes.intersection(decision["meshes"])]
+    seeds, decisions, consumers = _seed_candidates(core, context, config_name, nodes, rows, modes, magnitudes, hand, handled)
+    from beamxp.jbeam_structure_shared import (
+        shared_binding_candidates,
+        shared_binding_support,
+    )
+    blocked_meshes = {mesh for mesh, mode in modes.items() if mode != core.MODE_SKIP and transform_for(mesh) is None}
+    recovered = shared_binding_candidates(
+        core, nodes, rows, transform_for,
+        {mesh for decision in decisions if decision["reason"] == SHARED_BINDING_REASON for mesh in decision["meshes"]},
+        {name for _, names, _ in seeds for name in names}, set(excluded_parts),
+        lambda row: row_cloud(row, max_points=2**63 - 1), blocked_meshes,
+    )
+    candidates = [(meshes, _assembly_closure(nodes, rows, names, transform, consumers, couplers), transform, None)
+                  for meshes, names, transform in seeds]
+    # 2026-10-26: Recovered shared bindings have checked exactly these nodes;
+    # neither ownership closure nor coordinated planning may extend that set.
+    candidates += [(item["meshes"], item["nodes"], item["transform"], item) for item in recovered]
     plan = StructurePlan(edits=binding_edits, decisions=decisions + binding_decisions, before_positions=dict(positions))
-    accepted = []
-    for meshes, names, transform in seeds:
-        names = _assembly_closure(nodes, rows, names, transform, consumers, couplers)
-        result, reason = _candidate_edits(core, nodes, rows, documents, repeated, names, transform, set(excluded_parts), couplers)
+
+    def evaluate(index, companions=None):
+        meshes, names, transform, recovery = candidates[index]
+        result, reason = _candidate_edits(core, nodes, rows, documents, repeated, names, transform,
+                                          set(excluded_parts), couplers, companions)
+        if result and recovery is not None:
+            if any(name in result[2] and result[2][name] != target for name, target in recovery["anchors"].items()):
+                result, reason = None, "Visual supports disagree with the physical attachment mapping."
+            else:
+                result[2].update(recovery["anchors"])
+                result[3]["sharedBinding"] = recovery["evidence"]
         if result:
             bindings = moved_bindings(core, nodes, rows, meshes, result[0], result[2], result[1])
             if bindings is None:
                 result, reason = None, "A physical binding needs an uneditable node group."
             else:
                 result[3]["bindings"] = bindings
+        return result, reason
+
+    from beamxp.jbeam_structure_coupled import coordinate_candidates
+    evaluations = [evaluate(index) for index in range(len(candidates))]
+    coordinated = coordinate_candidates(nodes, rows, candidates, evaluations, evaluate)
+    accepted = []
+    accepted_indices = {}
+    shared_checks = []
+    for index, ((meshes, names, transform, recovery), (result, reason)) in enumerate(zip(candidates, evaluations)):
         status = "fixed" if result else "visual-only"
         if reason in {"Structure already occupies the requested position.", "Existing structure already covers the transformed geometry."}:
             status = "existing"
@@ -783,12 +925,16 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
         plan.decisions.append(decision)
         if result:
             decision["attachments"] = result[3]
+            accepted_indices[index] = len(accepted)
+            if recovery is not None:
+                shared_checks.append((len(accepted), recovery))
             accepted.append((result, decision))
+    coordinated = [{accepted_indices[index] for index in group} for group in coordinated]
     # 2026-10-20: Independent candidates cannot rely on anchors another
     # candidate moves, or issue different edits to the same physical row.
     conflicts = set()
     reserved_groups = {group for decision in binding_decisions
-                       for group in decision["sourceGroups"] + decision["targetGroups"]}
+                       for group in decision.get("sourceGroups", []) + decision.get("targetGroups", [])}
     reserved_nodes = {name for name, node in nodes.items() if reserved_groups.intersection(node.groups)}
     for i, ((targets, edits, mapping, _), _) in enumerate(accepted):
         if reserved_nodes.intersection(targets):
@@ -796,8 +942,25 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
         for j, ((other_targets, other_edits, other_mapping, _), _) in enumerate(accepted[i + 1:], i + 1):
             anchors = set(mapping.values()) - set(targets)
             other_anchors = set(other_mapping.values()) - set(other_targets)
-            if anchors & other_targets.keys() or other_anchors & targets.keys() or any(edits[key] != other_edits[key] for key in edits.keys() & other_edits.keys()):
+            together = any(i in group and j in group for group in coordinated)
+            if ((not together and (anchors & other_targets.keys() or other_anchors & targets.keys()))
+                    or any(edits[key] != other_edits[key] for key in edits.keys() & other_edits.keys())):
                 conflicts.update((i, j))
+    for index, recovery in shared_checks:
+        other_positions = {name: point for other, ((targets, _, _, _), _) in enumerate(accepted)
+                           if other != index for name, point in targets.items()}
+        checked = shared_binding_support(
+            core, nodes, rows, recovery, transform_for, set(excluded_parts),
+            lambda row: row_cloud(row, max_points=2**63 - 1), other_positions, blocked_meshes,
+        )
+        if checked is None:
+            conflicts.add(index)
+        else:
+            accepted[index][0][3]["sharedBinding"]["protectedMeshes"] = checked
+    for group in coordinated:
+        if group & conflicts:
+            conflicts.update(group)
+    displaced = set()
     for i, ((targets, edits, _, evidence), decision) in enumerate(accepted):
         if i in conflicts:
             decision.update(status="visual-only", reason="Candidate conflicts with another physical transformation.")
@@ -806,4 +969,85 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
             for key, replacements in edits.items():
                 plan.edits.setdefault(key, {}).update(replacements)
             plan.visual_parts.update(evidence["visualParts"])
+            # 2026-10-25: A merged assembly keeps reflection precedence, but
+            # a child whose requested placement differs still needs support
+            # validation. Do not let the assembly's fixed status exempt it.
+            displaced.update(
+                mesh for name, target in targets.items() for mesh, transform in consumers[name]
+                if mesh in decision["meshes"] and transform is not None
+                and _distance(_apply(transform, nodes[name].position), target) > 1e-7
+            )
+    if displaced:
+        for decision in plan.decisions:
+            if decision["status"] in {"fixed", "existing", "rebound"}:
+                decision["meshes"] = [mesh for mesh in decision["meshes"] if mesh not in displaced]
+        plan.decisions.extend({"meshes": [mesh], "status": "visual-only", "reason": RIDES_ON_MOVED_REASON}
+                              for mesh in sorted(displaced))
+    # 2026-10-25: A child left on a structure another transform moved (the
+    # Percheron's gauges and shifter on its mirrored dash cage) is a different
+    # concern from one that never moved: its art stays put, its nodes did not.
+    # A mesh converted physically through another binding is not a rider; its
+    # rejected binding is only an intermediate decision.
+    physical = {mesh for decision in plan.decisions if decision["status"] in {"fixed", "existing", "rebound"}
+                for mesh in decision["meshes"]}
+    riders = {mesh for name in plan.report()["movedNodes"] for mesh, _ in consumers[name]} - physical
+    riding = [decision for decision in plan.decisions
+              if decision["status"] == "visual-only" and decision["reason"] in {SHARED_BINDING_REASON, RIDES_ON_MOVED_REASON}
+              and riders.intersection(decision["meshes"])]
+    for decision in riding:
+        decision["reason"] = RIDES_ON_MOVED_REASON
+    # 2026-10-25: Whatever stopped a mesh's physical plan, its art may still
+    # sit on the nodes it already binds; jbeam_structure_bindings measures it
+    # per vertex and per row.
+    unsupported = {mesh for decision in plan.decisions if decision["status"] == "visual-only"
+                   for mesh in decision["meshes"]} - physical
+    from beamxp.jbeam_structure_bindings import vertex_support_bindings
+
+    support_edits, supported = vertex_support_bindings(
+        core, nodes, rows, {**positions, **plan.positions},
+        lambda mesh: _mesh_transform(core, context, config_name, mesh, modes, magnitudes, hand),
+        unsupported, {mesh for decision in riding for mesh in decision["meshes"]}, set(excluded_parts),
+        row_cloud, symmetry_tolerance,
+    )
+    for key, replacements in support_edits.items():
+        plan.edits.setdefault(key, {}).update(replacements)
+    settled = {decision["meshes"][0] for decision in supported}
+    plan.decisions = [decision for decision in plan.decisions
+                      if not (decision["status"] == "visual-only" and decision["meshes"]
+                              and set(decision["meshes"]) <= settled)] + supported
+    # 2026-10-25: Excluded parts are converted by another path (an authored
+    # swap, an Equivalent Parts selection or relocation, a slot-moved seat).
+    # The seeding step still judged their rows, so the Percheron 8x8's
+    # mirrors read as visual-only although the build replaces both parts.
+    owners = defaultdict(set)
+    for row in rows:
+        if row.section in VISUAL_SECTIONS and isinstance(row.effective.get("mesh"), str):
+            owners[row.effective["mesh"]].add(row.part)
+    separate = {mesh for mesh, parts in owners.items() if parts <= set(excluded_parts)}
+    mentioned = {mesh for decision in plan.decisions for mesh in decision["meshes"]} & separate
+    plan.decisions = [decision for decision in plan.decisions
+                      if not (decision["meshes"] and set(decision["meshes"]) <= separate)]
+    plan.decisions += [{"meshes": [mesh], "status": "separate", "reason": SEPARATE_REASON}
+                       for mesh in sorted(mentioned)]
+    # 2026-10-26: Rebinding a symmetric subset can strand an asymmetric latch
+    # on the same mechanism. Try complete physical ownership atomically;
+    # retain the original plan unless every previously supported mesh remains
+    # supported and at least one fallback is resolved. All attachment,
+    # controller and conflict checks above still apply to the alternative.
+    if not _defer_coupled_bindings and any(
+        decision["status"] == "visual-only" and decision["reason"] ==
+        "Coupler controller does not have a complete, supported moving frame."
+        for decision in plan.decisions
+    ):
+        alternative = plan_jbeam_structures(
+            core, context, config_name, selected, modes, magnitudes, hand, excluded_parts,
+            symmetry_tolerance, swap_sources, _defer_coupled_bindings=True)
+
+        def supported(candidate):
+            return {mesh for decision in candidate.decisions
+                    if decision["status"] in {"fixed", "existing", "rebound", "separate"}
+                    for mesh in decision["meshes"]}
+
+        if supported(plan) < supported(alternative):
+            return alternative
     return plan

@@ -5945,6 +5945,17 @@ def build_batch(
     elif not write_zip:
         emit_stage(8, "package", "Packaging skipped for this build", current=1, total=1)
 
+    structure_concerns: dict[str, object] = {}
+    structure_report = output_vehicle_dir / "jbeam" / "structure_fixes.report.json"
+    if conversion.get("fixJbeamStructures") is True and structure_report.is_file():
+        from beamxp.jbeam_structure_report import write_structure_concerns
+
+        structure_concerns = write_structure_concerns(
+            structure_report,
+            context.project_dir,
+            vehicle=context.vehicle_id,
+            tolerance_mm=normalized_symmetry_tolerance_mm(conversion.get("structureSymmetryToleranceMm")),
+        )
     save_conversion(context, conversion)
     emit_stage(8, "complete", "Build complete.", current=1, total=1)
     return BuildResult(
@@ -5957,6 +5968,7 @@ def build_batch(
         plate_summary=plate_summary,
         installed_plates_zip=installed_plates_zip,
         texture_correction=texture_correction_report,
+        structure_concerns=structure_concerns,
     )
 
 __all__ = ['generated_mesh_scope', 'relocation_meshes', 'MOD_AUTHOR', 'MOD_VERSION', 'package_stem_for_context', 'package_name_for_context', 'mod_id_for_context', 'showcase_preview_for_build', 'mod_description_bbcode', 'write_mod_info', 'selected_variant_targets', 'selected_output_plans', 'split_authored_hand_drive_targets', 'texture_correction_asset_archives', 'export_texture_correction_artifacts', 'prune_unused_texture_correction_assets', 'baked_mesh_copies_by_target', 'baked_flexbody_copy_placements', 'integrate_texture_correction_artifacts', 'build_batch']

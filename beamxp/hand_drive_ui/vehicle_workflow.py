@@ -225,6 +225,7 @@ class VehicleWorkflowMixin:
         "install_button",
         "blender_button",
         "fix_jbeam_structures_check",
+        "structure_tolerance_spin",
     )
 
     def _vehicle_controls_enabled(self) -> bool:
@@ -435,6 +436,25 @@ class VehicleWorkflowMixin:
 
     def _sync_fix_jbeam_structures_to_ui(self) -> None:
         self.fix_jbeam_structures_var.set(self.conversion.get("fixJbeamStructures") is True)
+        tolerance = core.normalized_symmetry_tolerance_mm(self.conversion.get("structureSymmetryToleranceMm"))
+        self.structure_tolerance_var.set(f"{tolerance:g}")
+
+    def _structure_tolerance_changed(self) -> None:
+        try:
+            value = float(self.structure_tolerance_var.get().strip() or 0)
+        except ValueError:
+            value = None
+        tolerance = core.normalized_symmetry_tolerance_mm(value) if value is not None else (
+            core.normalized_symmetry_tolerance_mm(self.conversion.get("structureSymmetryToleranceMm"))
+        )
+        self.structure_tolerance_var.set(f"{tolerance:g}")
+        if tolerance == self.conversion.get("structureSymmetryToleranceMm"):
+            return
+        self.conversion["structureSymmetryToleranceMm"] = tolerance
+        self.status_var.set(
+            f"Symmetry tolerance {tolerance:g} mm: nodes this close to a mirror image count as existing support"
+            if tolerance else "Symmetry tolerance 0 mm: existing support needs exact mirror images"
+        )
 
     def _fix_jbeam_structures_changed(self) -> None:
         enabled = self.fix_jbeam_structures_var.get()

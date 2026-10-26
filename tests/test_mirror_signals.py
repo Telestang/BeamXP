@@ -8,6 +8,7 @@ and leave the rest alone.
 """
 from __future__ import annotations
 
+import json
 import re
 import unittest
 from pathlib import Path
@@ -408,6 +409,35 @@ class SwappedBeamPreloadTests(unittest.TestCase):
         self.assertIn('["mi4l", "d8l",  {"beamPrecompression":1.0}]', out)
         self.assertIn('["mi1l", "mi2l"]', out)
         self.assertIn('{"beamSpring":401000}', out)
+
+    def test_swapped_preload_preserves_local_damage_relationships(self) -> None:
+        # 2026-10-25: Swap Mesh changes art and tuning, while a receiving
+        # door beam must still break with the hinge on its own side.
+        for side, other in (("L", "R"), ("R", "L")):
+            for own in ({"breakGroup": f"hinge_{side}", "breakGroupType": 1,
+                         "deformGroup": [f"glass_{side}", f"panel_{side}"]}, {}):
+                with self.subTest(side=side, own=own):
+                    local = self._part(side, 0.94).replace(
+                        '{"beamPrecompression":0.94}', json.dumps({"beamPrecompression": 0.94, **own}))
+                    twin = self._part(other, 0.85).replace(
+                        '{"beamPrecompression":0.85}', json.dumps({"beamPrecompression": 0.85,
+                         "breakGroup": f"hinge_{other}", "breakGroupType": 0, "deformGroup": f"glass_{other}"}))
+                    context = self._context()
+                    context.part_body_index = {f"veh_mirror_{side}": (local, "mirrors.jbeam"),
+                                               f"veh_mirror_{other}": (twin, "mirrors.jbeam")}
+                    got = core.swapped_beam_options(context, local, self.MODES, self.SOURCES)
+                    self.assertEqual(json.loads(got[(f"mi2{side.lower()}", f"d8{side.lower()}")]),
+                                     {"beamPrecompression": 0.85, **own})
+
+    def test_damage_group_names_alone_do_not_require_a_beam_rewrite(self) -> None:
+        context = self._context()
+        for side in ("L", "R"):
+            body = self._part(side, 1.0).replace('{"beamPrecompression":1.0}',
+                                                 '{"breakGroup":"hinge_' + side + '","breakGroupType":1}')
+            context.part_body_index[f"veh_mirror_{side}"] = (body, "mirrors.jbeam")
+        for side in ("L", "R"):
+            self.assertEqual(core.swapped_beam_options(context, context.part_body_index[f"veh_mirror_{side}"][0],
+                                                      self.MODES, self.SOURCES), {})
 
 
 class MirrorRowReflectionTests(unittest.TestCase):

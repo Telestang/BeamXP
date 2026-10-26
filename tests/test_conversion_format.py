@@ -141,6 +141,22 @@ class ConversionFormatTests(unittest.TestCase):
                 self.assertTrue(loaded)
                 self.assertIs(reloaded["fixJbeamStructures"], enabled)
 
+    def test_symmetry_tolerance_round_trips_and_rejects_junk(self) -> None:
+        conversion, _ = core.load_or_create_conversion(self.context)
+        self.assertEqual(conversion["structureSymmetryToleranceMm"], 0.0)
+        conversion["structureSymmetryToleranceMm"] = 28.5
+        core.save_conversion(self.context, conversion)
+        self.assertEqual(self.saved()["structureSymmetryToleranceMm"], 28.5)
+        reloaded, _ = core.load_or_create_conversion(self.context)
+        self.assertEqual(reloaded["structureSymmetryToleranceMm"], 28.5)
+        for junk in ("28", -1, True, float("nan"), float("inf"), None):
+            with self.subTest(junk=junk):
+                self.assertEqual(core.normalized_symmetry_tolerance_mm(junk), 0.0)
+        imported, _ = core.import_matching_conversion(self.context, reloaded, {"structureSymmetryToleranceMm": 5})
+        self.assertEqual(imported["structureSymmetryToleranceMm"], 5.0)
+        kept, _ = core.import_matching_conversion(self.context, imported, {})
+        self.assertEqual(kept["structureSymmetryToleranceMm"], 5.0)
+
     def test_import_carries_jbeam_opt_in_and_preserves_it_for_older_configs(self) -> None:
         conversion, _ = core.load_or_create_conversion(self.context)
         for imported, expected in (

@@ -547,6 +547,31 @@ def slot_plan_placed_parts(
     return {part_id: tuple(sorted(slots)) for part_id, slots in placed.items()}
 
 
+def slot_plan_node_positions(
+    context: VehicleContext,
+    config_name: str,
+    plan: dict[str, object] | None,
+) -> dict[str, tuple[float, float, float]]:
+    """Where the trim's nodes sit once an Equivalent Parts plan is applied.
+
+    2026-10-25: a part the plan fits brings its own nodes under the ids the
+    trim's part used. The Percheron 8x8 swaps its left basic mirror for the
+    left black one, whose ``mi11l`` sits 155 mm lower; measuring that part's
+    mirror plane from the trim's ``mi11l`` dropped the glass by as much.
+    """
+    if not plan:
+        return {}
+    pc = load_context_pc(context, context.variants[config_name].pc_path)
+    apply_hand_authored_group(pc, plan)
+    resolved = resolve_selected_parts(
+        pc,
+        context.jbeam_texts,
+        vehicle_id=context.source_vehicle_id,
+        part_body_index=context.part_body_index,
+    )
+    return selected_node_positions_for_parts(resolved, context.jbeam_texts, context.part_body_index)
+
+
 def placed_swap_mesh_modes(object_modes: dict[str, str]) -> dict[str, str]:
     """The modes a plan-placed part is converted under: its Swap Mesh alone.
 
@@ -1361,8 +1386,9 @@ def _relocation_clone_body(
             if mesh in meshes
         },
         light_pattern_slot_types=light_pattern_bulb_slot_types(context),
+        mirror_rows_crossing=True,
     )
-    return relocate_part_for_slot(
+    body = relocate_part_for_slot(
         body,
         SlotRelocation(
             source_slot=source_slot,
@@ -1377,6 +1403,22 @@ def _relocation_clone_body(
         rewrite_context["known_groups"],
         rewrite_context["slot_map"],
         rewrite_context["known_slots"],
+    )
+    from beamxp.jbeam_relocation_damage import isolate_relocated_damage_groups
+
+    # 2026-10-25: A basic mirror relocated to R can coexist with a different
+    # L mirror carrying the same original breakGroup. Ownership comes from
+    # the selected source tree, so unused alternatives do not block isolation.
+    source_bodies = rewrite_context.setdefault("damage_source_bodies", {})
+    if config_name not in source_bodies:
+        source_bodies[config_name] = {
+            part: found[0]
+            for part in selected_parts_for_config(context, config_name)["parts"]
+            if (found := part_body_for_context(context, part)) is not None
+        }
+    return isolate_relocated_damage_groups(
+        body, new_part_id,
+        [text for part, text in source_bodies[config_name].items() if part != source_part_id],
     )
 
 
@@ -1560,11 +1602,24 @@ def swapped_beam_options(
                 theirs[key] = ""  # two twins disagree; take neither
             else:
                 theirs.setdefault(key, options)
-    return {
-        pair: theirs[pair]
-        for pair, options in mine.items()
-        if pair in theirs and theirs[pair] and theirs[pair] != options
-    }
+    swapped_options = {}
+    for pair, options in mine.items():
+        if pair not in theirs or not theirs[pair] or theirs[pair] == options:
+            continue
+        own = parse_beamng_json(options or "{}", label="local beam options")
+        twin = parse_beamng_json(theirs[pair], label="counterpart beam options")
+        # 2026-10-25: vehicle/beamstate.lua beamBroken/breakBreakGroup link
+        # beams by breakGroup and breakGroupType; breakMaterial uses deformGroup.
+        # Swap Mesh keeps this row's nodes, so its damage relationships must
+        # stay here too. Copying doorhinge_R_a onto L left three weak beams
+        # attached after the L hinge broke. An omitted key keeps inheritance.
+        for key in ("breakGroup", "breakGroupType", "deformGroup"):
+            twin.pop(key, None)
+            if key in own:
+                twin[key] = own[key]
+        if twin != own:
+            swapped_options[pair] = json.dumps(twin, separators=(",", ":"), ensure_ascii=False)
+    return swapped_options
 
 
 def rewrite_beam_options(array_text: str, options_by_pair: dict[tuple[str, str], str]) -> str:
@@ -2004,8 +2059,18 @@ def write_generated_jbeam_and_configs(
             structure_plan = plan_jbeam_structures(
                 core, context, config_name, selected, object_modes,
                 translate_magnitudes, target_hand, excluded_structure_parts,
+                normalized_symmetry_tolerance_mm(conversion.get("structureSymmetryToleranceMm")) / 1000.0,
+                {mesh: source for mesh, source in structural_sources.items()
+                 if object_modes.get(mesh) == MODE_MIRROR_STRUCTURAL},
             )
             structure_reports[config_name] = structure_plan.report()
+            # 2026-10-25: the concerns report groups visual-only meshes by the
+            # transform the user chose, so an unintended one stands out.
+            structure_reports[config_name]["meshModes"] = {
+                mesh: object_modes[mesh]
+                for decision in structure_plan.decisions for mesh in decision.get("meshes", [])
+                if mesh in object_modes
+            }
         # Built once for the whole trim: a trigger names a control, not the part
         # it happens to be filed under, so attribution has to see every mesh the
         # config selected rather than only the declaring part's.
@@ -2052,6 +2117,10 @@ def write_generated_jbeam_and_configs(
             placed_clones[part_id] = placed_id
 
         trim_mirror_rows = mirror_rows_for_parts(context, selected_part_ids)
+        plan_node_positions = (
+            {**prop_node_positions, **slot_plan_node_positions(context, config_name, slot_plan)}
+            if placed_clones else prop_node_positions
+        )
 
         # A part the trim already selects, and the plan left alone, converts as
         # it always has; anything else the plan brings in converts as placed.
@@ -2060,11 +2129,16 @@ def write_generated_jbeam_and_configs(
             for part_id in placed_clones
             if part_id in authored_parts or part_id not in selected_part_ids
         }
-        clone_tasks = [
+        # 2026-10-25: placed parts first. The generated pass also walks slot
+        # defaults the trim does not select, and the Percheron's left door
+        # defaults to the very mirror Equivalent Parts places there; cloned
+        # first under the same id, that copy measured its planes from the
+        # trim's left basic mirror nodes and the placed clone was skipped.
+        clone_tasks = [(part_id, True) for part_id in sorted(placed_tasks)] + [
             (part_id, False)
             for part_id in sorted(selected_part_ids | set(generated_parts_for_source))
             if part_id not in authored_parts
-        ] + [(part_id, True) for part_id in sorted(placed_tasks)]
+        ]
         for source_part_id, placed in clone_tasks:
             found = part_body_for_context(context, str(source_part_id))
             if found is None:
@@ -2073,6 +2147,8 @@ def write_generated_jbeam_and_configs(
             if _generated_clone_excluded(str(source_part_id), part_body, node_mirror_map):
                 continue
             part_modes = placed_modes if placed else object_modes
+            # A placed part sits on its own nodes, not the trim part's it replaced.
+            part_node_positions = plan_node_positions if placed else prop_node_positions
             # A placed part is not in the trim's physical plan.
             part_structure = None if placed else structure_plan
             part_meshes = part_mesh_names_for_context(context, str(source_part_id))
@@ -2143,7 +2219,7 @@ def write_generated_jbeam_and_configs(
                     flexbody_row_transforms[mesh] = ("mirror", 0.0)
             mirror_plane_sources = mirror_plane_sources_for_meshes(
                 mesh_hits, part_modes, trim_mirror_rows, structural_sources,
-                prop_node_positions,
+                part_node_positions,
             )
             # An indicator repeater is a lamp inside a lens. Swap the lens for
             # the other side's and the lamp has to travel with it, or it goes
@@ -2221,7 +2297,7 @@ def write_generated_jbeam_and_configs(
                 part_modes,
                 translate_magnitudes,
                 target_hand,
-                prop_node_positions,
+                part_node_positions,
                 inherited_options,
             )
             trigger_owners = (
@@ -2235,7 +2311,7 @@ def write_generated_jbeam_and_configs(
                 conversion,
                 context,
                 part_body,
-                prop_node_positions,
+                part_node_positions,
                 target_hand,
             )
 
@@ -2257,7 +2333,7 @@ def write_generated_jbeam_and_configs(
                     flexbody_row_transforms,
                     prop_globals,
                     prop_row_transforms,
-                    prop_node_positions,
+                    part_node_positions,
                     node_mirror_map,
                     inherited_options,
                     shared_bake,
@@ -2805,6 +2881,7 @@ def full_vehicle_preview_payload(
         MODE_REPLACE_SOURCE,
     }
     source_meshes = structural_mirror_sources(context, conversion, object_modes)
+    reflected_swap_rows = swap_mesh_reflections(object_modes, source_meshes)
     rotation_counts: dict[str, int] = {}
 
     dae_index: dict[tuple[str, str], int] = {}
@@ -3150,6 +3227,8 @@ def full_vehicle_preview_payload(
         force_mode: str | None = None,
         row_meshes: dict[str, str] | None = None,
         row_parent_mesh: str = "",
+        relocated: bool = False,
+        view: str = "",
     ) -> None:
         skip_child_roots = skip_child_roots or set()
         row_meshes = row_meshes or {}
@@ -3175,9 +3254,33 @@ def full_vehicle_preview_payload(
                     mode = force_mode or object_modes.get(mesh, MODE_SKIP)
                     if force_mode is None and mode == MODE_SKIP and equivalent_path_changed(slot_path):
                         mode = "equivalent"
-                    geometry_mesh = mesh if force_mode == MODE_REPLACE_SOURCE else source_meshes.get(mesh, mesh)
-                    obj = context.objects.get(geometry_mesh)
-                    if obj is None or not obj.dae_path:
+                    # 2026-10-25: a forced Mirror is a relocated part, which the
+                    # build clones with its own meshes reflected
+                    # (_relocation_clone_body). Its rows' Swap Mesh sources are
+                    # not its geometry: reading them drew the Percheron's
+                    # relocated left mirror as the right art reflected, back on
+                    # the left over the Equivalent Parts mirror.
+                    geometry_mesh = (mesh if force_mode in (MODE_REPLACE_SOURCE, MODE_MIRROR)
+                                     else source_meshes.get(mesh, mesh))
+                    resolved_view = (
+                        ("converted" if (slot_path, part_id) not in source_slot_parts else "")
+                        if view == "auto" else view
+                    )
+                    # 2026-10-25: Original layout is the stock part tree, so a
+                    # row there shows its own mesh. A row that renders another
+                    # mesh once converted (Swap Mesh's twin, Replace Source's
+                    # source) is therefore two instances, one per view; the
+                    # views share one triangle index and cannot swap geometry.
+                    if resolved_view == "stock":
+                        variants = [(mesh, "stock")]
+                    elif resolved_view == "converted" or geometry_mesh == mesh:
+                        variants = [(geometry_mesh, resolved_view)]
+                    else:
+                        variants = [(geometry_mesh, "converted"), (mesh, "stock")]
+                    objects = [(context.objects.get(name), name, variant_view) for name, variant_view in variants]
+                    objects = [(obj, name, variant_view) for obj, name, variant_view in objects
+                               if obj is not None and obj.dae_path]
+                    if not objects:
                         skipped.setdefault(mesh, "no DAE geometry indexed")
                         continue
                     if kind == "prop" and not prop_row_nodes_present(row, selected_nodes_for_tree):
@@ -3202,36 +3305,106 @@ def full_vehicle_preview_payload(
                     if math.hypot(world[0][3], world[1][3], world[2][3]) > PREVIEW_FAR_LIMIT:
                         skipped.setdefault(mesh, "placed far outside the vehicle (hidden by its jbeam)")
                         continue
-                    instances.append(
-                        {
-                            "dae": dae_ref(obj),
-                            "node": obj.id,
-                            "node_names": preview_node_names(obj),
-                            "mesh": mesh,
-                            "instance_ref": mesh_instance_ref(mesh, slot_path),
-                            **({"row_mesh": row_meshes[mesh]} if mesh in row_meshes else {}),
-                            **({"row_parent_mesh": row_parent_mesh} if row_parent_mesh and mesh in row_meshes else {}),
-                            "part": part_id,
-                            "part_instance": instance_id,
-                            "slot_path": slot_path,
-                            "kind": kind,
-                            "mode": mode if target_hand is not None else MODE_SKIP,
-                            "matrix": matrix4_flat(final_matrix(mesh, mode, world, kind)),
-                            "stock_matrix": matrix4_flat(world),
-                            "keep_node_translation": (
-                                kind != "flex" or flexbody_row_needs_node_translation(context, geometry_mesh)
-                            ),
-                            **({"rotation_source": rotation_source} if rotation_source else {}),
-                        }
-                    )
+                    for obj, variant_mesh, variant_view in objects:
+                        # 2026-10-25: _relocation_clone_body uses the opposite
+                        # Swap Mesh row's output for this reflected flexbody.
+                        # Keep that row's UI identity even when its physical
+                        # host comes from an Equivalent Parts relocation.
+                        swap_row = reflected_swap_rows.get(mesh, "") if relocated and kind == "flex" else ""
+                        row_mesh = swap_row or row_meshes.get(mesh, "")
+                        # 2026-10-25: a converted-only mesh without a stock
+                        # table row answers to the row of the geometry it draws.
+                        if not row_mesh and variant_view == "converted" and mesh not in source_tree_meshes:
+                            row_mesh = variant_mesh if variant_mesh in source_tree_meshes else ""
+                        display_mode = MODE_MIRROR_STRUCTURAL if swap_row else "equivalent" if relocated else mode
+                        instances.append(
+                            {
+                                "dae": dae_ref(obj),
+                                "node": obj.id,
+                                "node_names": preview_node_names(obj),
+                                "mesh": mesh,
+                                # 2026-10-25: a relocated clone is drawn from its
+                                # source slot, which an Equivalent Parts selection
+                                # may refill with another part carrying the same
+                                # mesh (the Percheron's two mirror_L rows).
+                                "instance_ref": mesh_instance_ref(mesh, ("relocated:" if relocated else "") + slot_path),
+                                **({"relocated": True} if relocated else {}),
+                                **({"view": variant_view} if variant_view else {}),
+                                **({"row_mesh": row_mesh} if row_mesh else {}),
+                                **({"row_parent_mesh": row_parent_mesh} if row_parent_mesh and mesh in row_meshes else {}),
+                                "part": part_id,
+                                "part_instance": instance_id,
+                                "slot_path": slot_path,
+                                "kind": kind,
+                                # 2026-10-25: colour follows the controlling row;
+                                # placement still follows the export's reflection.
+                                "mode": display_mode if target_hand is not None else MODE_SKIP,
+                                "matrix": matrix4_flat(final_matrix(mesh, mode, world, kind)),
+                                "stock_matrix": matrix4_flat(world),
+                                "keep_node_translation": (
+                                    kind != "flex" or flexbody_row_needs_node_translation(context, variant_mesh)
+                                ),
+                                **({"rotation_source": rotation_source} if rotation_source else {}),
+                            }
+                        )
 
+    # 2026-10-25: write_generated_jbeam_and_configs points a relocation's
+    # target slot at the relocated clone (slot_updates[target_slot]), so
+    # whatever the plan tree still holds there is not built. The Percheron 8x8
+    # kept drawing its right black mirror under the relocated left basic one.
+    relocation_targets = {
+        str(relocation.get("slotPath") or "")
+        for relocation in slot_pair_plan_relocations(slot_plan)
+        if isinstance(relocation, dict) and str(relocation.get("slotPath") or "")
+    }
+    # 2026-10-25: both preview views draw one instance list, so a part only
+    # one of them has is marked for it. The Equivalent Parts plan fits parts
+    # the stock tree does not hold in that slot (converted only), and a
+    # relocation replaces a stock part the build no longer fits (stock only):
+    # "Original layout" is then the tree slotSystem resolves for the stock .pc.
+    source_slot_parts = {
+        (str(instance.get("slot_path") or "/"), str(instance.get("part_id") or ""))
+        for instance in selected_part_instances(source_selected)
+    }
+    source_tree_meshes = {
+        mesh
+        for _slot_path, source_part in source_slot_parts
+        for mesh in part_mesh_names_for_context(context, source_part)
+    }
     append_selected_instances(
         selected,
         selected_nodes,
         node_positions,
         populated_groups,
-        skip_child_roots=child_skip_paths,
+        skip_child_roots=child_skip_paths | relocation_targets,
+        view="auto",
     )
+    # 2026-10-25: Restore every displaced stock subtree, including ordinary
+    # selections. Relocation sources already supply their own stock geometry.
+    planned_slot_parts = {
+        (str(instance.get("slot_path") or "/"), str(instance.get("part_id") or ""))
+        for instance in selected_part_instances(selected)
+    }
+    relocation_paths = {
+        str(relocation.get("sourceSlotPath") or "")
+        for relocation in slot_pair_plan_relocations(slot_plan)
+        if isinstance(relocation, dict) and str(relocation.get("sourceSlotPath") or "")
+    }
+    stock_roots = relocation_targets | {
+        path for path, part_id in source_slot_parts - planned_slot_parts
+        if not any(path.startswith(root) for root in relocation_paths)
+    }
+    for target_path in sorted(stock_roots):
+        if any(target_path != root and target_path.startswith(root) for root in stock_roots):
+            continue
+        append_selected_instances(
+            source_selected,
+            source_selected_nodes,
+            source_node_positions,
+            source_populated_groups,
+            only_child_root=target_path,
+            view="stock",
+        )
     for child_selected, child_nodes, child_node_positions, child_populated_groups, root_path, root_mesh, row_meshes in child_preview_groups:
         append_selected_instances(
             child_selected,
@@ -3243,11 +3416,6 @@ def full_vehicle_preview_payload(
             row_meshes=row_meshes,
             row_parent_mesh=root_mesh,
         )
-    relocation_paths = {
-        str(relocation.get("sourceSlotPath") or "")
-        for relocation in slot_pair_plan_relocations(slot_plan)
-        if isinstance(relocation, dict) and str(relocation.get("sourceSlotPath") or "")
-    }
     for source_path in sorted(relocation_paths):
         append_selected_instances(
             source_selected,
@@ -3256,6 +3424,7 @@ def full_vehicle_preview_payload(
             source_populated_groups,
             only_child_root=source_path,
             force_mode=MODE_MIRROR,
+            relocated=True,
         )
 
     # Temporarily-shown parts that are NOT in this config's part tree: find
