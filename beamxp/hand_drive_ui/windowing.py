@@ -12,6 +12,8 @@ class WindowingMixin:
     """Window lifecycle, monitor placement, modal helpers, and Treeview sorting."""
 
     def _on_close(self) -> None:
+        if getattr(self, "_texture_preparer", None) is not None:
+            self._texture_preparer.close()
         self._close_tree_combo_editor()
         self.part_resolver.shutdown(wait=False, cancel_futures=True)
         self.part_table_builder.shutdown(wait=False, cancel_futures=True)

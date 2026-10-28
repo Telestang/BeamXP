@@ -676,6 +676,50 @@ class PartEditingMixin:
             self.status_var.set(f"Toggled visibility for {len(selected)} selected part(s)")
         return "break"
 
+    def _selected_part_shortcut_rows(self, event) -> list[tuple[str, str]]:
+        # 2026-10-27: Plain-letter toggles respect typing, modifiers and the
+        # actual selection; a stale focused row must not become an edit target.
+        focus = self.focus_get()
+        # 2026-10-27: Tk's win/tkWinPointer.c/TkWinGetModifierState uses
+        # Mod1 (0x8) for Num Lock, while Windows Alt uses 0x20000.
+        alt_mask = 0x20000 if sys.platform == "win32" else 0x8
+        if (self.context is None or getattr(self, "worker_running", False)
+                or (focus is not None and focus.winfo_class() in TYPING_WIDGET_CLASSES)
+                or int(getattr(event, "state", 0) or 0) & (0x4 | alt_mask)):
+            return []
+        return [(row, self._part_row_mesh_id(row)) for row in self.part_tree.selection()
+                if self.part_tree.exists(row) and self._part_row_mesh_id(row) in self.context.objects]
+
+    def _toggle_selected_texture_correction_shortcut(self, event) -> str | None:
+        rows = self._selected_part_shortcut_rows(event)
+        if not rows:
+            return None
+        targets = sorted({mesh for row, mesh in rows if self._texture_correction_editable(mesh, row)})
+        if not targets:
+            self.status_var.set("Texture Fix applies only to editable meshes set to Mirror or Swap Mesh")
+            return "break"
+        for mesh in targets:
+            settings = self._part_settings(mesh)
+            settings[core.PART_TEXTURE_CORRECTION_KEY] = not bool(settings.get(core.PART_TEXTURE_CORRECTION_KEY))
+        self._refresh_part_texture_correction_cells(targets)
+        self._refresh_derived_output_summary()
+        self._update_detail()
+        self.status_var.set(f"Toggled texture correction for {len(targets)} selected mesh(es)")
+        return "break"
+
+    def _toggle_selected_parts_solo_shortcut(self, event) -> str | None:
+        targets = sorted({mesh for _row, mesh in self._selected_part_shortcut_rows(event)})
+        if not targets:
+            return None
+        for mesh in targets:
+            settings = self._part_settings(mesh)
+            settings["viewerSolo"] = not bool(settings.get("viewerSolo"))
+        self._refresh_part_viewer_cells(targets)
+        self._refresh_viewer()
+        self._update_detail()
+        self.status_var.set(f"Toggled solo for {len(targets)} selected mesh(es)")
+        return "break"
+
     def _selected_part_mode_targets(self) -> tuple[list[str], list[str]]:
         """(mesh ids, row ids) the parts table would apply a transform to.
 

@@ -484,6 +484,10 @@ class VariantWorkflowMixin:
         config = self._mesh_scene_config()
         if not force and config == self._box_preview_config and self.box_preview_by_id:
             return
+        # 2026-10-27: The scene worker supplies these entries after a Config
+        # change; resolving them here blocks Tk before progress can be drawn.
+        if self.viewer_supports_scene and getattr(self, "_preview_geometry_pending", False):
+            return
         self._box_preview_config = config
         self.box_preview_by_id.clear()
         if config is None or config not in self.context.variants:

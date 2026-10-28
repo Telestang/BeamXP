@@ -28,7 +28,11 @@ from pathlib import Path
 
 import numpy as np
 
-GEOMETRY_CACHE_VERSION = 3  # 3: apply COLLADA <unit> scale (cm-authored DAEs)
+from beamxp.preview_layers import LAYER_SHADER, material_keys
+from beamxp.preview_materials import normalise
+from beamxp.preview_surfaces import Surface, geometry_attributes
+
+GEOMETRY_CACHE_VERSION = 4  # 2026-10-26: retain UV seams and material bindings.
 
 UI_STALL_LOG_MS = float(os.environ.get("BEAMXP_UI_STALL_LOG_MS", "100"))
 
@@ -236,6 +240,9 @@ class DaeGeometry:
     # node alias -> the node's OWN composed world matrix (needed to derotate
     # prop geometry: the engine drops the node ROTATION for props)
     node_matrices: dict[str, np.ndarray]
+    uvs: dict = field(default_factory=dict)
+    symbols: dict = field(default_factory=dict)
+    node_bindings: dict = field(default_factory=dict)
 
 
 def derotated_matrix(matrix: np.ndarray) -> np.ndarray:
@@ -256,26 +263,42 @@ def parse_dae_geometry(path: Path) -> DaeGeometry:
     tree = ET.parse(path)
     root = tree.getroot()
     geoms: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    uvs, symbols = {}, {}
     for geom in root.iter():
         if _local(geom.tag) == "geometry":
-            arrays = _geometry_arrays(geom)
+            arrays = geometry_attributes(geom)
             if arrays is not None:
-                geoms[geom.get("id") or ""] = arrays
+                gid = geom.get("id") or ""
+                geoms[gid], uvs[gid], symbols[gid] = arrays[:2], arrays[2], arrays[3]
 
     nodes: dict[str, list[tuple[np.ndarray, str]]] = {}
     node_matrices: dict[str, np.ndarray] = {}
+    node_bindings = {}
+    material_names = {e.get("id"): e.get("name") or e.get("id", "")
+                      for e in root.iter() if _local(e.tag) == "material"}
 
-    def walk(node: ET.Element, parent_matrix: np.ndarray) -> list[tuple[np.ndarray, str]]:
+    def walk(node: ET.Element, parent_matrix: np.ndarray):
         world = parent_matrix @ _node_local_matrix(node)
         collected: list[tuple[np.ndarray, str]] = []
+        bindings = []
         for child in node:
             tag = _local(child.tag)
             if tag == "instance_geometry":
                 gid = (child.get("url") or "").lstrip("#")
                 if gid in geoms:
                     collected.append((world, gid))
+                    materials = {}
+                    for entry in child.iter():
+                        if _local(entry.tag) == "instance_material":
+                            target = entry.get("target", "").lstrip("#")
+                            uv_set = next((int(e.get("input_set", "0")) for e in entry
+                                           if _local(e.tag) == "bind_vertex_input" and e.get("input_semantic") == "TEXCOORD"), 0)
+                            materials[entry.get("symbol", "")] = (material_names.get(target, target), uv_set)
+                    bindings.append(materials)
             elif tag == "node":
-                collected.extend(walk(child, world))
+                child_entries, child_bindings = walk(child, world)
+                collected.extend(child_entries)
+                bindings.extend(child_bindings)
         for alias in {node.get("id") or "", node.get("name") or ""}:
             alias = alias.strip()
             if not alias:
@@ -284,7 +307,8 @@ def parse_dae_geometry(path: Path) -> DaeGeometry:
                 if candidate and candidate not in nodes:
                     nodes[candidate] = collected
                     node_matrices[candidate] = world
-        return collected
+                    node_bindings[candidate] = bindings
+        return collected, bindings
 
     unit = _dae_unit_scale(root)
     root_matrix = np.diag([unit, unit, unit, 1.0])  # cm->m for cm-authored DAEs
@@ -294,23 +318,28 @@ def parse_dae_geometry(path: Path) -> DaeGeometry:
                 if _local(child.tag) == "node":
                     walk(child, root_matrix)
             break
-    return DaeGeometry(geoms=geoms, nodes=nodes, node_matrices=node_matrices)
+    return DaeGeometry(geoms=geoms, nodes=nodes, node_matrices=node_matrices,
+                       uvs=uvs, symbols=symbols, node_bindings=node_bindings)
 
 
-_geometry_memory_cache: dict[str, DaeGeometry] = {}
+_geometry_memory_cache: dict[tuple, DaeGeometry] = {}
 
 
 def load_dae_geometry(path: Path, cache_dir: Path | None = None) -> DaeGeometry:
     path = Path(path)
     try:
         stat = path.stat()
-        stamp = (stat.st_mtime_ns, stat.st_size, GEOMETRY_CACHE_VERSION)
+        stamp = (str(path.resolve()), stat.st_mtime_ns, stat.st_size, GEOMETRY_CACHE_VERSION)
     except OSError:
         stamp = None
-    key = str(path)
+    key = (str(path.resolve()), stamp)
     cached = _geometry_memory_cache.get(key)
     if cached is not None:
         return cached
+    # 2026-10-26: Replacing a source should not retain its superseded geometry.
+    for previous in list(_geometry_memory_cache):
+        if previous[0] == key[0]:
+            _geometry_memory_cache.pop(previous)
 
     pickle_path = None
     if cache_dir is not None and stamp is not None:
@@ -368,6 +397,13 @@ class SceneData:
     # Equivalent Parts clones); drawn whenever that mesh is, never selected
     # with it.
     detached: set[str] = field(default_factory=set)
+    # 2026-10-26: Immutable source references for preparation after scene upload.
+    texture_sources: tuple = ()
+    uvs: np.ndarray | None = None
+    uvs1: np.ndarray | None = None
+    surfaces: tuple[Surface, ...] = ()
+    texture_payload: dict = field(default_factory=dict)
+    texture_uv_scope: dict = field(default_factory=dict)
 
     @property
     def triangle_count(self) -> int:
@@ -429,7 +465,7 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
     for entry in dae_files:
         path = entry.get("path")
         try:
-            geometries.append(load_dae_geometry(Path(str(path)), cache_dir) if path else None)
+            geometries.append(entry.get("geometry") or (load_dae_geometry(Path(str(path)), cache_dir) if path else None))
         except Exception:
             geometries.append(None)
 
@@ -437,6 +473,7 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
     verts_stock: list[np.ndarray] = []
     tris: list[np.ndarray] = []
     color_ids: list[np.ndarray] = []
+    uv_chunks, uv1_chunks, surfaces = [], [], []
     groups: dict[str, list[tuple[int, int, int, int]]] = {}
     modes: dict[str, str] = {}
     skipped: list[str] = []
@@ -463,12 +500,16 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
             continue
         node_entries = None
         node_own_matrix = None
+        node_bindings = []
+        source_node = ""
         for candidate in inst.get("node_names") or [inst.get("node") or ""]:
             candidate = str(candidate)
             for name in (candidate, candidate.strip("_ ")):
                 node_entries = geometry.nodes.get(name)
                 if node_entries:
                     node_own_matrix = geometry.node_matrices.get(name)
+                    node_bindings = geometry.node_bindings.get(name, [])
+                    source_node = name
                     break
             if node_entries:
                 break
@@ -546,7 +587,7 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
         inst_tri_start = tri_base
         draw_entries = []
         mirror_position_stock_points = []
-        for node_matrix, gid in node_entries:
+        for entry_index, (node_matrix, gid) in enumerate(node_entries):
             verts, triangles = geometry.geoms[gid]
             full_conv = matrix_conv @ node_matrix
             full_stock = matrix_stock @ node_matrix
@@ -562,23 +603,39 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
                 conv = stock
             else:
                 conv = verts64 @ full_conv[:3, :3].T + full_conv[:3, 3]
-            draw_entries.append((conv, stock, triangles))
+            entry_bindings = node_bindings[entry_index] if entry_index < len(node_bindings) else {}
+            draw_entries.append((conv, stock, triangles, gid, entry_bindings))
         if mode == "mirrorPosition" and mirror_position_stock_points:
             stock_points = np.vstack(mirror_position_stock_points)
             center_x = float((stock_points[:, 0].min() + stock_points[:, 0].max()) * 0.5)
             delta = np.array([-2.0 * center_x, 0.0, 0.0], dtype=np.float64)
-            draw_entries = [(conv + delta, stock, triangles) for conv, stock, triangles in draw_entries]
+            draw_entries = [(conv + delta, stock, triangles, gid, bindings) for conv, stock, triangles, gid, bindings in draw_entries]
         # 2026-10-25: an instance only one view has (an Equivalent Parts part
         # the stock tree lacks, or the stock part a relocation replaces)
         # collapses to a point in the other: zero-area triangles draw nothing.
         view = str(inst.get("view") or "")
         if view in ("converted", "stock"):
             draw_entries = [
-                (conv, np.repeat(conv[:1], len(conv), axis=0), triangles) if view == "converted"
-                else (np.repeat(stock[:1], len(stock), axis=0), stock, triangles)
-                for conv, stock, triangles in draw_entries
+                (conv, np.repeat(conv[:1], len(conv), axis=0), triangles, gid, bindings) if view == "converted"
+                else (np.repeat(stock[:1], len(stock), axis=0), stock, triangles, gid, bindings)
+                for conv, stock, triangles, gid, bindings in draw_entries
             ]
-        for conv, stock, triangles in draw_entries:
+        for conv, stock, triangles, gid, bindings in draw_entries:
+            uv = np.zeros((len(conv), 2), dtype=np.float32)
+            uv1 = geometry.uvs.get(gid, {}).get(1, np.zeros_like(uv))
+            for first, end, symbol in geometry.symbols.get(gid, ()):
+                material, uv_set = bindings.get(symbol, (symbol, 0))
+                material = next((target for original, target in inst.get("material_overrides", {}).items()
+                                 if normalise(original) == normalise(material)), material)
+                authored_uvs = geometry.uvs.get(gid, {}).get(uv_set)
+                if authored_uvs is not None:
+                    indices = np.unique(triangles[first:end])
+                    uv[indices] = authored_uvs[indices]
+                source = dae_files[dae_index]
+                surfaces.append(Surface(str(source.get("zip") or ""), str(source.get("dae_path") or ""),
+                                        source_node, symbol, material, tri_base + first, tri_base + end, instance_name))
+            uv_chunks.append(uv)
+            uv1_chunks.append(uv1)
             verts_conv.append(conv.astype(np.float32))
             verts_stock.append(stock.astype(np.float32))
             tris.append(triangles.astype(np.int32) + vert_base)
@@ -635,6 +692,8 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
         # so the Original layout toggle moves the boxes with the geometry.
         verts_conv.append(points)
         verts_stock.append(stock_points)
+        uv_chunks.append(np.zeros((len(points), 2), dtype=np.float32))
+        uv1_chunks.append(np.zeros((len(points), 2), dtype=np.float32))
         tris.append(faces)
         color_ids.append(np.full(len(points), float(palette_index), dtype=np.float32))
         span = (tri_base, tri_base + len(faces), vert_base, vert_base + len(points))
@@ -668,6 +727,9 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
         pick_names=pick_names,
         trigger_names=trigger_names,
         detached=detached,
+        uvs=np.vstack(uv_chunks),
+        uvs1=np.vstack(uv1_chunks),
+        surfaces=tuple(surfaces),
     )
 
 
@@ -679,16 +741,22 @@ in vec3 in_pos;
 in float in_color;
 in float in_selected;
 in float in_dimmed;
+in vec2 in_uv;
+in vec2 in_uv1;
 out vec3 v_viewpos;
 out float v_color;
 out float v_selected;
 out float v_dimmed;
+out vec2 v_uv;
+out vec2 v_uv1;
 void main() {
     gl_Position = mvp * vec4(in_pos, 1.0);
     v_viewpos = (view * vec4(in_pos, 1.0)).xyz;
     v_color = in_color;
     v_selected = in_selected;
     v_dimmed = in_dimmed;
+    v_uv = in_uv;
+    v_uv1 = in_uv1;
 }
 """
 
@@ -698,11 +766,17 @@ uniform vec3 palette[10];
 uniform vec3 background;
 uniform float dimmed_opacity;
 uniform float alpha_scale;
+uniform sampler2D albedo;
+uniform bool use_texture;
+uniform float alpha_cutoff;
 in vec3 v_viewpos;
 in float v_color;
 in float v_selected;
 in float v_dimmed;
+in vec2 v_uv;
+in vec2 v_uv1;
 out vec4 frag;
+// LAYER_FUNCTIONS
 void main() {
     vec3 normal = normalize(cross(dFdx(v_viewpos), dFdy(v_viewpos)));
     float diffuse = abs(normal.z);                       // headlight
@@ -713,13 +787,19 @@ void main() {
     // Selection does not repaint the object: it keeps its mode colour and
     // is marked by the outline pass instead, so "what is this part set to"
     // stays readable while it is selected.
-    vec3 base = palette[index];
+    vec4 texel = use_texture ? material_texel() : vec4(palette[index], 1.0);
+    if (use_texture && texel.a < alpha_cutoff) discard;
+    vec3 base = texel.rgb;
     vec3 color = base * (0.38 + 0.62 * diffuse) + rim;
+    if (use_texture) {
+        color = mix(1.055 * pow(max(color, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055,
+                    color * 12.92, lessThanEqual(color, vec3(0.0031308)));
+    }
     // Dimmed (out-of-filter) parts recede toward the background but stay solid.
     color = mix(background, color, mix(1.0, dimmed_opacity, dimmed));
     // alpha_scale is the trigger pass painting itself half see-through; every
     // other pass leaves it at 1.0 and so draws fully opaque.
-    frag = vec4(color, alpha_scale);
+    frag = vec4(color, alpha_scale * texel.a);
 }
 """
 
@@ -761,18 +841,31 @@ PICK_VERTEX_SHADER = """
 uniform mat4 mvp;
 in vec3 in_pos;
 in float in_id;
+in vec2 in_uv;
+in vec2 in_uv1;
 flat out float v_id;
+out vec2 v_uv;
+out vec2 v_uv1;
 void main() {
     gl_Position = mvp * vec4(in_pos, 1.0);
     v_id = in_id;
+    v_uv = in_uv;
+    v_uv1 = in_uv1;
 }
 """
 
 PICK_FRAGMENT_SHADER = """
 #version 330
 flat in float v_id;
+in vec2 v_uv;
+in vec2 v_uv1;
+uniform sampler2D albedo;
+uniform bool use_texture;
+uniform float alpha_cutoff;
 out vec4 frag;
+// LAYER_FUNCTIONS
 void main() {
+    if (use_texture && material_texel().a < alpha_cutoff) discard;
     int id = int(v_id + 0.5);
     frag = vec4(
         float(id & 0xFF) / 255.0,
@@ -782,6 +875,10 @@ void main() {
     );
 }
 """
+
+# 2026-10-27: Share UV-aware material opacity with the picking pass.
+FRAGMENT_SHADER = FRAGMENT_SHADER.replace("// LAYER_FUNCTIONS", LAYER_SHADER)
+PICK_FRAGMENT_SHADER = PICK_FRAGMENT_SHADER.replace("// LAYER_FUNCTIONS", LAYER_SHADER)
 
 OUTLINE_FRAGMENT_SHADER = """
 #version 330
@@ -841,6 +938,11 @@ class GLRenderer:
             vertex_shader=PICK_VERTEX_SHADER,
             fragment_shader=PICK_FRAGMENT_SHADER,
         )
+        from beamxp.preview_texture_renderer import TextureRenderer
+
+        self.textures = TextureRenderer(self)
+        self._vbo_uv = None
+        self._vbo_uv1 = None
         palette = (
             [MODE_COLORS[m] for m in MODE_PALETTE_ORDER]
             + [TRIGGER_UNMOVED_COLOR, SELECTED_COLOR]
@@ -927,6 +1029,7 @@ class GLRenderer:
 
     def upload_scene(self, scene: SceneData) -> None:
         with _timed_ui("GLRenderer.upload_scene"):
+            self.textures.clear_scene()
             for attr in (
                 "_vbo_conv",
                 "_vbo_stock",
@@ -934,6 +1037,8 @@ class GLRenderer:
                 "_vbo_selected",
                 "_vbo_dimmed",
                 "_vbo_pickid",
+                "_vbo_uv",
+                "_vbo_uv1",
                 "_ibo",
                 "_ibo_outline",
                 "_ibo_trigger",
@@ -961,6 +1066,10 @@ class GLRenderer:
             self._vbo_conv = self.ctx.buffer(scene.verts_converted.tobytes())
             self._vbo_stock = self.ctx.buffer(scene.verts_stock.tobytes())
             self._vbo_color = self.ctx.buffer(scene.color_ids.tobytes())
+            uv = scene.uvs if scene.uvs is not None else np.zeros((len(scene.color_ids), 2), np.float32)
+            self._vbo_uv = self.ctx.buffer(uv.tobytes())
+            uv1 = scene.uvs1 if scene.uvs1 is not None else np.zeros_like(uv)
+            self._vbo_uv1 = self.ctx.buffer(uv1.tobytes())
             self._vbo_selected = self.ctx.buffer(np.zeros(len(scene.color_ids), dtype=np.float32).tobytes())
             self._vbo_dimmed = self.ctx.buffer(np.zeros(len(scene.color_ids), dtype=np.float32).tobytes())
             self._ibo = self.ctx.buffer(scene.triangles.tobytes())
@@ -971,6 +1080,8 @@ class GLRenderer:
                 (self._vbo_color, "1f", "in_color"),
                 (self._vbo_selected, "1f", "in_selected"),
                 (self._vbo_dimmed, "1f", "in_dimmed"),
+                (self._vbo_uv, "2f", "in_uv"),
+                (self._vbo_uv1, "2f", "in_uv1"),
             ]
             self._vao_conv = self.ctx.vertex_array(self.prog, layout, index_buffer=self._ibo)
             layout_stock = [
@@ -978,8 +1089,11 @@ class GLRenderer:
                 (self._vbo_color, "1f", "in_color"),
                 (self._vbo_selected, "1f", "in_selected"),
                 (self._vbo_dimmed, "1f", "in_dimmed"),
+                (self._vbo_uv, "2f", "in_uv"),
+                (self._vbo_uv1, "2f", "in_uv1"),
             ]
             self._vao_stock = self.ctx.vertex_array(self.prog, layout_stock, index_buffer=self._ibo)
+            self.textures.create_scene(scene, layout, layout_stock)
             # Same vertices, same program: only the index buffer differs, so
             # the trigger boxes can be drawn as their own pass.
             self._vao_trigger_conv = self.ctx.vertex_array(
@@ -1008,12 +1122,12 @@ class GLRenderer:
             self._vbo_pickid = self.ctx.buffer(pick_ids.tobytes())
             self._vao_pick_conv = self.ctx.vertex_array(
                 self.pick_prog,
-                [(self._vbo_conv, "3f", "in_pos"), (self._vbo_pickid, "1f", "in_id")],
+                [(self._vbo_conv, "3f", "in_pos"), (self._vbo_pickid, "1f", "in_id"), (self._vbo_uv, "2f", "in_uv"), (self._vbo_uv1, "2f", "in_uv1")],
                 index_buffer=self._ibo,
             )
             self._vao_pick_stock = self.ctx.vertex_array(
                 self.pick_prog,
-                [(self._vbo_stock, "3f", "in_pos"), (self._vbo_pickid, "1f", "in_id")],
+                [(self._vbo_stock, "3f", "in_pos"), (self._vbo_pickid, "1f", "in_id"), (self._vbo_uv, "2f", "in_uv"), (self._vbo_uv1, "2f", "in_uv1")],
                 index_buffer=self._ibo,
             )
             # Trigger boxes live in their own index buffer for the translucent
@@ -1021,12 +1135,12 @@ class GLRenderer:
             # otherwise the boxes are drawn but not clickable.
             self._vao_pick_trigger_conv = self.ctx.vertex_array(
                 self.pick_prog,
-                [(self._vbo_conv, "3f", "in_pos"), (self._vbo_pickid, "1f", "in_id")],
+                [(self._vbo_conv, "3f", "in_pos"), (self._vbo_pickid, "1f", "in_id"), (self._vbo_uv, "2f", "in_uv"), (self._vbo_uv1, "2f", "in_uv1")],
                 index_buffer=self._ibo_trigger,
             )
             self._vao_pick_trigger_stock = self.ctx.vertex_array(
                 self.pick_prog,
-                [(self._vbo_stock, "3f", "in_pos"), (self._vbo_pickid, "1f", "in_id")],
+                [(self._vbo_stock, "3f", "in_pos"), (self._vbo_pickid, "1f", "in_id"), (self._vbo_uv, "2f", "in_uv"), (self._vbo_uv1, "2f", "in_uv1")],
                 index_buffer=self._ibo_trigger,
             )
             self._ibo_trigger_outline = self.ctx.buffer(reserve=4)
@@ -1045,6 +1159,7 @@ class GLRenderer:
             self._trigger_outline_index_count = 0
             self._selected_names = set()
             self._visible_names = None
+            self.textures.create_pick_scene()
 
     def set_selection(self, mesh_names: set[str]) -> None:
         if self.scene is None or self._vbo_selected is None:
@@ -1127,6 +1242,7 @@ class GLRenderer:
                     buffer.write(data.tobytes())
                 setattr(self, attr, data.size)
             self._rebuild_outline_indices()
+            self.textures.set_visible(mesh_visible - triggers)
 
     def _rebuild_outline_indices(self) -> None:
         if self.scene is None or self._ibo_outline is None:
@@ -1205,6 +1321,7 @@ class GLRenderer:
         pitch: float,
         distance: float,
         show_stock: bool = False,
+        show_textures: bool = False,
         background: tuple[float, float, float] = PREVIEW_BACKGROUND,
     ):
         from PIL import Image
@@ -1234,11 +1351,16 @@ class GLRenderer:
             self._grid_vao.render(mode=self._moderngl.LINES)
 
         vao = self._vao_stock if show_stock else self._vao_conv
+        self.prog["use_texture"].value = False
         if vao is not None and self._index_count:
             # Solid geometry: depth writes stay on for correct sorting.
             self.prog["mvp"].write(mvp.T.copy().tobytes())
             self.prog["view"].write(view.astype(np.float32).T.copy().tobytes())
-            vao.render(mode=self._moderngl.TRIANGLES, vertices=self._index_count)
+            if show_textures:
+                self.textures.render(show_stock, view, fbo)
+            else:
+                vao.render(mode=self._moderngl.TRIANGLES, vertices=self._index_count)
+        self.prog["use_texture"].value = False
 
         # Trigger boxes last and half see-through, with depth writes off. Last
         # so they blend over the geometry they surround rather than depending
@@ -1308,6 +1430,7 @@ class GLRenderer:
         pitch: float,
         distance: float,
         show_stock: bool = False,
+        show_textures: bool = False,
     ) -> str | None:
         """Return the mesh name under canvas pixel (x, y), or None for empty
         space. Only currently VISIBLE geometry is drawn into the pick buffer
@@ -1338,8 +1461,12 @@ class GLRenderer:
         self.ctx.disable(self._moderngl.BLEND)
         self._pick_fbo.depth_mask = True
         self.pick_prog["mvp"].write(mvp.T.copy().tobytes())
+        self.pick_prog["use_texture"].value = False
         if vao is not None and self._index_count:
-            vao.render(mode=self._moderngl.TRIANGLES, vertices=self._index_count)
+            if show_textures:
+                self.textures.render(show_stock, _view, self._pick_fbo, picking=True)
+            else:
+                vao.render(mode=self._moderngl.TRIANGLES, vertices=self._index_count)
         # Solid for picking even though it is drawn see-through: a box you can
         # see in front of a mesh is a box you expect to be able to click.
         if trigger_vao is not None and self._trigger_index_count:
@@ -1382,6 +1509,14 @@ class MeshPreview:
         self.selected_ids: set[str] = set()
         self.dimmed_ids: set[str] = set()
         self.show_stock = False
+        self.show_textures = False
+        self._texture_upload_generation = 0
+        self._texture_materials = ()
+        self._correction_status = "Preparing textures"
+        self._texture_pending = False
+        self._texture_uploading = False
+        self.on_texture_activity = None
+        self.on_texture_progress = None
         self.triggers_visible = True
         self.status_text = "no config previewed yet"
         self._scene_seen_before = False
@@ -1394,11 +1529,13 @@ class MeshPreview:
         self._drag_mode = "rotate"
         self._press_pos: tuple[int, int] | None = None
         self._press_moved = False
+        self._press_time = 0.0
         self._render_pending = False
         self._photo = None
         # Set by the host app: called with the picked mesh name (an object_id)
         # on a stationary left click, or None when empty space is clicked.
         self.on_pick = None
+        self.on_deselect = None
 
         self.frame.columnconfigure(0, weight=1)
         self.frame.rowconfigure(1, weight=1)
@@ -1417,9 +1554,14 @@ class MeshPreview:
             variable=self.stock_var,
             command=self._toggle_stock,
         ).pack(side="right", padx=(0, 10))
+        self.texture_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(toolbar, text="Textures", variable=self.texture_var,
+                        command=self._toggle_textures).pack(side="right", padx=(0, 10))
 
         self.canvas = tk.Canvas(self.frame, width=420, height=420, background="#131519", highlightthickness=1)
         self.canvas.grid(row=1, column=0, sticky="nsew")
+        self.texture_status_var = tk.StringVar(value="")
+        ttk.Label(self.frame, textvariable=self.texture_status_var, foreground="#888888").grid(row=2, column=0, sticky="w")
         self._image_item = self.canvas.create_image(0, 0, anchor="nw")
         self._message_item = self.canvas.create_text(
             12, 12, anchor="nw", fill="#9aa3ab", text="", font=("Segoe UI", 9)
@@ -1432,15 +1574,23 @@ class MeshPreview:
         self.canvas.bind("<B2-Motion>", self._drag)
         self.canvas.bind("<ButtonPress-3>", lambda e: self._start_drag(e, "pan"))
         self.canvas.bind("<B3-Motion>", self._drag)
+        self.canvas.bind("<ButtonRelease-3>", self._on_right_release)
         self.canvas.bind("<MouseWheel>", self._mouse_wheel)
-        self.canvas.bind("<Button-4>", lambda _e: self._zoom(1 / 1.15))
-        self.canvas.bind("<Button-5>", lambda _e: self._zoom(1.15))
+        if self.canvas.tk.call("tk", "windowingsystem") == "win32":
+            # 2026-10-27: Tk's win/tkWinPointer.c/TkWinGetModifierState maps
+            # VK_XBUTTON1/2 to Button4/5; X11 uses those numbers for the wheel.
+            self.canvas.bind("<Button-4>", lambda _e: self._move_camera(-1))
+            self.canvas.bind("<Button-5>", lambda _e: self._move_camera(1))
+        else:
+            self.canvas.bind("<Button-4>", lambda _e: self._zoom(1 / 1.15))
+            self.canvas.bind("<Button-5>", lambda _e: self._zoom(1.15))
 
     # --- tk plumbing -----------------------------------------------------
     def grid(self, **kwargs) -> None:
         self.frame.grid(**kwargs)
 
     def destroy(self) -> None:
+        self._texture_upload_generation += 1
         try:
             self.renderer.ctx.release()
         except Exception:
@@ -1460,8 +1610,10 @@ class MeshPreview:
         apply_filters: bool = True,
     ) -> None:
         with _timed_ui("MeshPreview.show_scene"):
+            self._texture_upload_generation += 1
             self.scene = scene
             self.renderer.upload_scene(scene)
+            self.set_texture_materials(self._texture_materials, pending=self._texture_pending)
             if apply_filters:
                 self.renderer.set_visible(self.visible_ids)
                 self.renderer.set_selection(self.selected_ids)
@@ -1512,6 +1664,76 @@ class MeshPreview:
         self.show_stock = bool(self.stock_var.get())
         self.request_render()
 
+    def _toggle_textures(self) -> None:
+        self.show_textures = bool(self.texture_var.get())
+        self.texture_status_var.set(self._correction_status if self.show_textures else "")
+        if self.show_textures:
+            self.set_texture_materials(self._texture_materials, pending=self._texture_pending)
+        else:
+            self._texture_uploading = False
+            self._notify_texture_activity()
+        self.request_render()
+
+    def set_texture_materials(self, materials, *, pending=False) -> None:
+        self._texture_materials = materials
+        self._texture_pending = pending
+        if not self.show_textures:
+            if not pending and self.on_texture_progress is not None:
+                self.on_texture_progress(1.)
+            self._notify_texture_activity()
+            return
+        self._texture_uploading = True
+        self._notify_texture_activity()
+        self._texture_upload_generation += 1
+        generation = self._texture_upload_generation
+        keys = self.renderer.textures.set_materials(materials)
+        remaining = iter(enumerate(keys, 1))
+        if not pending and self.on_texture_progress is not None:
+            self.on_texture_progress(0.)
+
+        def upload_next():
+            if generation != self._texture_upload_generation or not self.show_textures:
+                return
+            item = next(remaining, None)
+            if item is not None:
+                completed, key = item
+                try:
+                    self.renderer.textures.upload(key)
+                except Exception as exc:
+                    print(f"[BeamXP textures] upload failed: {exc}", file=sys.stderr)
+                self.renderer.textures.rebuild()
+                self.request_render()
+                if not pending and self.on_texture_progress is not None:
+                    self.on_texture_progress(completed / len(keys))
+                self.frame.after(1, upload_next)
+            else:
+                if not pending and self.on_texture_progress is not None:
+                    self.on_texture_progress(1.)
+                self._texture_uploading = False
+                self._notify_texture_activity()
+                available = sum(all(key in self.renderer.textures.resident
+                                    for stock in (False, True) for key in material_keys(material, stock))
+                                for _surface, material in self.renderer.textures.matches)
+                total = len(self.scene.surfaces) if self.scene else 0
+                self.texture_status_var.set(
+                    f"Textures: {available}/{total} surfaces · {self._correction_status}")
+                self.request_render()
+
+        self.frame.after_idle(upload_next)
+
+    def set_texture_pending(self, pending):
+        self._texture_pending = pending
+        self._notify_texture_activity()
+
+    def _notify_texture_activity(self):
+        if self.on_texture_activity is not None:
+            self.on_texture_activity(self._texture_pending or self._texture_uploading)
+
+    def set_correction_status(self, message):
+        self._correction_status = message
+        if self.show_textures:
+            self.texture_status_var.set(message)
+
     # --- camera -----------------------------------------------------------
     def _scene_bounds(self, mesh_names=None):
         if self.scene is None or not len(self.scene.verts_converted):
@@ -1555,6 +1777,7 @@ class MeshPreview:
         self._drag_start = (event.x, event.y)
         self._press_pos = (event.x, event.y)
         self._press_moved = False
+        self._press_time = time.monotonic()
         self._drag_mode = mode
 
     def _drag(self, event) -> None:
@@ -1602,6 +1825,18 @@ class MeshPreview:
         # tables. Tk reports the modifiers as bits on the release event.
         self._do_pick(event.x, event.y, bool(int(getattr(event, "state", 0) or 0) & 0x0005))
 
+    def _on_right_release(self, event) -> None:
+        press, moved = self._press_pos, self._press_moved
+        self._drag_start = self._press_pos = None
+        self._press_moved = False
+        # 2026-10-27: A brief stationary right click clears both selections;
+        # holding or panning retains them, even if the pointer returns to start.
+        if (press is not None and not moved and time.monotonic() - self._press_time <= .35
+                and abs(event.x - press[0]) <= PICK_MOVE_THRESHOLD
+                and abs(event.y - press[1]) <= PICK_MOVE_THRESHOLD
+                and self.on_deselect is not None):
+            self.on_deselect()
+
     def _do_pick(self, x: int, y: int, accumulate: bool = False) -> None:
         if self.on_pick is None or self.scene is None:
             return
@@ -1616,6 +1851,7 @@ class MeshPreview:
                 pitch=self.pitch,
                 distance=self.distance,
                 show_stock=self.show_stock,
+                show_textures=self.show_textures,
             )
         except Exception as exc:  # keep the GUI alive on driver hiccups
             self.set_message(f"pick failed: {exc}")
@@ -1627,6 +1863,15 @@ class MeshPreview:
 
     def _zoom(self, factor: float) -> None:
         self.distance = max(0.15, min(120.0, self.distance * factor))
+        self.request_render()
+
+    def _move_camera(self, direction: float) -> None:
+        # 2026-10-27: Translate eye and orbit target together along the view
+        # direction, retaining the orbit distance so the camera can pass inside.
+        step = direction * max(.02, self.distance * .15)
+        forward = (-math.cos(self.pitch) * math.sin(self.yaw),
+                   math.cos(self.pitch) * math.cos(self.yaw), -math.sin(self.pitch))
+        self.target = tuple(value + step * axis for value, axis in zip(self.target, forward))
         self.request_render()
 
     # --- rendering ---------------------------------------------------------
@@ -1651,6 +1896,7 @@ class MeshPreview:
                 pitch=self.pitch,
                 distance=self.distance,
                 show_stock=self.show_stock,
+                show_textures=self.show_textures,
             )
         except Exception as exc:  # keep the GUI alive on driver hiccups
             self.set_message(f"render failed: {exc}")

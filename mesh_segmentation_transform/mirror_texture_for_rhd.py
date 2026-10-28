@@ -81,6 +81,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from beamxp.core.texture_image import open_texture_image
+from beamxp.core.texture_cache import open_cached_texture_image
 
 from mesh_segmentation_transform.annotate_texture_regions import (  # noqa: E402
     DEFAULT_CONFIG,
@@ -115,6 +116,7 @@ from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (  # noqa:
     safe_name,
     scan_vehicle_archive,  # noqa: F401  (re-exported for the CLI)
     source_float_matrix,
+    topology_for_part,
 )
 from mesh_segmentation_transform.relief_from_normals import (  # noqa: E402
     DEFAULT_RELIEF_CONFIG,
@@ -516,6 +518,17 @@ class RhdTextureConfig:
     # remainder a second lossy generation.  Turn it off to encode every block
     # from this module's own mip chain, as builds before it always did.
     reuse_unchanged_dds_blocks: bool = True
+    # 2026-10-26: Append optional fields to preserve positional worker/capture
+    # pickles. Disable persistence for an uncached regression baseline.
+    enable_glyph_evidence_cache: bool = True
+    # 2026-10-26: Shared decoded pixels keep preview and correction reads warm.
+    enable_decoded_texture_cache: bool = True
+
+    def __setstate__(self, state) -> None:
+        # 2026-10-26: Captures made before evidence caching lack its flag.
+        for index, definition in enumerate(self.__dataclass_fields__.values()):
+            value = state[index] if index < len(state) else definition.default
+            object.__setattr__(self, definition.name, value)
 
 
 DEFAULT_RHD_CONFIG = RhdTextureConfig()
@@ -2165,16 +2178,24 @@ def split_mirrored_and_rigid(
     if not uv_by_source:
         return [], [], []
 
-    result = sweep_part(loaded, part, config, sweep_cache)
-    labels = _candidate_ids_by_face(result)
-    vertices = result.topology.vertices
-    triangles = result.topology.triangles
+    # 2026-10-26: Original-face detection forces every face into its domain;
+    # candidate labels cannot affect that mask. Use the same authored topology
+    # directly. Final surgery still runs its full sweep and qualification.
+    if force_mirrored:
+        topology = topology_for_part(loaded, part)
+        labels = np.full(len(topology.triangles), -1, dtype=np.int32)
+    else:
+        result = sweep_part(loaded, part, config, sweep_cache)
+        topology = result.topology
+        labels = _candidate_ids_by_face(result)
+    vertices = topology.vertices
+    triangles = topology.triangles
 
     mirrored: list[np.ndarray] = []
     mirrored_xyz: list[np.ndarray] = []
     rigid: list[np.ndarray] = []
     for face_index, candidate_id in enumerate(labels):
-        reference = result.topology.source_faces[face_index]
+        reference = topology.source_faces[face_index]
         triangle = uv_by_source.get(
             (
                 reference.instance_index,
@@ -6157,6 +6178,18 @@ class SharedLayerRegionEvidence:
     # Preserve both across surgery, domain restriction and worker hand-off.
     opacity_sources: tuple[str, ...] = ()
     opacity_fallback: bool = False
+    # 2026-10-26: Keep transient evidence failures eligible for a fresh attempt
+    # on the next build, even when the current correction can continue.
+    cacheable: bool = True
+
+    def __setstate__(self, state) -> None:
+        # 2026-10-26: Older worker/capture pickles predate optional evidence
+        # fields. Frozen slot dataclasses otherwise leave those slots unset.
+        if len(state) < 3:
+            raise ValueError("incomplete glyph evidence")
+        for index, definition in enumerate(self.__dataclass_fields__.values()):
+            value = state[index] if index < len(state) else definition.default
+            object.__setattr__(self, definition.name, value)
 
 
 @dataclass(slots=True)
@@ -6203,6 +6236,11 @@ class SharedLayerRegionLedger:
         evidence: SharedLayerRegionEvidence,
     ) -> None:
         """Record already-normalised evidence without a lossy size round trip."""
+        # 2026-10-26: Opacity fallback must not erase a failed ordinary pass's
+        # retry requirement when replacing its empty evidence.
+        previous = self.layers.get(member.lower())
+        if previous is not None and not getattr(previous, "cacheable", True):
+            evidence = replace(evidence, cacheable=False)
         self.layers[member.lower()] = evidence
 
     def combined(
@@ -8000,6 +8038,7 @@ def build_rhd_texture(
     prepared_evidence: SharedLayerRegionEvidence | None = None,
     require_glyph_detection: bool = False,
     opacity_fallback: bool | None = None,
+    pixel_sink=None,
     log=print,
     progress: ProgressCallback | None = None,
 ) -> RhdTextureResult | None:
@@ -8039,6 +8078,7 @@ def build_rhd_texture(
     started = time.perf_counter()
     phase_timings: list[dict[str, object]] = []
     texture_name = PurePosixPath(texture_member).name
+    evidence_cacheable = True
     emit_progress(
         progress,
         "begin",
@@ -8057,7 +8097,7 @@ def build_rhd_texture(
     )
     with timed("extract archive member"):
         texture_path = extract_archive_member(archive, texture_member)
-    with timed("load texture"), open_texture_image(texture_path) as image:
+    with timed("load texture"), open_cached_texture_image(texture_path, enabled=config.enable_decoded_texture_cache) as image:
         width, height = image.size
         rgba = np.asarray(image.convert("RGBA"), dtype=np.uint8).copy()
     rgb = rgba[:, :, :3]
@@ -8262,11 +8302,13 @@ def build_rhd_texture(
         seam_started = time.perf_counter()
 
         def walk_mesh_seams() -> np.ndarray | None:
+            nonlocal evidence_cacheable
             try:
                 return material_mesh_seam_extents(
                     loaded, symbols, (width, height)
                 )
             except Exception as exc:                   # pragma: no cover
+                evidence_cacheable = False
                 # A seam map is evidence that sharpens grouping, never a
                 # precondition for it.  A DAE this cannot read still detects.
                 log(f"  mesh seams unavailable ({type(exc).__name__}: {exc}); "
@@ -8278,10 +8320,13 @@ def build_rhd_texture(
         # normal and scalar maps are separate texture jobs over identical
         # topology.  Walking it per layer would repeat the whole thing.
         with timed("mesh seams"):
+            seam_key = (id(loaded), tuple(sorted(symbols)), width, height)
             mesh_seam_extents, seams_reused = detection_session.mesh_seam_extents(
-                (id(loaded), tuple(sorted(symbols)), width, height),
+                seam_key,
                 walk_mesh_seams,
             )
+            if not evidence_cacheable:
+                detection_session.discard_mesh_seam_extents(seam_key)
         record_phase(
             phase_timings,
             "resolve_mesh_seams",
@@ -8517,7 +8562,7 @@ def build_rhd_texture(
     for normal_map in normal_maps:
         normal_name = PurePosixPath(normal_map.member).name
         try:
-            with open_texture_image(extract_archive_member(archive, normal_map.member)) as image:
+            with open_cached_texture_image(extract_archive_member(archive, normal_map.member), enabled=config.enable_decoded_texture_cache) as image:
                 normal_size = image.size
                 normal_rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
             if normal_size != (width, height):
@@ -8580,6 +8625,7 @@ def build_rhd_texture(
                 }
             )
         except Exception as exc:
+            evidence_cacheable = False
             normal_edge_notes.append(
                 f"{normal_name}: {type(exc).__name__}: {exc}; "
                 "relief-edge grouping skipped"
@@ -8642,8 +8688,9 @@ def build_rhd_texture(
                 mask_name = PurePosixPath(visibility_mask.member).name
                 source_name = f"opacityMap:{mask_name}"
                 try:
-                    with open_texture_image(
-                        extract_archive_member(archive, visibility_mask.member)
+                    with open_cached_texture_image(
+                        extract_archive_member(archive, visibility_mask.member),
+                        enabled=config.enable_decoded_texture_cache,
                     ) as image:
                         mask_size = image.size
                         mask_bgr = companion_detection_bgr(image)
@@ -8834,7 +8881,7 @@ def build_rhd_texture(
         companion_name = PurePosixPath(companion.member).name
         source_name = f"{companion.stage_key}:{companion_name}"
         try:
-            with open_texture_image(extract_archive_member(archive, companion.member)) as image:
+            with open_cached_texture_image(extract_archive_member(archive, companion.member), enabled=config.enable_decoded_texture_cache) as image:
                 companion_size = image.size
                 companion_bgr = companion_detection_bgr(image)
         except Exception as exc:
@@ -8938,7 +8985,7 @@ def build_rhd_texture(
             f":{state_map.stage_key}:{state_name}"
         )
         try:
-            with open_texture_image(extract_archive_member(archive, state_map.member)) as image:
+            with open_cached_texture_image(extract_archive_member(archive, state_map.member), enabled=config.enable_decoded_texture_cache) as image:
                 state_size = image.size
                 state_bgr = companion_detection_bgr(image)
         except Exception as exc:
@@ -9100,6 +9147,7 @@ def build_rhd_texture(
         evidence = replace(
             evidence, target_stage_keys=shared_layer_target_stage_keys(layer_stage_keys),
             opacity_sources=opacity_sources, opacity_fallback=authoritative_mask_regions,
+            cacheable=getattr(evidence, "cacheable", True) and evidence_cacheable,
         )
         shared_layer_regions.record_evidence(texture_member, evidence)
         if detect_only:
@@ -9506,6 +9554,12 @@ def build_rhd_texture(
             bytes=0,
             skipped=no_op_reason,
         )
+    elif pixel_sink is not None:
+        # 2026-10-26: The live viewer consumes the production pass's pixels
+        # before DDS encoding. Detection, plans, masks and flips are identical.
+        pixel_sink(texture_member, tuple(part_scope or ()), material_layer_scope, rgba)
+        png_path = dds_path = None
+        info = {"codec": "preview", "levels": 1, "bytes": 0}
     else:
         phase_started = time.perf_counter()
         emit_progress(
@@ -10677,6 +10731,7 @@ def _run_texture_correction_task(
             detect=task.detect,
             detection_size=task.detection_size,
             prepared_evidence=task.prepared_evidence,
+            pixel_sink=context.get("pixel_sink"),
             log=lines.append,
         )
         if result is None:
@@ -10893,6 +10948,7 @@ def export_parts_preview(
     force_mirrored_part_keys: set[str] | None = None,
     texture_part_scope: list[DaePart] | None = None,
     uv_flipped_materials: Mapping[str, frozenset[str]] | None = None,
+    pixel_sink=None,
 ) -> PartPreview:
     """Export selected parts, converted and retextured, ready to open in Blender.
 
@@ -10922,6 +10978,8 @@ def export_parts_preview(
     if not parts:
         raise ValueError("No parts selected for preview export.")
     relief_mser_config = relief_mser_config or DEFAULT_RELIEF_DETECTION_CONFIG
+    if pixel_sink is not None:
+        config = replace(config, texture_job_workers=1)
 
     phase_started = time.perf_counter()
     emit_progress(
@@ -11304,6 +11362,7 @@ def export_parts_preview(
         "mser_config": mser_config,
         "relief_mser_config": relief_mser_config,
         "session": detection_session,
+        "pixel_sink": pixel_sink,
     }
     # Outcomes are consumed in submission order, so the log, the result order
     # and therefore every output name are exactly what a serial pass produced.

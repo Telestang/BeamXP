@@ -112,6 +112,8 @@ class BuildAndPreviewMixin:
             self._show_error("Import failed", str(exc))
 
     def _set_busy(self, busy: bool, *, determinate: bool = False, complete: bool = False) -> None:
+        if busy and (cancel := getattr(self, "_cancel_texture_preparation", None)):
+            cancel()
         self.worker_running = busy
         # Build + Install and Blender Preview are vehicle-scoped like the rest,
         # so finishing a build must not re-enable them over an empty window.
@@ -409,12 +411,23 @@ class BuildAndPreviewMixin:
         # can choose a different trim. Build only after that selection settles.
         if not self.variant_detection_complete:
             return
-        if not self._ensure_trigger_data():
-            return
         snapshot = self._mesh_scene_snapshot()
         if snapshot is None:
             return
         if snapshot == self.mesh_scene_hash:
+            if self.mesh_scene_running and (begin := getattr(self, "_begin_preview_update", None)):
+                begin(snapshot)
+            elif (not getattr(self, "worker_running", False)
+                  and getattr(self, "_texture_preparation_key", None) is None
+                  and (scene := getattr(self.viewer, "scene", None)) is not None
+                  and (schedule := getattr(self, "_schedule_texture_preparation", None))):
+                # 2026-10-27: Foreground builds cancel preview texture work.
+                # An unchanged geometry snapshot must still resume that work.
+                schedule(scene)
+            return
+        if begin := getattr(self, "_begin_preview_update", None):
+            begin(snapshot)
+        if not self._ensure_trigger_data():
             return
         if self.mesh_scene_running:
             self.mesh_scene_pending = True
@@ -442,6 +455,8 @@ class BuildAndPreviewMixin:
         if snapshot == self.mesh_scene_hash:
             return
         self.mesh_scene_hash = snapshot
+        if begin := getattr(self, "_begin_preview_update", None):
+            begin(snapshot)
         self.mesh_scene_seq += 1
         seq = self.mesh_scene_seq
         context = self.context
@@ -466,6 +481,7 @@ class BuildAndPreviewMixin:
             config,
             extra_meshes,
             trigger_actions,
+            lambda fraction: self.worker_queue.put(("mesh_scene_progress", (seq, snapshot, fraction))),
         )
         future.add_done_callback(
             lambda completed, current_seq=seq, current_snapshot=snapshot: self.worker_queue.put(
@@ -480,7 +496,10 @@ class BuildAndPreviewMixin:
         config_name: str,
         extra_meshes: tuple[str, ...] = (),
         trigger_actions: dict[tuple, str] | None = None,
+        progress=None,
     ):
+        if progress:
+            progress(.02)
         payload = core.full_vehicle_preview_payload(
             context,
             conversion,
@@ -490,7 +509,36 @@ class BuildAndPreviewMixin:
             trigger_actions=trigger_actions,
         )
         cache_dir = context.project_dir / "blender_preview" / "dae_cache" / "mesh_cache"
-        return mesh_preview.build_scene(payload, cache_dir)
+        if progress:
+            progress(.10)
+        scene = mesh_preview.build_scene(payload, cache_dir)
+        # 2026-10-27: Config selection used to resolve every box synchronously
+        # on Tk before it could paint the progress bar. Reuse this worker.
+        scene.preview_config_name = config_name
+        try:
+            scene.preview_entries = core.preview_entries_for_config(context, config_name)
+        except Exception:
+            scene.preview_entries = dict(context.preview_by_id)
+        from beamxp.texture_preparation import sources_from_payload
+
+        modes = {str(instance["mesh"]): str(instance.get("mode") or "skip")
+                 for instance in payload.get("instances", []) if instance.get("view") != "stock"}
+        corrections = core.active_texture_correction_mesh_ids(conversion, object_modes=modes)
+        scene.texture_sources = sources_from_payload(payload, corrections)
+        scene.texture_payload = payload
+        scene.texture_uv_scope = core.display_texture_flip_scope(context)
+        from beamxp.preview_reuse import reuse_textured_scene
+
+        scene = reuse_textured_scene(context, scene)
+        if progress:
+            progress(.15)
+        return scene
+
+    def _handle_mesh_scene_progress(self, payload):
+        seq, snapshot, fraction = payload
+        if (seq == self.mesh_scene_seq and snapshot == self._mesh_scene_snapshot()
+                and not self.worker_running and getattr(self, "_texture_progress_running", False)):
+            self._advance_progress(fraction)
 
     def _handle_mesh_scene_done(self, payload: object) -> None:
         with timed_ui("_handle_mesh_scene_done"):
@@ -513,7 +561,13 @@ class BuildAndPreviewMixin:
                 self._discard_mesh_scene_build()
                 return
             assert self.viewer is not None
+            if getattr(self, "_texture_progress_running", False) and not self.worker_running:
+                self._advance_progress(.15)
             reset_view = self.mesh_scene_reset_pending
+            if hasattr(scene, "preview_entries"):
+                self.box_preview_by_id.clear()
+                self.box_preview_by_id.update(scene.preview_entries)
+                self._box_preview_config = scene.preview_config_name
             self.viewer.show_scene(scene, reset_view=False, apply_filters=False)
             self.mesh_scene_reset_pending = False
             # Replacement-source children can render as meshes that belong to the
@@ -522,6 +576,8 @@ class BuildAndPreviewMixin:
             # cells. A full parts-table rebuild here blocks Tk for large cars.
             self._refresh_preview_dependent_part_cells()
             self._refresh_viewer(reset=reset_view)
+            if schedule := getattr(self, "_schedule_texture_preparation", None):
+                schedule(scene)
             self._schedule_pending_mesh_scene()
 
     def _discard_mesh_scene_build(self) -> None:

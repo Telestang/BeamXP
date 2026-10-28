@@ -221,6 +221,11 @@ class ProductionDetectionSession(Generic[DetectionResult]):
             existing = self._mesh_seams.setdefault(identity, produced)
         return existing, existing is not produced
 
+    def discard_mesh_seam_extents(self, identity: Hashable) -> None:
+        """2026-10-26: Retry a failed seam walk instead of caching its fallback."""
+        with self._lock:
+            self._mesh_seams.pop(identity, None)
+
     def get_glyph_domain(self, key: tuple[Hashable, ...]) -> object | None:
         """Return one exact glyph_lab UV-domain result, if this export has it."""
         with self._lock:

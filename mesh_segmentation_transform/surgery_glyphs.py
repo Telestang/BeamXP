@@ -10,6 +10,7 @@ from threading import Lock
 import numpy as np
 
 from beamxp.core.texture_image import open_texture_image
+from mesh_segmentation_transform.glyph_evidence_cache import cache_for_context
 
 
 def evidence_key(member, material, layer_scope):
@@ -89,6 +90,8 @@ def _detect_group(tasks, output_directory, context, *, log=None):
     sources = [task for task in tasks if task.detect]
     completed = []
     for task in sources:
+        if check := context.get("cancel_check"):
+            check()
         try:
             detect(task, False)
         except Exception as exc:
@@ -105,6 +108,8 @@ def _detect_group(tasks, output_directory, context, *, log=None):
     # ordinary check is not evidence of absence and must not enable fallback.
     if len(completed) == len(sources) and not any(e.regions for e in ledger.layers.values()):
         for task in completed:
+            if check := context.get("cancel_check"):
+                check()
             if not ledger.layers[task.member.lower()].opacity_sources:
                 continue
             try:
@@ -138,7 +143,8 @@ def _note_detection_done(group_index, report, future):
         report(group_index)
 
 
-def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log, progress=None):
+def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log, progress=None,
+                           *, qualify_surgery=True, cancel_check=None):
     """2026-09-20: Detect every source once, before choosing any rigid faces.
 
     Detection covers all selected uses of each material, including faces that
@@ -152,6 +158,8 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
     sizes = {}
     mask_cache = {}
     for texture_index, (member, entries) in enumerate(bindings.items(), 1):
+        if cancel_check is not None:
+            cancel_check()
         rhd.emit_progress(
             progress, "begin", "prepare_surgery_masks",
             f"Preparing glyph detection masks for {member}",
@@ -195,6 +203,9 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
     rhd.assign_group_detection_size(tasks, sizes.get)
     groups = rhd.shared_layer_task_groups(tasks)
     workers = rhd.texture_correction_worker_count(config, len(groups))
+    with rhd.timed("glyph evidence key"):
+        cache, recipe = cache_for_context(context, log) if groups else (None, None)
+    cache_keys = {}
     evidence = {}
     completed = set()
     completed_lock = Lock()
@@ -214,6 +225,16 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
 
     def record(values, index):
         evidence.update(values)
+        # 2026-10-26: A failed source is not an empty detection. Persist only
+        # complete groups so retries and ordinary-first opacity rules survive.
+        expected = {evidence_key(t.member, t.material, t.material_layer_scope)
+                    for _, t in groups[index - 1] if t.detect}
+        if cache is not None and index in cache_keys and {key for key, _ in values} == expected:
+            try:
+                with rhd.timed("save glyph evidence"):
+                    cache.save(cache_keys[index], values)
+            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                log(f"  glyph evidence cache could not save group {index}: {exc}")
         report_completed(index)
 
     log(f"Detecting glyphs for mesh surgery and texture correction ({len(groups)} material groups)")
@@ -222,17 +243,42 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
         f"Checking glyphs for {len(groups)} material groups on {workers} worker(s)",
         current=0, total=len(groups), workers=workers,
     )
-    if workers > 1:
+    pending = []
+    for index, group in enumerate(groups, 1):
+        if cancel_check is not None:
+            cancel_check()
+        values = None
+        if recipe is not None:
+            try:
+                with rhd.timed("glyph evidence key"):
+                    key = recipe.key(tuple(t for _, t in group))
+                cache_keys[index] = key
+                with rhd.timed("load glyph evidence"):
+                    values = cache.load(key)
+                expected = {evidence_key(t.member, t.material, t.material_layer_scope)
+                            for _, t in group if t.detect}
+                if values is not None and {k for k, _ in values} != expected:
+                    values = None
+            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                log(f"  glyph evidence cache unavailable for group {index}: {exc}")
+        if values is None:
+            pending.append((index, group))
+        else:
+            evidence.update(values)
+            report_completed(index)
+    if cache is not None:
+        log(f"  glyph evidence cache: {len(groups) - len(pending)}/{len(groups)} material groups reused")
+    if workers > 1 and pending:
         with ProcessPoolExecutor(
             max_workers=workers, initializer=rhd._texture_worker_init,
             initargs=(archive, str(loaded.path), config, context["mser_config"], context["relief_mser_config"]),
         ) as pool:
-            futures = [pool.submit(_detect_group_worker, tuple(t for _, t in group), output_directory)
-                       for group in groups]
-            for index, future in enumerate(futures, 1):
+            futures = [(index, pool.submit(_detect_group_worker, tuple(t for _, t in group), output_directory))
+                       for index, group in pending]
+            for index, future in futures:
                 future.add_done_callback(partial(_note_detection_done, index, report_completed))
             failed = []
-            for index, future in enumerate(futures, 1):
+            for index, future in futures:
                 try:
                     values, timings = future.result()
                 except Exception as exc:
@@ -246,13 +292,19 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
             group = groups[index - 1]
             record(_detect_group(tuple(t for _, t in group), output_directory, context, log=log), index)
     else:
-        for index, group in enumerate(groups, 1):
+        for index, group in pending:
+            if cancel_check is not None:
+                cancel_check()
             record(_detect_group(tuple(t for _, t in group), output_directory, context, log=log), index)
     rhd.emit_progress(
         progress, "end", "detect_surgery_glyphs",
         f"Checked glyphs for {len(completed)}/{len(groups)} material groups",
         current=len(completed), total=len(groups), workers=workers,
     )
+    # 2026-10-26: Load-time preparation records original-face evidence only.
+    # The build still qualifies its own freshly analysed surgery candidates.
+    if not qualify_surgery:
+        return evidence
     rhd.emit_progress(
         progress, "begin", "qualify_surgery",
         "Matching detected glyphs to mesh faces", current=0, total=1,

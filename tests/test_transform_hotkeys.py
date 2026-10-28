@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from beamxp import hand_drive_core as core
 from beamxp.hand_drive_ui.part_editing import PartEditingMixin
@@ -906,6 +906,46 @@ class StaleFocusTests(unittest.TestCase):
         self.assertEqual(
             core.trigger_mode_map(self.app.conversion), {("hood_int", AT): core.MODE_MIRROR}
         )
+
+
+class TextureAndSoloModifierTests(unittest.TestCase):
+    """2026-10-27: Windows Num Lock must not disable the new letter toggles."""
+
+    def setUp(self):
+        self.app = RealTargetsHarness(["dash"])
+        self.settings = {"mode": core.MODE_MIRROR}
+        self.app.conversion = {"parts": {"dash": self.settings}}
+        self.app.part_settings["dash"] = self.settings
+        self.app.part_tree.selection_set(["dash"])
+        self.app.focus_get = Mock(return_value=None)
+        for name in ("_refresh_part_texture_correction_cells", "_refresh_derived_output_summary",
+                     "_refresh_part_viewer_cells", "_refresh_viewer"):
+            setattr(self.app, name, Mock())
+        self.toggles = ((self.app._toggle_selected_texture_correction_shortcut, core.PART_TEXTURE_CORRECTION_KEY),
+                        (self.app._toggle_selected_parts_solo_shortcut, "viewerSolo"))
+
+    def test_windows_num_lock_caps_lock_and_shift_allow_both_toggles(self):
+        with patch("beamxp.hand_drive_ui.part_editing.sys", SimpleNamespace(platform="win32")):
+            for state in (0, 0x8, 0x9, 0xA):
+                for toggle, setting in self.toggles:
+                    with self.subTest(state=state, setting=setting):
+                        self.settings[setting] = False
+                        self.assertEqual(toggle(SimpleNamespace(state=state)), "break")
+                        self.assertTrue(self.settings[setting])
+
+    def test_control_alt_and_typing_still_protect_both_toggles(self):
+        for platform, alt in (("win32", 0x20000), ("linux", 0x8)):
+            with patch("beamxp.hand_drive_ui.part_editing.sys", SimpleNamespace(platform=platform)):
+                for state in (0x4, alt):
+                    for toggle, setting in self.toggles:
+                        with self.subTest(platform=platform, state=state, setting=setting):
+                            self.settings[setting] = False
+                            self.assertIsNone(toggle(SimpleNamespace(state=state)))
+                            self.assertFalse(self.settings[setting])
+        self.app.focus_get.return_value = _FakeWidget("TEntry")
+        for toggle, setting in self.toggles:
+            self.assertIsNone(toggle(SimpleNamespace(state=0)))
+            self.assertFalse(self.settings[setting])
 
 
 if __name__ == "__main__":

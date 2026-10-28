@@ -449,7 +449,8 @@ class SurfaceFlipAxisTests(unittest.TestCase):
                 "uv_triangles_by_source",
                 return_value={(0, 0, 0): uv},
             ),
-            patch.object(rhd, "sweep_part", return_value=sweep),
+            patch.object(rhd, "sweep_part", return_value=sweep) as sweep_call,
+            patch.object(rhd, "topology_for_part", return_value=topology),
         ):
             mirrored, rigid, _surfaces = rhd.split_mirrored_and_rigid(
                 SimpleNamespace(),
@@ -470,6 +471,8 @@ class SurfaceFlipAxisTests(unittest.TestCase):
         self.assertEqual(len(forced), 1)
         self.assertEqual(forced_rigid, [])
         self.assertEqual(len(forced_surfaces), 1)
+        # 2026-10-26: Original-face masks need no candidate classification.
+        sweep_call.assert_called_once()
 
     def test_side_surface_horizontal_flip_when_image_vertical_plane_matches_z(self) -> None:
         uv = np.asarray([[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]])

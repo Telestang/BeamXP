@@ -240,6 +240,8 @@ class VehicleArchive:
     # them. Drained into the export's textureFailures so an unreadable texture
     # is reported instead of being skipped in silence.
     unresolved_texture_references: set[str] = field(default_factory=set)
+    # 2026-10-26: Optional renderer index also retains materials with no maps.
+    surface_materials: tuple[ArchiveMaterialRecord, ...] = ()
 
 
 @dataclass(slots=True)
@@ -748,6 +750,9 @@ def scan_vehicle_archive(
     path: Path,
     workspace: Path | None = None,
     asset_archives: Iterable[Path] = (),
+    *,
+    cancel_check=None,
+    include_surface_materials=False,
 ) -> VehicleArchive:
     """Index a BeamNG vehicle/mod ZIP plus optional mounted asset archives.
 
@@ -790,6 +795,7 @@ def scan_vehicle_archive(
     member_source_zips: dict[str, Path] = {}
     member_archive_indices: dict[str, int] = {}
     materials: list[ArchiveMaterialRecord] = []
+    surface_materials: list[ArchiveMaterialRecord] = []
     material_switch_targets: dict[str, list[str]] = {}
     material_switch_states: dict[str, list[ArchiveMaterialSwitchState]] = {}
     material_switch_triggers: dict[str, list[str]] = {}
@@ -804,6 +810,9 @@ def scan_vehicle_archive(
     errors: list[str] = []
 
     for archive_index, archive_path in enumerate(ordered_paths):
+        # 2026-10-26: Background preparation can stop between mounted archives.
+        if cancel_check is not None:
+            cancel_check()
         if not zipfile.is_zipfile(archive_path):
             errors.append(f"{archive_path}: not a readable ZIP archive")
             continue
@@ -833,6 +842,8 @@ def scan_vehicle_archive(
             for member in sorted(
                 archive_members, key=lambda m: not m.lower().endswith("materials.cs")
             ):
+                if cancel_check is not None:
+                    cancel_check()
                 if not member.lower().endswith((".materials.json", "materials.cs")):
                     continue
                 try:
@@ -885,10 +896,9 @@ def scan_vehicle_archive(
                         # opacity cut-out and normal relief.
                         base_colour = _material_opacity_reference(value)
                         opacity_fallback = bool(base_colour)
-                    if not base_colour:
+                    if not base_colour and not include_surface_materials:
                         continue
-                    materials.append(
-                        ArchiveMaterialRecord(
+                    record = ArchiveMaterialRecord(
                             key=str(key).strip(),
                             name=name,
                             map_to=map_to,
@@ -898,8 +908,11 @@ def scan_vehicle_archive(
                             source_material=copy.deepcopy(value),
                             archive_index=archive_index,
                             opacity_fallback=opacity_fallback,
-                        )
                     )
+                    if base_colour:
+                        materials.append(record)
+                    if include_surface_materials:
+                        surface_materials.append(record)
 
             for member in archive_members:
                 if not member.lower().endswith(".jbeam"):
@@ -997,6 +1010,7 @@ def scan_vehicle_archive(
         archive_paths=tuple(ordered_paths),
         runtime_material_aliases=tuple(runtime_material_aliases),
         material_errors=tuple(errors),
+        surface_materials=tuple(surface_materials),
     )
 
 

@@ -1,0 +1,224 @@
+"""2026-10-26: Cancellable source preparation after the geometry preview loads."""
+
+from __future__ import annotations
+
+import tempfile
+from concurrent.futures import CancelledError
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Condition, Event, Thread
+
+
+@dataclass(frozen=True)
+class TextureSource:
+    source_zip: str
+    dae_member: str
+    nodes: tuple[str, ...]
+    glyph_nodes: tuple[str, ...] = ()
+
+
+def sources_from_payload(payload, correction_ids=()):
+    """2026-10-26: Follow the resolved preview's actual source node references."""
+    grouped = {}
+    files = payload.get("dae_files", [])
+    for instance in payload.get("instances", []):
+        index = instance.get("dae")
+        if not isinstance(index, int) or not 0 <= index < len(files):
+            continue
+        entry = files[index]
+        if not entry.get("zip") or not entry.get("dae_path"):
+            continue
+        nodes, glyphs = grouped.setdefault((str(entry["zip"]), str(entry["dae_path"])), (set(), set()))
+        names = {str(n) for n in instance.get("node_names", ()) if n}
+        if instance.get("node"):
+            names.add(str(instance["node"]))
+        nodes.update(names)
+        if instance.get("mesh") in correction_ids and instance.get("view") != "stock":
+            glyphs.update(names)
+    return tuple(TextureSource(source, member, tuple(sorted(nodes)), tuple(sorted(glyphs)))
+                 for (source, member), (nodes, glyphs) in sorted(grouped.items()))
+
+
+def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archives=None, on_materials=None,
+                             prepare_glyphs=True, appearance=None, on_progress=None, material_overrides=()):
+    """2026-10-26: Warm shared caches without writing conversion artifacts."""
+    from dataclasses import asdict, replace
+
+    from beamxp import hand_drive_core as core
+    from beamxp.core.texture_cache import decoded_texture_cache
+    from beamxp.preview_materials import prepare_materials
+    from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+    from mesh_segmentation_transform.surgery_glyphs import prepare_surgery_glyphs
+
+    def check():
+        if cancelled.is_set():
+            raise CancelledError()
+
+    check()
+    assets = core.texture_correction_asset_archives(context) if asset_archives is None else asset_archives
+    cache = decoded_texture_cache()
+    config = replace(rhd.DEFAULT_RHD_CONFIG, detect_on_normal_map=True,
+                     texture_job_workers=1, write_preview_png=False, write_debug_overlays=False)
+    prepared = set()
+    texture_assets, material_bindings = {}, []
+    material_definitions = {}
+    part_textures = []
+    render_materials = []
+    errors, logs = [], []
+    evidence_layers = 0
+    with tempfile.TemporaryDirectory(prefix="bxtex_") as temporary:
+        root = Path(temporary)
+        archives = {}
+        for source_index, source in enumerate(sorted(sources, key=lambda s: not bool(s.glyph_nodes))):
+            def progress(fraction, source_index=source_index):
+                if on_progress is not None:
+                    on_progress((source_index + fraction) / len(sources))
+
+            check()
+            if source.source_zip not in archives:
+                archives[source.source_zip] = rhd.scan_vehicle_archive(
+                    Path(source.source_zip), root / str(len(archives)), assets, cancel_check=check,
+                    include_surface_materials=True,
+                )
+            archive = archives[source.source_zip]
+            check()
+            loaded = rhd.load_dae(rhd.extract_archive_member(archive, source.dae_member))
+
+            def selected(names, loaded=loaded):
+                wanted = set(names)
+                return [part for part in loaded.parts if wanted.intersection(
+                    (part.key, part.node_id, part.node_name))]
+
+            parts = selected(source.nodes)
+            glyph_parts = selected(source.glyph_nodes)
+            bindings = rhd.texture_bindings_for_parts(archive, loaded, parts)
+            members_by_part = {part.key: set() for part in parts}
+            for member, entries in bindings.items():
+                for part, _binding in entries:
+                    members_by_part[part.key].add(member)
+            part_textures.extend({"source_zip": source.source_zip, "dae_member": source.dae_member,
+                                  "names": (part.key, part.node_id, part.node_name),
+                                  "members": tuple(sorted(members_by_part[part.key]))} for part in parts)
+            glyph_bindings = rhd.texture_bindings_for_parts(archive, loaded, glyph_parts) if glyph_parts else {}
+
+            def decode(members, source=source, archive=archive, *, report=False):
+                for member_index, member in enumerate(members):
+                    check()
+                    if report:
+                        progress(.7 + .3 * member_index / len(members))
+                    identity = (source.source_zip, member)
+                    if identity in prepared:
+                        continue
+                    try:
+                        path = rhd.extract_archive_member(archive, member)
+                        pixels = cache.pixels(path)
+                        texture_assets[identity] = {"source_zip": source.source_zip, "member": member,
+                                                    "key": cache.source_key(path),
+                                                    "size": (pixels.shape[1], pixels.shape[0])}
+                        prepared.add(identity)
+                    except Exception as exc:
+                        errors.append(f"{member}: {exc}")
+
+            render_materials.extend(prepare_materials(archive, loaded, parts, source, cache, check, errors, appearance=appearance,
+                                                       on_progress=lambda fraction: progress(.7 * fraction),
+                                                       material_overrides=[entry[2:] for entry in material_overrides
+                                                                           if entry[:2] == (source.source_zip, source.dae_member)]))
+            if on_materials is not None:
+                on_materials({"render_materials": tuple(render_materials), "errors": tuple(errors), "pending": True})
+            decode(glyph_bindings)
+            if glyph_bindings and prepare_glyphs:
+                evidence = prepare_surgery_glyphs(
+                    glyph_bindings,
+                    {"archive": archive, "loaded": loaded, "config": config,
+                     "mser_config": rhd.DEFAULT_CONFIG, "relief_mser_config": rhd.DEFAULT_RELIEF_DETECTION_CONFIG,
+                     "session": rhd.ProductionDetectionSession(), "cancel_check": check},
+                    root / "detection", {}, logs.append, qualify_surgery=False, cancel_check=check,
+                )
+                evidence_layers += len(evidence)
+            decode(bindings, report=True)
+            # 2026-10-26: Retain lightweight bindings, not LoadedDae/archive
+            # objects or pixel arrays that would bypass the memory budget.
+            for member, entries in bindings.items():
+                if (source.source_zip, member) not in texture_assets:
+                    continue
+                for part, binding in entries:
+                    material_bindings.append({"source_zip": source.source_zip, "dae_member": source.dae_member,
+                                              "part": part.key, "binding": asdict(binding),
+                                              "symbols": tuple(sorted(rhd.material_symbols_for_binding(loaded, binding)))})
+            used_materials = {(binding.materials_member, binding.material_key)
+                              for entries in bindings.values() for _part, binding in entries}
+            for record in archive.materials:
+                if (record.materials_member, record.key) in used_materials:
+                    identity = (source.source_zip, record.materials_member, record.key, record.archive_index)
+                    material_definitions[identity] = {"source_zip": source.source_zip, "material": asdict(record)}
+            progress(1.)
+        check()
+    return {"textures": len(prepared), "evidence_layers": evidence_layers,
+            "errors": tuple(errors), "log": tuple(logs),
+            "assets": tuple(texture_assets.values()), "bindings": tuple(material_bindings),
+            "part_textures": tuple(part_textures),
+            "materials": tuple(material_definitions.values()), "render_materials": tuple(render_materials)}
+
+
+class LatestTexturePreparation:
+    """2026-10-26: One daemon worker; a new request cancels and replaces the old."""
+
+    def __init__(self, completed, prepare=prepare_preview_textures, *, progressive=False):
+        self._completed = completed
+        self._prepare = prepare
+        self._progressive = progressive
+        self._condition = Condition()
+        self._pending = None
+        self._active = None
+        self._closed = False
+        self._thread = Thread(target=self._run, name="beamxp-textures", daemon=True)
+        self._thread.start()
+
+    def submit(self, key, context, sources):
+        with self._condition:
+            if self._closed:
+                return
+            self.cancel()
+            self._pending = (key, context, sources, Event())
+            self._condition.notify()
+
+    def cancel(self):
+        with self._condition:
+            if self._active is not None:
+                self._active.set()
+            if self._pending is not None:
+                self._pending[3].set()
+            self._pending = None
+
+    def close(self):
+        with self._condition:
+            self._closed = True
+            self.cancel()
+            self._condition.notify()
+
+    def _run(self):
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._closed or self._pending is not None)
+                if self._closed:
+                    return
+                key, context, sources, cancelled = self._pending
+                self._pending = None
+                self._active = cancelled
+            result, error = None, None
+            try:
+                def publish(materials, key=key, cancelled=cancelled):
+                    with self._condition:
+                        if not self._closed and not cancelled.is_set():
+                            self._completed(key, materials, None)
+
+                options = {"on_materials": publish} if self._progressive else {}
+                result = self._prepare(context, sources, cancelled, **options)
+            except CancelledError:
+                pass
+            except Exception as exc:
+                error = str(exc)
+            with self._condition:
+                self._active = None
+                if not self._closed and not cancelled.is_set():
+                    self._completed(key, result, error)

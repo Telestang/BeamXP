@@ -9,6 +9,7 @@ from .plates_workflow import PlatesWorkflowMixin
 from .recommendations_ui import RecommendationsUIMixin
 from .shared import *
 from .slots_workflow import SlotsWorkflowMixin
+from .texture_preparation import TexturePreparationMixin
 from .triggers_workflow import TriggersWorkflowMixin
 from .variant_workflow import VariantWorkflowMixin
 from .vehicle_browser import VehicleBrowserMixin
@@ -31,6 +32,7 @@ class HandDriveToolApp(
     RecommendationsUIMixin,
     PartEditingMixin,
     BuildAndPreviewMixin,
+    TexturePreparationMixin,
     WorkerHandlersMixin,
     tk.Tk,
 ):
@@ -196,6 +198,10 @@ class HandDriveToolApp(
         self._build_ui()
         self.bind("<KeyPress-h>", self._toggle_selected_parts_visibility_shortcut)
         self.bind("<KeyPress-H>", self._toggle_selected_parts_visibility_shortcut)
+        for key in ("t", "T"):
+            self.bind(f"<KeyPress-{key}>", self._toggle_selected_texture_correction_shortcut)
+        for key in ("s", "S"):
+            self.bind(f"<KeyPress-{key}>", self._toggle_selected_parts_solo_shortcut)
         self.bind("<Control-t>", self._focus_trigger_table_shortcut)
         self.bind("<Control-T>", self._focus_trigger_table_shortcut)
         self.bind("<Control-p>", self._focus_side_pair_table_shortcut)

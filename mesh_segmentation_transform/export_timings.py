@@ -56,6 +56,10 @@ GROUPS: dict[str, str] = {
     "dedupe regions": PLANNING,
     "resolve symbols": GEOMETRY,
     "detection cache key": DETECTION,
+    # 2026-10-26: Include persistent reuse overhead in export measurements.
+    "glyph evidence key": DETECTION,
+    "load glyph evidence": IO,
+    "save glyph evidence": IO,
     "apply flip plan": APPLYING,
     "encode dds": ENCODING,
     "write png": ENCODING,

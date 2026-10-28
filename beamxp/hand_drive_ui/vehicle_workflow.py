@@ -379,6 +379,7 @@ class VehicleWorkflowMixin:
                 self.viewer = mesh_preview.MeshPreview(self.viewer_holder)
                 self.viewer_supports_scene = True
                 self.viewer.on_pick = self._on_preview_pick
+                self.viewer.on_deselect = self._clear_all_selection
                 self.viewer.set_message("building preview...")
             except Exception as exc:
                 print(f"[preview] GPU mesh preview unavailable ({exc}); using box preview")

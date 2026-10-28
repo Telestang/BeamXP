@@ -3230,6 +3230,8 @@ def full_vehicle_preview_payload(
         relocated: bool = False,
         view: str = "",
     ) -> None:
+        from beamxp.preview_bindings import resolved_material_rows
+
         skip_child_roots = skip_child_roots or set()
         row_meshes = row_meshes or {}
         for part_instance in selected_part_instances(selected_tree):
@@ -3247,7 +3249,7 @@ def full_vehicle_preview_payload(
                 array_text = preview_part_array(part_id, array_key)
                 if not array_text:
                     continue
-                for row in iter_resolved_rows(array_text, variables):
+                for row, material_overrides in resolved_material_rows(array_text, variables):
                     mesh = flexbody_row_mesh(row) if kind == "flex" else prop_row_mesh(row)
                     if not mesh or mesh in ("SPOTLIGHT", "POINTLIGHT"):
                         continue
@@ -3336,6 +3338,7 @@ def full_vehicle_preview_payload(
                                 "part_instance": instance_id,
                                 "slot_path": slot_path,
                                 "kind": kind,
+                                "material_overrides": material_overrides,
                                 # 2026-10-25: colour follows the controlling row;
                                 # placement still follows the export's reflection.
                                 "mode": display_mode if target_hand is not None else MODE_SKIP,
@@ -3492,10 +3495,13 @@ def full_vehicle_preview_payload(
         entry["path"] = str(extract_preview_dae(Path(str(entry["zip"])), str(entry["dae_path"]), cache_dir))
 
     output_name = config_name if target_hand is None else variant_output_name(config_name, target_hand)
+    from beamxp.preview_appearance import appearance_inputs
+
     return {
         "vehicle_id": context.vehicle_id,
         "config_name": config_name,
         "output_name": output_name,
+        "appearance": appearance_inputs(context, config_name, selected, source_selected, source_preview_pc),
         "target_hand": target_hand,
         "dae_files": dae_entries,
         "instances": instances,

@@ -72,6 +72,12 @@ class WorkerHandlersMixin:
         if kind == "mesh_scene_done":
             self._handle_mesh_scene_done(payload)
             return
+        if kind == "mesh_scene_progress":
+            self._handle_mesh_scene_progress(payload)
+            return
+        if kind == "texture_preparation_done":
+            self._handle_texture_preparation_done(payload)
+            return
         if kind == "trigger_data_done":
             self._handle_trigger_data_done(payload)
             return

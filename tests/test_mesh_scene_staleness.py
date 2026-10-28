@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import Mock
 
 from beamxp.hand_drive_ui.build_and_preview import BuildAndPreviewMixin
+from beamxp.hand_drive_ui.texture_preparation import TexturePreparationMixin
 from beamxp.hand_drive_ui.variant_workflow import VariantWorkflowMixin
 
 
@@ -91,6 +92,50 @@ class Harness(BuildAndPreviewMixin):
 
 
 class MeshSceneStalenessTests(unittest.TestCase):
+    def test_unchanged_scene_resumes_textures_cancelled_by_a_foreground_build(self):
+        app = Harness("A")
+        app.mesh_scene_hash = "A"
+        app.viewer.scene = "existing geometry"
+        app._texture_preparation_key = None
+        app._schedule_texture_preparation = Mock()
+        app.worker_running = True
+        app._schedule_mesh_scene(immediate=True)
+        app._schedule_texture_preparation.assert_not_called()
+        app.worker_running = False
+        app._schedule_mesh_scene(immediate=True)
+        app._schedule_texture_preparation.assert_called_once_with("existing geometry")
+        self.assertEqual(app.dispatched, [])
+
+    def test_config_selection_starts_progress_and_invalidates_textures_while_a_scene_is_running(self):
+        class ProgressHarness(TexturePreparationMixin, Harness):
+            pass
+
+        app = ProgressHarness("B")
+        app.worker_running = False
+        app.mesh_scene_running, app.mesh_scene_hash = True, "A"
+        app.busy_progress = Mock()
+        app._reset_progress, app._advance_progress = Mock(), Mock()
+        app._cancel_progress_ease, app._cancel_progress_hide = Mock(), Mock()
+        app._texture_preparer = Mock()
+        old = app._texture_preparation_key = (id(app.context), "old texture request")
+        app._remember_preview_output = Mock()
+        app._refresh_box_preview, app._invalidate_slot_usage, app._refresh_parts = Mock(), Mock(), Mock()
+        VariantWorkflowMixin._preview_output_selected(app)
+        self.assertTrue(app._texture_progress_running)
+        self.assertTrue(app._preview_geometry_pending)
+        self.assertTrue(app.mesh_scene_pending)
+        self.assertIsNone(app._texture_preparation_key)
+        app._handle_texture_preparation_done((old, {"scene": "obsolete", "errors": ()}, None))
+        self.assertEqual(app.viewer.shown, [])
+        # 2026-10-27: Returning to the in-flight config changes the request
+        # identity too, so a later B selection cannot reuse B's cancelled work.
+        app.snapshot = "A"
+        app._schedule_mesh_scene(immediate=True)
+        self.assertEqual(app._preview_update_key, (id(app.context), "A"))
+        app.snapshot = "B"
+        app._schedule_mesh_scene(immediate=True)
+        self.assertEqual(app._preview_update_key, (id(app.context), "B"))
+
     def test_detection_settles_trim_before_the_first_build_including_failure(self):
         for error in (None, RuntimeError("detection failed")):
             with self.subTest(error=error):
@@ -124,10 +169,14 @@ class MeshSceneStalenessTests(unittest.TestCase):
 
     def test_an_applied_build_is_recorded_and_not_repeated(self) -> None:
         app = Harness("A")
+        # 2026-10-26: Texture work must start only after geometry is displayed.
+        app._schedule_texture_preparation = Mock(
+            side_effect=lambda _scene: self.assertEqual(app.viewer.shown, ["scene"]))
         app._schedule_mesh_scene(immediate=True)
         app.complete("A")
         self.assertEqual(app.dispatched, ["A"])
         self.assertEqual(app.viewer.shown, ["scene"])
+        app._schedule_texture_preparation.assert_called_once_with("scene")
         app._schedule_mesh_scene(immediate=True)
         self.assertEqual(app.dispatched, ["A"])  # nothing changed, no rebuild
 
