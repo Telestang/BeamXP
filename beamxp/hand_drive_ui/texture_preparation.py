@@ -141,7 +141,8 @@ class TexturePreparationMixin:
         if (viewer is not None and hasattr(viewer, "set_correction_status")
                 and (error or not (result or {}).get("progress_only") or "correction_status" in (result or {}))):
             viewer.set_correction_status("Correction failed: " + error if error else
-                                         (result or {}).get("correction_status", "Preparing textures"))
+                                         (result or {}).get("correction_status", "Preparing textures") +
+                                         (" · Some game-driven effects unavailable" if (result or {}).get("warnings") else ""))
         if result and result.get("progress_only"):
             return
         # 2026-10-27: The viewer keeps activity alive through GPU uploads;

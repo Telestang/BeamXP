@@ -1,0 +1,1431 @@
+{
+  "nodes": {
+    "n0": {
+      "position": [
+        0.316,
+        -0.943,
+        0.233
+      ],
+      "groups": [
+        "g0",
+        "g6",
+        "g4",
+        "g8"
+      ],
+      "part": "body",
+      "effective": {
+        "nodeWeight": 7.0,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": true
+      }
+    },
+    "n1": {
+      "position": [
+        0.844,
+        -0.883,
+        0.215
+      ],
+      "groups": [
+        "g0",
+        "g6",
+        "g4",
+        "g8"
+      ],
+      "part": "body",
+      "effective": {
+        "nodeWeight": 6.2,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": true
+      }
+    },
+    "n2": {
+      "position": [
+        -0.316,
+        -0.943,
+        0.233
+      ],
+      "groups": [
+        "g0",
+        "g6",
+        "g4",
+        "g8"
+      ],
+      "part": "body",
+      "effective": {
+        "nodeWeight": 7.0,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": true
+      }
+    },
+    "n3": {
+      "position": [
+        -0.844,
+        -0.883,
+        0.215
+      ],
+      "groups": [
+        "g0",
+        "g6",
+        "g4",
+        "g8"
+      ],
+      "part": "body",
+      "effective": {
+        "nodeWeight": 6.2,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": true
+      }
+    },
+    "n4": {
+      "position": [
+        0.16,
+        -0.2936,
+        0.233
+      ],
+      "groups": [
+        "g0",
+        "g6",
+        "g4",
+        "g8"
+      ],
+      "part": "body",
+      "effective": {
+        "nodeWeight": 7.0,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": true
+      }
+    },
+    "n5": {
+      "position": [
+        0.844,
+        -0.2936,
+        0.215
+      ],
+      "groups": [
+        "g0",
+        "g6",
+        "g4",
+        "g8"
+      ],
+      "part": "body",
+      "effective": {
+        "nodeWeight": 6.2,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": true
+      }
+    },
+    "n6": {
+      "position": [
+        -0.16,
+        -0.2936,
+        0.233
+      ],
+      "groups": [
+        "g0",
+        "g6",
+        "g4",
+        "g8"
+      ],
+      "part": "body",
+      "effective": {
+        "nodeWeight": 7.0,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": true
+      }
+    },
+    "n7": {
+      "position": [
+        -0.844,
+        -0.2936,
+        0.215
+      ],
+      "groups": [
+        "g0",
+        "g6",
+        "g4",
+        "g8"
+      ],
+      "part": "body",
+      "effective": {
+        "nodeWeight": 6.2,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": true
+      }
+    },
+    "n8": {
+      "position": [
+        0.316,
+        -0.943,
+        0.599
+      ],
+      "groups": [
+        "g3",
+        "g7",
+        "g0",
+        "g6",
+        "g2",
+        "g1"
+      ],
+      "part": "body",
+      "effective": {
+        "nodeWeight": 6.5,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": false
+      }
+    },
+    "n9": {
+      "position": [
+        0.8592,
+        -0.883,
+        0.5209
+      ],
+      "groups": [
+        "g0"
+      ],
+      "part": "body",
+      "effective": {
+        "nodeWeight": 4.0,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": true
+      }
+    },
+    "n10": {
+      "position": [
+        -0.316,
+        -0.943,
+        0.599
+      ],
+      "groups": [
+        "g3",
+        "g7",
+        "g0",
+        "g6",
+        "g2",
+        "g1"
+      ],
+      "part": "body",
+      "effective": {
+        "nodeWeight": 6.5,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": false
+      }
+    },
+    "n11": {
+      "position": [
+        -0.8592,
+        -0.883,
+        0.5209
+      ],
+      "groups": [
+        "g0"
+      ],
+      "part": "body",
+      "effective": {
+        "nodeWeight": 4.0,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": true
+      }
+    },
+    "n12": {
+      "position": [
+        0.0,
+        -0.2936,
+        0.5
+      ],
+      "groups": [
+        "g0",
+        "g6",
+        "g1"
+      ],
+      "part": "body",
+      "effective": {
+        "nodeWeight": 6.2,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": false
+      }
+    },
+    "n13": {
+      "position": [
+        -0.844,
+        -0.2936,
+        0.36
+      ],
+      "groups": [
+        "g0",
+        "g6"
+      ],
+      "part": "body",
+      "effective": {
+        "nodeWeight": 5.4,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": true
+      }
+    },
+    "n14": {
+      "position": [
+        0.449,
+        -0.97,
+        0.27999999999999997
+      ],
+      "groups": [
+        "g5"
+      ],
+      "part": "assembly",
+      "effective": {
+        "nodeWeight": 0.4,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": false
+      }
+    },
+    "n15": {
+      "position": [
+        0.189,
+        -0.97,
+        0.27999999999999997
+      ],
+      "groups": [
+        "g5"
+      ],
+      "part": "assembly",
+      "effective": {
+        "nodeWeight": 0.4,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": false
+      }
+    },
+    "n16": {
+      "position": [
+        0.449,
+        -0.72,
+        0.27999999999999997
+      ],
+      "groups": [
+        "g5"
+      ],
+      "part": "assembly",
+      "effective": {
+        "nodeWeight": 0.4,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": false
+      }
+    },
+    "n17": {
+      "position": [
+        0.189,
+        -0.72,
+        0.27999999999999997
+      ],
+      "groups": [
+        "g5"
+      ],
+      "part": "assembly",
+      "effective": {
+        "nodeWeight": 0.4,
+        "nodeMaterial": "|NM_METAL",
+        "collision": true,
+        "selfCollision": false
+      }
+    }
+  },
+  "rows": [
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 170,
+      "refs": [
+        "n7",
+        "n10"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1,
+        "beamSpring": 100,
+        "beamDamp": 1,
+        "beamDeform": 150,
+        "beamStrength": 5550,
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": ""
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 811,
+      "refs": [
+        "n2",
+        "n7"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1,
+        "beamSpring": 7001000,
+        "beamDamp": 200,
+        "beamDeform": 10500,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": 1.2
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 812,
+      "refs": [
+        "n10",
+        "n13"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1,
+        "beamSpring": 7001000,
+        "beamDamp": 200,
+        "beamDeform": 10500,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": 1.2
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 817,
+      "refs": [
+        "n2",
+        "n13"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1,
+        "beamSpring": 7001000,
+        "beamDamp": 200,
+        "beamDeform": 8500,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": ""
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 818,
+      "refs": [
+        "n7",
+        "n10"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1,
+        "beamSpring": 7001000,
+        "beamDamp": 200,
+        "beamDeform": 8500,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": ""
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 824,
+      "refs": [
+        "n3",
+        "n7"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1,
+        "beamSpring": 7001000,
+        "beamDamp": 200,
+        "beamDeform": 12500,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": 1.2
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 827,
+      "refs": [
+        "n11",
+        "n13"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1,
+        "beamSpring": 7001000,
+        "beamDamp": 200,
+        "beamDeform": 12500,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": 1.2
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 837,
+      "refs": [
+        "n3",
+        "n11"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1,
+        "beamSpring": 7001000,
+        "beamDamp": 200,
+        "beamDeform": 40500,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": 1.2
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 838,
+      "refs": [
+        "n7",
+        "n13"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1,
+        "beamSpring": 7001000,
+        "beamDamp": 200,
+        "beamDeform": 40500,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": 1.2
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 847,
+      "refs": [
+        "n3",
+        "n13"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1,
+        "beamSpring": 7001000,
+        "beamDamp": 200,
+        "beamDeform": 9500,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": ""
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 848,
+      "refs": [
+        "n7",
+        "n11"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1,
+        "beamSpring": 7001000,
+        "beamDamp": 200,
+        "beamDeform": 9500,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": ""
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 867,
+      "refs": [
+        "n13",
+        "n6"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1,
+        "beamSpring": 7001000,
+        "beamDamp": 200,
+        "beamDeform": 16500,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": ""
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 929,
+      "refs": [
+        "n2",
+        "n10"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1.0,
+        "beamSpring": 2501000,
+        "beamDamp": 200,
+        "beamDeform": 20000,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": 1.2
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 936,
+      "refs": [
+        "n11",
+        "n10"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1.0,
+        "beamSpring": 2501000,
+        "beamDamp": 200,
+        "beamDeform": 17000,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": 1.2
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 946,
+      "refs": [
+        "n3",
+        "n10"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1.0,
+        "beamSpring": 2501000,
+        "beamDamp": 200,
+        "beamDeform": 12000,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": ""
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 947,
+      "refs": [
+        "n2",
+        "n11"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1.0,
+        "beamSpring": 2501000,
+        "beamDamp": 200,
+        "beamDeform": 12000,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": ""
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 992,
+      "refs": [
+        "n3",
+        "n2"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1.0,
+        "beamSpring": 3001000,
+        "beamDamp": 200,
+        "beamDeform": 23000,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": 1.2
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 993,
+      "refs": [
+        "n7",
+        "n6"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1.0,
+        "beamSpring": 3001000,
+        "beamDamp": 200,
+        "beamDeform": 23000,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": 1.2
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 998,
+      "refs": [
+        "n6",
+        "n12"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1.0,
+        "beamSpring": 3001000,
+        "beamDamp": 200,
+        "beamDeform": 23000,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": 1.2
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 1003,
+      "refs": [
+        "n2",
+        "n6"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1.0,
+        "beamSpring": 3001000,
+        "beamDamp": 200,
+        "beamDeform": 13000,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": 1.2
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 1011,
+      "refs": [
+        "n12",
+        "n10"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1.0,
+        "beamSpring": 3001000,
+        "beamDamp": 200,
+        "beamDeform": 7000,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": 1.2
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 1017,
+      "refs": [
+        "n3",
+        "n6"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1.0,
+        "beamSpring": 3001000,
+        "beamDamp": 200,
+        "beamDeform": 9000,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": ""
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 1027,
+      "refs": [
+        "n12",
+        "n2"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1.0,
+        "beamSpring": 3001000,
+        "beamDamp": 200,
+        "beamDeform": 9000,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": ""
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 1028,
+      "refs": [
+        "n6",
+        "n10"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1.0,
+        "beamSpring": 3001000,
+        "beamDamp": 200,
+        "beamDeform": 13000,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": ""
+      }
+    },
+    {
+      "section": "beams",
+      "part": "body",
+      "index": 1042,
+      "refs": [
+        "n7",
+        "n12"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1,
+        "beamShortBound": 1.0,
+        "beamSpring": 3001000,
+        "beamDamp": 200,
+        "beamDeform": 12000,
+        "beamStrength": "FLT_MAX",
+        "deformGroup": "",
+        "deformationTriggerRatio": "",
+        "deformLimitExpansion": 1.2
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 5,
+      "refs": [
+        "n14",
+        "n16"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 10000,
+        "beamStrength": "FLT_MAX"
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 6,
+      "refs": [
+        "n15",
+        "n17"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 10000,
+        "beamStrength": "FLT_MAX"
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 7,
+      "refs": [
+        "n14",
+        "n15"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 10000,
+        "beamStrength": "FLT_MAX"
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 8,
+      "refs": [
+        "n16",
+        "n17"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 10000,
+        "beamStrength": "FLT_MAX"
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 9,
+      "refs": [
+        "n14",
+        "n17"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 10000,
+        "beamStrength": "FLT_MAX"
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 10,
+      "refs": [
+        "n15",
+        "n16"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 10000,
+        "beamStrength": "FLT_MAX"
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 13,
+      "refs": [
+        "n14",
+        "n5"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 14,
+      "refs": [
+        "n15",
+        "n5"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 15,
+      "refs": [
+        "n16",
+        "n5"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 16,
+      "refs": [
+        "n17",
+        "n5"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 17,
+      "refs": [
+        "n14",
+        "n4"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 18,
+      "refs": [
+        "n15",
+        "n4"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 19,
+      "refs": [
+        "n16",
+        "n4"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 20,
+      "refs": [
+        "n17",
+        "n4"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 21,
+      "refs": [
+        "n14",
+        "n1"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 22,
+      "refs": [
+        "n15",
+        "n1"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 23,
+      "refs": [
+        "n16",
+        "n1"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 24,
+      "refs": [
+        "n17",
+        "n1"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 25,
+      "refs": [
+        "n14",
+        "n0"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 26,
+      "refs": [
+        "n15",
+        "n0"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 27,
+      "refs": [
+        "n16",
+        "n0"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 28,
+      "refs": [
+        "n17",
+        "n0"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 29,
+      "refs": [
+        "n14",
+        "n9"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 30,
+      "refs": [
+        "n15",
+        "n9"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 31,
+      "refs": [
+        "n14",
+        "n8"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    },
+    {
+      "section": "beams",
+      "part": "assembly",
+      "index": 32,
+      "refs": [
+        "n15",
+        "n8"
+      ],
+      "effective": {
+        "beamPrecompression": 1,
+        "beamType": "|NORMAL",
+        "beamLongBound": 1.0,
+        "beamShortBound": 1.0,
+        "beamSpring": 282000,
+        "beamDamp": 50,
+        "beamDeform": 2000,
+        "beamStrength": 40000,
+        "deformLimit": 1.5
+      }
+    }
+  ],
+  "names": [
+    "n14",
+    "n15",
+    "n16",
+    "n17"
+  ],
+  "mapping": {
+    "n14": "n14",
+    "n15": "n15",
+    "n16": "n16",
+    "n17": "n17",
+    "n0": "n2",
+    "n1": "n3",
+    "n4": "n6",
+    "n5": "n7",
+    "n8": "n10",
+    "n9": "n11"
+  }
+}

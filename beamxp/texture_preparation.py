@@ -47,6 +47,7 @@ def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archiv
     from beamxp import hand_drive_core as core
     from beamxp.core.texture_cache import decoded_texture_cache
     from beamxp.preview_materials import prepare_materials
+    from beamxp.preview_plates import plate_archives
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
     from mesh_segmentation_transform.surgery_glyphs import prepare_surgery_glyphs
 
@@ -56,6 +57,7 @@ def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archiv
 
     check()
     assets = core.texture_correction_asset_archives(context) if asset_archives is None else asset_archives
+    assets = [*plate_archives((appearance or {}).get("converted", {}).get("plates", {})), *assets]
     cache = decoded_texture_cache()
     config = replace(rhd.DEFAULT_RHD_CONFIG, detect_on_normal_map=True,
                      texture_job_workers=1, write_preview_png=False, write_debug_overlays=False)
@@ -65,6 +67,7 @@ def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archiv
     part_textures = []
     render_materials = []
     errors, logs = [], []
+    warnings = []
     evidence_layers = 0
     with tempfile.TemporaryDirectory(prefix="bxtex_") as temporary:
         root = Path(temporary)
@@ -119,12 +122,12 @@ def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archiv
                     except Exception as exc:
                         errors.append(f"{member}: {exc}")
 
-            render_materials.extend(prepare_materials(archive, loaded, parts, source, cache, check, errors, appearance=appearance,
+            render_materials.extend(prepare_materials(archive, loaded, parts, source, cache, check, errors, appearance=appearance, warnings=warnings,
                                                        on_progress=lambda fraction: progress(.7 * fraction),
                                                        material_overrides=[entry[2:] for entry in material_overrides
                                                                            if entry[:2] == (source.source_zip, source.dae_member)]))
             if on_materials is not None:
-                on_materials({"render_materials": tuple(render_materials), "errors": tuple(errors), "pending": True})
+                on_materials({"render_materials": tuple(render_materials), "errors": tuple(errors), "warnings": tuple(warnings), "pending": True})
             decode(glyph_bindings)
             if glyph_bindings and prepare_glyphs:
                 evidence = prepare_surgery_glyphs(
@@ -154,7 +157,7 @@ def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archiv
             progress(1.)
         check()
     return {"textures": len(prepared), "evidence_layers": evidence_layers,
-            "errors": tuple(errors), "log": tuple(logs),
+            "errors": tuple(errors), "warnings": tuple(warnings), "log": tuple(logs),
             "assets": tuple(texture_assets.values()), "bindings": tuple(material_bindings),
             "part_textures": tuple(part_textures),
             "materials": tuple(material_definitions.values()), "render_materials": tuple(render_materials)}

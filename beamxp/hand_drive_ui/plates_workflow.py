@@ -111,6 +111,10 @@ class PlatesWorkflowMixin:
         self.plate_editor_modal = PlateEditorDialog(self, set_id=set_id)
 
     def _plate_settings_applied(self) -> None:
+        # 2026-10-28: Library edits retain the same set ID in conversion, but
+        # change the rendered plate. Force resolution of the live library value.
+        self.mesh_scene_hash = None
+        self._plate_preview_revision = getattr(self, "_plate_preview_revision", 0) + 1
         self._sync_plate_to_ui()
         self._refresh_variants()
         if self.plate_library_modal is not None and self.plate_library_modal.winfo_exists():

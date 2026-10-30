@@ -1,0 +1,153 @@
+"""2026-10-29: Preview/export share completed symmetry and material-group work."""
+
+import dataclasses
+import hashlib
+import json
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import numpy as np
+
+from beamxp.core.work_cache import WorkCache
+from mesh_segmentation_transform.glyph_evidence_cache import EvidenceRecipe, _digest
+
+WORK_VERSION = 1
+
+
+def work_cache(name):
+    from beamxp.core.constants import USER_DATA_DIR
+
+    budget = 2 * 1024**3 if name == "symmetry_work" else 8 * 1024**3
+    return WorkCache(USER_DATA_DIR / "cache" / name, max_bytes=budget)
+
+
+def encode_dds(path, rgba, codec, config, source, changed, encode):
+    if not config.enable_correction_work_cache:
+        return encode(path, rgba, codec, config.bc7_profile, source=source, changed=changed)
+    import ispc_texcomp
+
+    identity = (_digest((WORK_VERSION, rgba, changed, codec, config.bc7_profile, ispc_texcomp.__version__)),
+                hashlib.sha256(source.read_bytes()).hexdigest() if source is not None else None)
+    key = _digest(identity)
+    cache = work_cache("encoded_textures")
+    stored = cache.load(key)
+    if stored is not None:
+        info, data = stored
+        path.write_bytes(data.tobytes())
+        return info
+    info = encode(path, rgba, codec, config.bc7_profile, source=source, changed=changed)
+    if path.is_file():
+        cache.store(key, (info, np.frombuffer(path.read_bytes(), dtype=np.uint8)))
+    return info
+
+
+def record_types():
+    from mesh_segmentation_transform import beamxp_transform_sym_mesh_POC as geometry
+    from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+
+    return tuple(value for module in (geometry, rhd) for value in vars(module).values()
+                 if isinstance(value, type) and dataclasses.is_dataclass(value))
+
+
+def sweep_record(loaded, part, config):
+    if not config.enable_correction_work_cache:
+        return None, None, None
+    # 2026-10-29: Surrounding surfaces participate in clearance, so the whole
+    # parsed DAE belongs in the key, including any in-memory edits.
+    parameters = (config.crease_max, config.crease_min, config.threshold_steps,
+                  config.min_region_faces, config.max_pseudo_aspect_ratio,
+                  config.max_candidate_depth_ratio, config.symmetry_tolerance_metres,
+                  config.direct_symmetry_tolerance_metres, config.sample_spacing_metres,
+                  config.rigid_clipping_tolerance_metres)
+    key = _digest((WORK_VERSION, hashlib.sha256(ET.tostring(loaded.tree.getroot())).hexdigest(),
+                   loaded.unit_scale, part, parameters))
+    cache = work_cache("symmetry_work")
+    return cache, key, cache.load(key, record_types())
+
+
+def group_key(tasks, context):
+    # 2026-10-29: Encoding quality and worker/display choices do not change the
+    # corrected pixels. All detection, domain and sibling evidence still do.
+    config = dataclasses.replace(context["config"], bc7_profile="basic",
+                                 reuse_unchanged_dds_blocks=True, enable_correction_work_cache=True)
+    recipe = context.get("correction_recipe")
+    if recipe is None:
+        recipe = EvidenceRecipe({**context, "config": config})
+        context["correction_recipe"] = recipe
+    return _digest((WORK_VERSION, recipe.key(tasks),
+                    [(t.part_group_index, t.prepared_evidence, t.masks.parts_analysed,
+                      t.masks.mirrored_triangles, t.masks.rigid_triangles) for t in tasks]))
+
+
+def materialize(tasks, outcomes, pixels, output, context, *, hit):
+    from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    for task, outcome, rgba in zip(tasks, outcomes, pixels):
+        result = outcome.result
+        if result is None:
+            continue
+        source = rhd.extract_archive_member(context["archive"], task.member)
+        report = result.report
+        if hit:
+            outcome.log_lines = [f"  correction work cache: reused {task.member}"]
+        report["source_texture_path"] = str(source)
+        stem = rhd._texture_stem(task.member)
+        if task.part_group_index > 1:
+            stem += f"_{task.part_group_index}"
+        preview = None
+        result.png_path = result.dds_path = None
+        if rgba is not None:
+            sink = context.get("pixel_sink")
+            if sink is not None:
+                sink(task.member, task.part_scope, (task.material_layer_scope,), rgba)
+            else:
+                with rhd.open_cached_texture_image(source, enabled=context["config"].enable_decoded_texture_cache) as image:
+                    before = np.asarray(image.convert("RGBA"), dtype=np.uint8)
+                changed = np.any(rgba != before, axis=2)
+                result.png_path, result.dds_path, preview, _info = rhd.write_corrected_texture(
+                    source, rgba, changed, output, stem, report["layer_kind"], context["config"],
+                    outcome.log_lines.append)
+        report["outputs"] = {"png": str(result.png_path) if result.png_path else None,
+                             "dds": str(result.dds_path) if result.dds_path else None,
+                             "preview": str(preview) if preview else None}
+        # 2026-10-29: Paths/timings describe this invocation, not the preview's
+        # deleted temporary workspace. Correction plans remain unchanged.
+        if hit:
+            report["phase_timings"] = []
+            report["seconds"] = result.seconds = 0.0
+        (output / f"{stem}_rhd.plan.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return outcomes
+
+
+def run_group(tasks, output, context, compute):
+    config = context["config"]
+    # 2026-10-29: Debug overlays need intermediate fields, so explicit debug
+    # runs retain the normal path. Production and live preview disable them.
+    if not tasks or not config.enable_correction_work_cache or config.write_debug_overlays:
+        return compute(tasks, output, context)
+    try:
+        key = group_key(tasks, context)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        return compute(tasks, output, context)
+    cache = work_cache("correction_work")
+    stored = cache.load(key, record_types())
+    if stored is not None:
+        outcomes, pixels = stored
+        if len(outcomes) == len(pixels) == len(tasks):
+            return materialize(tasks, outcomes, pixels, output, context, hit=True)
+    captured = {}
+
+    def capture(member, parts, layers, rgba):
+        captured[(member, tuple(p.key for p in parts), tuple(layers))] = rgba.copy()
+
+    outcomes = compute(tasks, output, {**context, "pixel_sink": capture})
+    pixels = [captured.get((t.member, tuple(p.key for p in t.part_scope), (t.material_layer_scope,))) for t in tasks]
+    if (all(o.result is not None and not o.error and not o.result.companions
+            and not any("failed" in line or "unavailable" in line for line in o.log_lines) for o in outcomes)
+            and all(getattr(getattr(t, "prepared_evidence", None), "cacheable", True) for t in tasks)):
+        # 2026-10-29: Persist before encoding mutates reports/paths. A cancelled
+        # export may reuse completed groups; partial groups are never published.
+        cache.store(key, (outcomes, pixels))
+    return materialize(tasks, outcomes, pixels, output, context, hit=False)

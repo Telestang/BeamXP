@@ -39,7 +39,8 @@ from beamxp.core.models import VehicleContext
 # placements cached under 17 still held the Percheron's pump-less PTO panels.
 # 2026-10-23: 19 includes random mesh alternatives in cached part ownership,
 # so existing projects export both Percheron tray/blanking-panel meshes.
-CONTEXT_CACHE_VERSION = 19
+# 2026-10-30: 20 restores SJSON comma-optional nodes in all position indexes.
+CONTEXT_CACHE_VERSION = 20
 HAND_DETECTION_CACHE_VERSION = 1
 # Bump when the mesh numbering or the flexbody/prop role split changes shape or
 # meaning, so an existing project stops reusing what the old rule produced.

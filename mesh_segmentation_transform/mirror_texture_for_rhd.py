@@ -105,6 +105,7 @@ from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (  # noqa:
     _resolve_collada_material_for_symbol,
     PRIMITIVE_TAGS,
     analyse_symmetry_sweep,
+    archive_texture_bindings_for_part,
     archive_texture_choices_for_part,
     extract_archive_member,
     load_dae,
@@ -523,6 +524,8 @@ class RhdTextureConfig:
     enable_glyph_evidence_cache: bool = True
     # 2026-10-26: Shared decoded pixels keep preview and correction reads warm.
     enable_decoded_texture_cache: bool = True
+    # 2026-10-29: Share completed symmetry and correction work with live preview.
+    enable_correction_work_cache: bool = True
 
     def __setstate__(self, state) -> None:
         # 2026-10-26: Captures made before evidence caching lack its flag.
@@ -2136,6 +2139,13 @@ def sweep_part(
     """
     if cache is not None and part.key in cache:
         return cache[part.key]
+    from mesh_segmentation_transform.correction_work_cache import sweep_record
+
+    persistent, identity, result = sweep_record(loaded, part, config)
+    if result is not None:
+        if cache is not None:
+            cache[part.key] = result
+        return result
     with timed("symmetry sweep"):
         result = analyse_symmetry_sweep(
             loaded,
@@ -2151,6 +2161,8 @@ def sweep_part(
             config.sample_spacing_metres,
             config.rigid_clipping_tolerance_metres,
         )
+    if persistent is not None:
+        persistent.store(identity, result)
     if cache is not None:
         cache[part.key] = result
     return result
@@ -8014,6 +8026,70 @@ def _ordinary_layer_evidence_for_opacity_fallback(
     return ledger
 
 
+def write_corrected_texture(texture_path, rgba, changed_texels, output_directory, stem,
+                            layer_kind, config, log):
+    """2026-10-29: One encoding path for fresh and cached production pixels."""
+    from mesh_segmentation_transform.correction_work_cache import encode_dds
+
+    height, width = rgba.shape[:2]
+    png_path = output_directory / f"{stem}_rhd.png"
+    dds_path = output_directory / f"{stem}_rhd.dds"
+    preview_path = None
+    # BeamNG loads PNG perfectly well, and for a non-power-of-two texture it
+    # is the only thing we can hand it: block compression has no such size.
+    # There the PNG is the shipped asset and is worth deflating.  Where a
+    # DDS can be written the PNG is only an inspection copy for Blender,
+    # which reads it without a decoder -- scratch, uncompressed because
+    # deflate costs more than the disk, and not worth writing at all unless
+    # somebody is going to look at it.  Scintilla wrote 3.39 GB of them for
+    # a build that shipped every corrected texture as DDS.
+    ships_as_dds = beamng_compressed_texture_size_supported(width, height)
+    if ships_as_dds:
+        info = encode_dds(
+            dds_path,
+            rgba,
+            source_dds_codec(texture_path),
+            config,
+            source=texture_path if config.reuse_unchanged_dds_blocks else None,
+            changed=changed_texels,
+            encode=_timed_write_dds,
+        )
+        reused = int(info.get("reusedBlocks") or 0)
+        log(f"  wrote {dds_path.name}  {str(info['codec']).upper()} "
+            f"{info['levels']} mips  {info['bytes']:,} bytes"
+            + (
+                f"  ({reused:,} of {reused + int(info['encodedBlocks']):,} "
+                "blocks reused)"
+                if reused
+                else ""
+            ))
+        if config.write_preview_png:
+            Image.fromarray(rgba).save(png_path, compress_level=0)
+            log(f"  wrote {png_path.name}")
+        else:
+            png_path = None
+    else:
+        dds_path = None
+        Image.fromarray(rgba).save(
+            png_path, compress_level=SHIPPED_PNG_COMPRESS_LEVEL
+        )
+        info = {
+            "codec": "png",
+            "levels": 1,
+            "bytes": png_path.stat().st_size,
+        }
+        log(
+            f"  kept {png_path.name} for BeamNG: compressed DDS does not "
+            f"support non-power-of-two size {width}x{height}"
+        )
+    if layer_kind == "normal" and config.write_preview_png:
+        preview_path = output_directory / f"{stem}_rhd.preview.png"
+        Image.fromarray(reconstruct_normal_z(rgba)).save(
+            preview_path, compress_level=0
+        )
+    return png_path, dds_path, preview_path, info
+
+
 def build_rhd_texture(
     archive: VehicleArchive,
     loaded: LoadedDae,
@@ -9569,57 +9645,8 @@ def build_rhd_texture(
             f"Writing corrected base texture for {texture_name}",
             texture=texture_member,
         )
-        # BeamNG loads PNG perfectly well, and for a non-power-of-two texture it
-        # is the only thing we can hand it: block compression has no such size.
-        # There the PNG is the shipped asset and is worth deflating.  Where a
-        # DDS can be written the PNG is only an inspection copy for Blender,
-        # which reads it without a decoder -- scratch, uncompressed because
-        # deflate costs more than the disk, and not worth writing at all unless
-        # somebody is going to look at it.  Scintilla wrote 3.39 GB of them for
-        # a build that shipped every corrected texture as DDS.
-        ships_as_dds = beamng_compressed_texture_size_supported(width, height)
-        if ships_as_dds:
-            info = _timed_write_dds(
-                dds_path,
-                rgba,
-                source_dds_codec(texture_path),
-                config.bc7_profile,
-                source=texture_path if config.reuse_unchanged_dds_blocks else None,
-                changed=changed_texels,
-            )
-            reused = int(info.get("reusedBlocks") or 0)
-            log(f"  wrote {dds_path.name}  {str(info['codec']).upper()} "
-                f"{info['levels']} mips  {info['bytes']:,} bytes"
-                + (
-                    f"  ({reused:,} of {reused + int(info['encodedBlocks']):,} "
-                    "blocks reused)"
-                    if reused
-                    else ""
-                ))
-            if config.write_preview_png:
-                Image.fromarray(rgba).save(png_path, compress_level=0)
-                log(f"  wrote {png_path.name}")
-            else:
-                png_path = None
-        else:
-            dds_path = None
-            Image.fromarray(rgba).save(
-                png_path, compress_level=SHIPPED_PNG_COMPRESS_LEVEL
-            )
-            info = {
-                "codec": "png",
-                "levels": 1,
-                "bytes": png_path.stat().st_size,
-            }
-            log(
-                f"  kept {png_path.name} for BeamNG: compressed DDS does not "
-                f"support non-power-of-two size {width}x{height}"
-            )
-        if layer_kind == "normal" and config.write_preview_png:
-            preview_path = output_directory / f"{stem}_rhd.preview.png"
-            Image.fromarray(reconstruct_normal_z(rgba)).save(
-                preview_path, compress_level=0
-            )
+        png_path, dds_path, preview_path, info = write_corrected_texture(
+            texture_path, rgba, changed_texels, output_directory, stem, layer_kind, config, log)
         timing = record_phase(
             phase_timings,
             "write_base_texture",
@@ -10501,6 +10528,26 @@ def _base_colours_by_alias(results: list[RhdTextureResult]) -> dict[str, Path]:
     return base_colours
 
 
+def _part_preview_base_colours(archive, loaded, part, corrected):
+    # 2026-10-30: A dependency can share only a normal/scalar atlas with the
+    # corrected meshes (LC500 interior mirror). Its own colour still needs
+    # archive resolution; another mesh's colour aliases cannot wire its DAE.
+    # Corrected maps take precedence. The exporter still rejects unresolved
+    # selected textures instead of silently dropping material wiring.
+    paths = {}
+    resolved = {_normalise_material_alias(alias): path for alias, path in corrected.items()}
+    for binding in archive_texture_bindings_for_part(archive, loaded, part):
+        aliases = (binding.dae_material, binding.material_key)
+        source = next((resolved[_normalise_material_alias(alias)] for alias in aliases
+                       if _normalise_material_alias(alias) in resolved), None)
+        if source is None:
+            source = extract_archive_member(archive, binding.texture_member)
+        for alias in aliases:
+            paths.setdefault(alias, source)
+    paths.update(corrected)
+    return paths
+
+
 def _unique_output_path(directory: Path, stem: str, suffix: str, used: set[str]) -> Path:
     base = safe_name(stem) or "beamxp_part"
     candidate = f"{base}{suffix}"
@@ -10796,7 +10843,14 @@ def _record_texture_task_layer_evidence(
         return f"{type(exc).__name__}: {exc}"
 
 
-def _run_texture_correction_task_group(
+def _run_texture_correction_task_group(tasks, output_directory, context):
+    # 2026-10-29: Both preview and Build & Install enter through this seam.
+    from mesh_segmentation_transform.correction_work_cache import run_group
+
+    return run_group(tasks, output_directory, context, _compute_texture_correction_task_group)
+
+
+def _compute_texture_correction_task_group(
     tasks: tuple[TextureCorrectionTask, ...],
     output_directory: Path,
     context: Mapping[str, object],
@@ -11580,7 +11634,7 @@ def export_parts_preview(
                 loaded,
                 sweep,
                 dae_path,
-                blender_base_colours=base_colours or None,  # type: ignore[arg-type]
+                blender_base_colours=_part_preview_base_colours(archive, loaded, part, base_colours) or None,
                 runtime_display_uv_flip_materials=runtime_display_uv_flip_aliases,
             )
         except Exception as exc:

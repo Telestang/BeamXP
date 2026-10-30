@@ -1,44 +1,75 @@
-"""2026-10-27: Draw material layers that use different authored UV channels."""
+"""2026-10-28: UV-aware static material layers and bounded sampler binding."""
+
+import hashlib
+import json
 
 import numpy as np
+
+from beamxp.preview_lighting import (  # noqa: F401
+    LAYER_SHADER,
+    LIGHTING_SHADER,
+    SAMPLERS,
+)
+from beamxp.preview_map_specs import MAP_SPECS, stages
 
 
 def layer_plan(recipe):
     from beamxp.preview_materials import colour_factor, enabled
 
     material = recipe["material"]
-    stages = material.get("Stages") or [material]
-    stages = stages[:min(4, max(1, int(material.get("activeLayers") or len(stages))))]
-    if not any(int(stage.get(field) or 0) for stage in stages
-               for field in ("diffuseMapUseUV", "opacityMapUseUV", "colorPaletteMapUseUV")):
-        return None
+    pbr = float(material.get("version") or 0) >= 1.5
     layers, sizes = [], {}
-    for stage in stages:
-        def key(reference, linear=False):
+    for stage in stages(material):
+        maps, uv, formats = [], [], []
+        for names, selector, linear in MAP_SPECS:
+            reference = next((stage[name] for name in names if stage.get(name)), None)
             item = recipe["maps"].get(str(reference))
-            if item is None:
-                return None
-            result = ("linear:" if linear else "") + item["key"]
-            if "size" in item:
-                sizes[result] = item["size"]
-            return result
-
-        base = key(stage.get("baseColorMap") or stage.get("diffuseMap") or stage.get("colorMap"))
-        opacity = key(stage.get("opacityMap"), True)
-        palette = key(stage.get("colorPaletteMap"), True)
-        if layers and not (base or palette or stage.get("baseColorFactor") or stage.get("diffuseColor")
-                           or enabled(stage.get("instanceDiffuse", False))):
+            key = ("linear:" if linear else "") + item["key"] if item else None
+            maps.append(key)
+            uv.append(int(stage.get(selector) or 0))
+            formats.append(item.get("normal_encoding", 0) if item else 0)
+            if key and "size" in item:
+                sizes[key] = item["size"]
+        if not stage and layers:
             continue
-        pbr = float(material.get("version") or 0) >= 1.5
-        layers.append({"maps": [base, opacity, palette],
-                       "factor": colour_factor(stage.get("baseColorFactor") or stage.get("diffuseColor")),
-                       "options": [float(bool(base)), float(bool(opacity)),
-                                   float(bool(palette) and (not pbr or enabled(stage.get("paletteBaseColor", True)))),
-                                   float(stage.get("opacityFactor", 1))],
-                       "uv": [int(stage.get(field) or 0) for field in ("diffuseMapUseUV", "opacityMapUseUV", "colorPaletteMapUseUV")]
-                             + [float(not palette and enabled(stage.get("instanceDiffuse", False)))]})
-    return {"layers": layers, "sizes": sizes, "pbr": float(material.get("version") or 0) >= 1.5,
+        scale = stage.get("detailScale", [1, 1])
+        if isinstance(scale, str):
+            scale = scale.replace(",", " ").split()
+        scale = [float(v) for v in scale[:2]]
+        emissive = colour_factor(stage.get("emissiveFactor", [0, 0, 0]))[:3]
+        # 2026-10-28: The editor defines emissiveIntensityNits as physical
+        # luminance. Our fixed studio uses 1000 nits per display-linear unit;
+        # preserve relative intensity without emulating game auto-exposure.
+        if "emissiveIntensityNits" in stage:
+            emissive = [value * max(0., float(stage["emissiveIntensityNits"])) / 1000 for value in emissive]
+        # 2026-10-28: materialEditor.lua uses the detail*MapStrength names;
+        # defaultMat.hlsl calls these baseColorDetailFactor etc internally.
+        layers.append({
+            "maps": maps, "uv": uv, "formats": [formats[3], formats[11]],
+            "factor": colour_factor(stage.get("baseColorFactor") or stage.get("diffuseColor")),
+            "surface": [float(stage.get("metallicFactor", 1 if maps[4] else 0)),
+                        float(stage.get("roughnessFactor", 1 if maps[5] else .5)),
+                        float(stage.get("ambientOcclusionFactor", 1)), float(stage.get("normalMapStrength", 1))],
+            "coat": [float(stage.get("clearCoatFactor", 1 if maps[8] else 0)),
+                     float(stage.get("clearCoatRoughnessFactor", 1 if maps[9] else .1)),
+                     float(stage.get("detailNormalMapStrength", 1)), float(stage.get("specularPower", 32))],
+            "emission": [*emissive, float(enabled(stage.get("emissive", False)))],
+            "detail": [float(stage.get(name, 1)) for name in
+                       ("detailBaseColorMapStrength", "detailMetallicMapStrength", "detailRoughnessMapStrength", "detailAoMapStrength")],
+            "misc": [float(stage.get("opacityFactor", 1)), *scale, float(stage.get("detailOpacityMapStrength", 1))],
+            "flags": [float(enabled(stage.get(name, default))) for name, default in
+                      (("paletteBaseColor", True), ("paletteMetallic", False), ("paletteRoughness", False), ("instanceDiffuse", False))],
+            "flags2": [float(enabled(stage.get(name, False))) for name in
+                       ("paletteClearCoat", "paletteClearCoatRoughness", "instanceEmissive", "instanceOpacity")],
+            "specular": colour_factor(stage.get("specular", [1, 1, 1] if maps[16] else [.04, .04, .04])),
+        })
+    keys = tuple(dict.fromkeys(key for layer in layers for key in layer["maps"] if key))
+    array = "array:" + hashlib.sha256(json.dumps(keys).encode()).hexdigest() if len(keys) > SAMPLERS else None
+    return {"layers": layers, "sizes": sizes, "pbr": pbr, "keys": keys, "array": array,
+            "emission_scale": recipe.get("emission_scale", 1.),
             "paints": recipe.get("paints") or [[1., 1., 1., 1.]] * 3,
+            "paint_surface": recipe.get("paint_surface") or [[.5, 0., 0., .1]] * 3,
+            "blend": material.get("translucentBlendOp", "LerpAlpha"),
             "opaque": not enabled(material.get("alphaTest", False)) and
                       not (enabled(material.get("translucent", False)) and material.get("translucentBlendOp", "LerpAlpha") != "None")}
 
@@ -46,8 +77,13 @@ def layer_plan(recipe):
 def material_keys(material, stock=False):
     plan = material.get("stock_layers" if stock else "layers")
     if plan:
-        return tuple(key for layer in plan["layers"] for key in layer["maps"] if key)
+        return tuple(dict.fromkeys(key for layer in plan["layers"] for key in layer["maps"] if key))
     return (material.get("stock_key", material["key"]) if stock else material["key"],)
+
+
+def gpu_keys(material, stock=False):
+    plan = material.get("stock_layers" if stock else "layers")
+    return (plan["array"],) if plan and plan.get("array") else material_keys(material, stock)
 
 
 def bind_layers(program, plan, resident):
@@ -55,65 +91,35 @@ def bind_layers(program, plan, resident):
         if name in program:
             program[name].value = data
 
+    def array(name, data, dtype=np.float32):
+        if name in program:
+            uniform = program[name]
+            values = np.asarray(data, dtype).reshape(-1, uniform.dimension)
+            values = np.pad(values, ((0, max(0, uniform.array_length - len(values))), (0, 0)))
+            uniform.write(values[:uniform.array_length].tobytes())
+
     value("layer_count", len(plan["layers"]) if plan else 0)
+    # 2026-10-28: Different sampler types must have distinct units even when
+    # their branch is unused; OpenGL validates all active sampler uniforms.
+    value("map_array", SAMPLERS)
     if not plan:
         return
     value("layer_pbr", plan["pbr"])
     value("layer_opaque", plan["opaque"])
-    if "paint_colors" in program:
-        program["paint_colors"].write(np.asarray(plan["paints"], np.float32)[:, :3].copy().tobytes())
-    for index, layer in enumerate(plan["layers"]):
-        for name in ("factor", "options", "uv"):
-            value(f"layer_{name}{index}", tuple(layer[name]))
-        for channel, key in enumerate(layer["maps"]):
-            unit = index * 3 + channel
-            value(f"layer_map{index}_{channel}", unit)
-            if key:
-                resident[key][0].use(location=unit)
-
-
-# 2026-10-27: GLSL 330 requires constant sampler indices. Unroll the four
-# engine material layers; colour and picking use exactly the same opacity.
-LAYER_SHADER = """
-uniform int layer_count;
-uniform bool layer_pbr;
-uniform bool layer_opaque;
-uniform vec3 paint_colors[3];
-vec3 paint_linear(vec3 value) {
-    return mix(pow((value + 0.055) / 1.055, vec3(2.4)), value / 12.92, lessThanEqual(value, vec3(0.04045)));
-}
-vec3 paint_srgb(vec3 value) {
-    return mix(1.055 * pow(max(value, vec3(0)), vec3(1.0 / 2.4)) - 0.055, value * 12.92, lessThanEqual(value, vec3(0.0031308)));
-}
-vec2 layer_uv(float channel) {
-    vec2 uv = channel > 0.5 ? v_uv1 : v_uv;
-    return vec2(uv.x, 1.0 - uv.y);
-}
-vec4 read_layer(sampler2D base, sampler2D opacity, sampler2D palette, vec4 factor, vec4 options, vec4 uv) {
-    vec4 rgba = options.x > 0.5 ? texture(base, layer_uv(uv.x)) : vec4(1);
-    if (layer_pbr) rgba.a = 1.0;
-    else rgba.rgb = paint_srgb(rgba.rgb);
-    rgba *= vec4(factor.rgb, layer_pbr ? 1.0 : factor.a);
-    if (options.z > 0.5) {
-        vec4 mask = texture(palette, layer_uv(uv.z));
-        vec3 weights = mask.rgb / (mask.r + mask.g + mask.b + 1e-10);
-        vec3 tint = vec3(0);
-        for (int i = 0; i < 3; i++) tint += weights[i] * (layer_pbr ? paint_linear(paint_colors[i]) : paint_colors[i]);
-        rgba.rgb *= tint * mask.a + (1.0 - mask.a);
-    } else if (uv.w > 0.5) rgba.rgb *= paint_colors[0];
-    if (options.y > 0.5) rgba.a = texture(opacity, layer_uv(uv.y)).r * (layer_pbr ? 1.0 : factor.a);
-    rgba.a *= options.w;
-    return rgba;
-}
-"""
-LAYER_SHADER += "\n".join(
-    f"uniform vec4 layer_factor{i}, layer_options{i}, layer_uv{i};\n"
-    f"uniform sampler2D layer_map{i}_0, layer_map{i}_1, layer_map{i}_2;"
-    for i in range(4))
-LAYER_SHADER += "\nvec4 material_texel() {\n if (layer_count == 0) return texture(albedo, vec2(v_uv.x, 1.0-v_uv.y));\n vec4 result = vec4(1);\n"
-for _index in range(4):
-    LAYER_SHADER += (
-        f"if (layer_count > {_index}) {{ vec4 layer = read_layer(layer_map{_index}_0, layer_map{_index}_1, layer_map{_index}_2, "
-        f"layer_factor{_index}, layer_options{_index}, layer_uv{_index});\n"
-        + ("result = layer;" if _index == 0 else "result.rgb = mix(result.rgb, layer.rgb, clamp(layer.a, 0.0, 1.0));") + " }\n")
-LAYER_SHADER += "if (!layer_pbr) result.rgb = paint_linear(result.rgb); if (layer_opaque) result.a = 1.0; return result; }\n"
+    value("use_map_array", bool(plan.get("array")))
+    value("emission_scale", plan.get("emission_scale", 1.))
+    array("paint_colors", plan["paints"])
+    array("paint_surface", plan["paint_surface"])
+    keys = material_keys({"layers": plan})
+    if plan.get("array"):
+        resident[plan["array"]][0].use(location=SAMPLERS)
+    else:
+        for unit, key in enumerate(keys):
+            value("albedo" if unit == 0 else f"map{unit}", unit)
+            resident[key][0].use(location=unit)
+    indices = {key: i for i, key in enumerate(keys)}
+    array("map_ids", [indices.get(key, -1) for layer in plan["layers"] for key in layer["maps"]], np.int32)
+    array("map_uvs", [channel for layer in plan["layers"] for channel in layer["uv"]], np.int32)
+    array("map_srgb", [int(not key.startswith("linear:")) for key in keys], np.int32)
+    for name in ("factor", "surface", "coat", "emission", "detail", "misc", "flags", "flags2", "specular", "formats"):
+        array(f"layer_{name}", [layer[name] for layer in plan["layers"]], np.int32 if name == "formats" else np.float32)

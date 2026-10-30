@@ -19,8 +19,8 @@ from beamxp.core.texture_cache import decoded_texture_cache
 from beamxp.preview_materials import prepare_materials
 from beamxp.texture_preparation import TextureSource, prepare_preview_textures
 
-PREVIEW_VERSION = 2
-CACHE_BYTES = 1024**3
+PREVIEW_VERSION = 3  # 2026-10-28: Keep corrected lighting maps as well as colour.
+CACHE_BYTES = 8 * 1024**3  # 2026-10-29: Retain completed config corrections.
 _SOURCE_RESULT = None
 
 
@@ -106,13 +106,11 @@ def build_bundle(job, assets, destination, progress=lambda _event: None):
         captured, maps = [], []
         raw_dir = workspace / "pixels"
         raw_dir.mkdir()
-        visible_members = {member for member, entries in rhd.texture_bindings_for_parts(archive, loaded, texture_parts).items()
-                           if any(binding.stage_key in {"baseColorMap", "diffuseMap", "colorMap", "opacityMap", "colorPaletteMap"}
-                                  for _part, binding in entries)}
+        visible_members = set(rhd.texture_bindings_for_parts(archive, loaded, texture_parts))
 
         def pixels(member, scope, layers, rgba):
-            # 2026-10-27: Keep pre-encoding hashes for parity checks. Only maps
-            # the colour renderer consumes need temporary pixel storage.
+            # 2026-10-28: Keep every corrected companion, including normals,
+            # roughness/AO and emissive; lighting must follow the same surgery.
             captured.append({"member": member, "parts": sorted(part.key for part in scope),
                              "layers": layers, "sha256": hashlib.sha256(rgba.tobytes()).hexdigest()})
             if member not in visible_members:
@@ -219,9 +217,10 @@ def _prune(directory, keep):
 def correction_bundle(job, assets, cancelled, progress=lambda _message: None):
     from beamxp.core.constants import USER_DATA_DIR
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+    from mesh_segmentation_transform.correction_work_cache import WORK_VERSION
     from mesh_segmentation_transform.glyph_evidence_cache import CACHE_VERSION
 
-    recipe = [PREVIEW_VERSION, CACHE_VERSION, job, asdict(rhd.DEFAULT_RHD_CONFIG),
+    recipe = [PREVIEW_VERSION, WORK_VERSION, CACHE_VERSION, job, asdict(rhd.DEFAULT_RHD_CONFIG),
               asdict(rhd.DEFAULT_CONFIG), asdict(rhd.DEFAULT_RELIEF_DETECTION_CONFIG),
               [archive_identity(path, cancelled) for path in [job["source"]["source_zip"], *assets]]]
     key = hashlib.sha256(json.dumps(recipe, sort_keys=True, default=str).encode()).hexdigest()
@@ -291,16 +290,25 @@ def prepare_textured_scene(context, scene, cancelled, *, on_materials=None):
     from beamxp import hand_drive_core as core
     from beamxp.preview_appearance import resolve_appearance
     from beamxp.preview_bindings import material_override_requests
+    from beamxp.preview_plates import plate_archives
     from beamxp.preview_reuse import (
         archive_stamps,
         job_signature,
+        materials_available,
         ready_preview,
         remember_preview,
     )
 
     global _SOURCE_RESULT
     ready = ready_preview(context, scene)
-    assets = core.texture_correction_asset_archives(context)
+    if ready is None:
+        from beamxp.preview_plate_updates import update_plate_preview
+
+        updated = update_plate_preview(context, scene, cancelled, on_materials=on_materials)
+        if updated is not None:
+            return updated
+    correction_assets = core.texture_correction_asset_archives(context)
+    assets = [*plate_archives((scene.texture_payload.get("appearance") or {}).get("plates", {})), *correction_assets]
     sources = scene.texture_sources
     stamps = archive_stamps(dict.fromkeys([*(s.source_zip for s in sources), *assets]))
     material_overrides = material_override_requests(scene.texture_payload)
@@ -317,11 +325,17 @@ def prepare_textured_scene(context, scene, cancelled, *, on_materials=None):
     else:
         appearance = resolve_appearance(scene.texture_payload.get("appearance"), [context.source_zip, *assets],
                                         lambda: check_cancelled(cancelled)) if scene.texture_payload.get("appearance") else {}
-        identity = (id(context), tuple((s.source_zip, s.dae_member, s.nodes) for s in sources),
+        identity = (PREVIEW_VERSION, tuple((s.source_zip, s.dae_member, s.nodes) for s in sources),
                     tuple(archive_identity(path, cancelled) for path in dict.fromkeys([*(s.source_zip for s in sources), *assets])),
                     json.dumps(appearance, sort_keys=True), material_overrides)
+    if ready is None:
+        from beamxp.preview_reuse import load_source_preparation
+
+        persisted = load_source_preparation(identity)
+        if persisted is not None:
+            _SOURCE_RESULT = (identity, persisted)
     if ready is None and (_SOURCE_RESULT is not None and _SOURCE_RESULT[0] == identity
-            and all(cache.cached_pixels(m["key"]) is not None for m in _SOURCE_RESULT[1]["render_materials"])):
+            and materials_available(_SOURCE_RESULT[1]["render_materials"])):
         result = _SOURCE_RESULT[1]
     elif ready is None:
         result = prepare_preview_textures(context, sources, cancelled, asset_archives=assets,
@@ -330,6 +344,9 @@ def prepare_textured_scene(context, scene, cancelled, *, on_materials=None):
                                           material_overrides=material_overrides)
         if not result["errors"]:
             _SOURCE_RESULT = (identity, result)
+            from beamxp.preview_reuse import save_source_preparation
+
+            save_source_preparation(identity, result)
     check_cancelled(cancelled)
     progress(preparation_end)
     prepared = result
@@ -351,7 +368,7 @@ def prepare_textured_scene(context, scene, cancelled, *, on_materials=None):
                 not all(cache.contains(row["key"]) for row in bundle.get("maps", ()))
                 or not all((Path(bundle["directory"]) / row["path"]).is_file() for row in bundle["geometry"])):
             bundle = None
-        bundles.append(bundle if bundle is not None else correction_bundle(job, assets, cancelled, correction_progress))
+        bundles.append(bundle if bundle is not None else correction_bundle(job, correction_assets, cancelled, correction_progress))
         progress(.35 + .5 * (job_index + 1) / len(jobs))
     check_cancelled(cancelled)
     if bundles:

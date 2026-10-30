@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Iterable, Mapping
+from functools import lru_cache
 
 from beamxp import transform_helpers
+from beamxp.core import sjson
 
 NUMBER_RE = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 TOP_LEVEL_STRING_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
@@ -127,15 +130,22 @@ def iter_node_rows(
     resolver = resolve_row_strings or (lambda row, _variables: row)
     for raw_row in iter_active_top_level_rows(node_array):
         row = resolver(raw_row, variables)
-        match = _NODE_ROW_RE.match(row)
-        if match is None:
-            continue
-        node_id = match.group("id")
-        if node_id in {"id", "type", "mesh", "func"}:
-            continue
-        position = (
-            float(match.group("x")),
-            float(match.group("y")),
-            float(match.group("z")),
-        )
-        yield node_id, position, row
+        parsed = numeric_node_row(row)
+        if parsed is not None:
+            yield *parsed, row
+
+
+@lru_cache(maxsize=32768)
+def numeric_node_row(row: str):
+    # 2026-10-30: common/ljson.lua accepts optional commas, including between
+    # coordinates (LC500 trunk and EV3 sunroof rails). All node readers share
+    # semantic decoding; regex prefixes also accepted partial numeric tokens.
+    try:
+        values = sjson.decode(row)
+    except (ValueError, TypeError):
+        return None
+    if (not isinstance(values, list) or len(values) < 4
+            or not isinstance(values[0], str) or values[0] in {"id", "type", "mesh", "func"}
+            or not all(type(v) in (int, float) and math.isfinite(v) for v in values[1:4])):
+        return None
+    return values[0], tuple(float(v) for v in values[1:4])

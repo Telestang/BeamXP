@@ -133,22 +133,13 @@ class WorkerHandlersMixin:
         through the wider symmetry tolerance -- with the full list in a text
         file the button opens.
         """
-        visual = int(summary.get("visualOnly") or 0)
-        tolerant = int(summary.get("toleranceUsed") or 0)
-        remounted = int(summary.get("remounted") or 0)
+        from beamxp.jbeam_structure_report import structure_summary_text
         path = Path(str(summary.get("path") or ""))
         dialog = tk.Toplevel(self)
         dialog.title("JBeam structure fixes")
         dialog.transient(self)
         dialog.resizable(False, False)
-        if visual or tolerant or remounted:
-            text = (
-                f"{visual} mesh(es) fell back to visual only.\n"
-                f"{tolerant} correction(s) relied on the symmetry tolerance beyond an exact mirror.\n"
-                f"{remounted} correction(s) moved onto near-mirror mounts."
-            )
-        else:
-            text = "Every transformed mesh was handled physically with exact mirrors."
+        text = structure_summary_text(summary)
         ttk.Label(dialog, text=text, justify="left").grid(row=0, column=0, columnspan=2, sticky="w", padx=12, pady=(12, 8))
 
         def open_report() -> None:

@@ -15,7 +15,6 @@ Split in three layers so the heavy parts are testable without tk:
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 import math
 import os
 import pickle
@@ -23,16 +22,22 @@ import re
 import sys
 import time
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
-from beamxp.preview_layers import LAYER_SHADER, material_keys
+from beamxp.preview_layers import LAYER_SHADER, LIGHTING_SHADER, bind_layers, gpu_keys
 from beamxp.preview_materials import normalise
-from beamxp.preview_surfaces import Surface, geometry_attributes
+from beamxp.preview_surfaces import (
+    Surface,
+    geometry_attributes,
+    transform_normals,
+    vertex_normals,
+)
 
-GEOMETRY_CACHE_VERSION = 4  # 2026-10-26: retain UV seams and material bindings.
+GEOMETRY_CACHE_VERSION = 5  # 2026-10-28: Retain authored normals and hard edges.
 
 UI_STALL_LOG_MS = float(os.environ.get("BEAMXP_UI_STALL_LOG_MS", "100"))
 
@@ -243,6 +248,7 @@ class DaeGeometry:
     uvs: dict = field(default_factory=dict)
     symbols: dict = field(default_factory=dict)
     node_bindings: dict = field(default_factory=dict)
+    normals: dict = field(default_factory=dict)
 
 
 def derotated_matrix(matrix: np.ndarray) -> np.ndarray:
@@ -263,13 +269,14 @@ def parse_dae_geometry(path: Path) -> DaeGeometry:
     tree = ET.parse(path)
     root = tree.getroot()
     geoms: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    uvs, symbols = {}, {}
+    uvs, symbols, normals = {}, {}, {}
     for geom in root.iter():
         if _local(geom.tag) == "geometry":
             arrays = geometry_attributes(geom)
             if arrays is not None:
                 gid = geom.get("id") or ""
                 geoms[gid], uvs[gid], symbols[gid] = arrays[:2], arrays[2], arrays[3]
+                normals[gid] = arrays[4]
 
     nodes: dict[str, list[tuple[np.ndarray, str]]] = {}
     node_matrices: dict[str, np.ndarray] = {}
@@ -318,7 +325,7 @@ def parse_dae_geometry(path: Path) -> DaeGeometry:
                 if _local(child.tag) == "node":
                     walk(child, root_matrix)
             break
-    return DaeGeometry(geoms=geoms, nodes=nodes, node_matrices=node_matrices,
+    return DaeGeometry(geoms=geoms, nodes=nodes, node_matrices=node_matrices, normals=normals,
                        uvs=uvs, symbols=symbols, node_bindings=node_bindings)
 
 
@@ -404,6 +411,8 @@ class SceneData:
     surfaces: tuple[Surface, ...] = ()
     texture_payload: dict = field(default_factory=dict)
     texture_uv_scope: dict = field(default_factory=dict)
+    normals_converted: np.ndarray | None = None
+    normals_stock: np.ndarray | None = None
 
     @property
     def triangle_count(self) -> int:
@@ -474,6 +483,7 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
     tris: list[np.ndarray] = []
     color_ids: list[np.ndarray] = []
     uv_chunks, uv1_chunks, surfaces = [], [], []
+    normals_conv, normals_stock = [], []
     groups: dict[str, list[tuple[int, int, int, int]]] = {}
     modes: dict[str, str] = {}
     skipped: list[str] = []
@@ -604,23 +614,28 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
             else:
                 conv = verts64 @ full_conv[:3, :3].T + full_conv[:3, 3]
             entry_bindings = node_bindings[entry_index] if entry_index < len(node_bindings) else {}
-            draw_entries.append((conv, stock, triangles, gid, entry_bindings))
+            normals = getattr(geometry, "normals", {}).get(gid)
+            if normals is None:
+                normals = vertex_normals(verts, triangles)
+            nc = transform_normals(normals, full_stock if mode == "mirrorPosition" else full_conv)
+            ns = transform_normals(normals, full_stock)
+            draw_entries.append((conv, stock, triangles, gid, entry_bindings, nc, ns))
         if mode == "mirrorPosition" and mirror_position_stock_points:
             stock_points = np.vstack(mirror_position_stock_points)
             center_x = float((stock_points[:, 0].min() + stock_points[:, 0].max()) * 0.5)
             delta = np.array([-2.0 * center_x, 0.0, 0.0], dtype=np.float64)
-            draw_entries = [(conv + delta, stock, triangles, gid, bindings) for conv, stock, triangles, gid, bindings in draw_entries]
+            draw_entries = [(conv + delta, stock, triangles, gid, bindings, nc, ns) for conv, stock, triangles, gid, bindings, nc, ns in draw_entries]
         # 2026-10-25: an instance only one view has (an Equivalent Parts part
         # the stock tree lacks, or the stock part a relocation replaces)
         # collapses to a point in the other: zero-area triangles draw nothing.
         view = str(inst.get("view") or "")
         if view in ("converted", "stock"):
             draw_entries = [
-                (conv, np.repeat(conv[:1], len(conv), axis=0), triangles, gid, bindings) if view == "converted"
-                else (np.repeat(stock[:1], len(stock), axis=0), stock, triangles, gid, bindings)
-                for conv, stock, triangles, gid, bindings in draw_entries
+                (conv, np.repeat(conv[:1], len(conv), axis=0), triangles, gid, bindings, nc, ns) if view == "converted"
+                else (np.repeat(stock[:1], len(stock), axis=0), stock, triangles, gid, bindings, nc, ns)
+                for conv, stock, triangles, gid, bindings, nc, ns in draw_entries
             ]
-        for conv, stock, triangles, gid, bindings in draw_entries:
+        for conv, stock, triangles, gid, bindings, nc, ns in draw_entries:
             uv = np.zeros((len(conv), 2), dtype=np.float32)
             uv1 = geometry.uvs.get(gid, {}).get(1, np.zeros_like(uv))
             for first, end, symbol in geometry.symbols.get(gid, ()):
@@ -633,9 +648,12 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
                     uv[indices] = authored_uvs[indices]
                 source = dae_files[dae_index]
                 surfaces.append(Surface(str(source.get("zip") or ""), str(source.get("dae_path") or ""),
-                                        source_node, symbol, material, tri_base + first, tri_base + end, instance_name))
+                                        source_node, symbol, material, tri_base + first, tri_base + end, instance_name,
+                                        inst.get("plate_side", "")))
             uv_chunks.append(uv)
             uv1_chunks.append(uv1)
+            normals_conv.append(nc)
+            normals_stock.append(ns)
             verts_conv.append(conv.astype(np.float32))
             verts_stock.append(stock.astype(np.float32))
             tris.append(triangles.astype(np.int32) + vert_base)
@@ -694,6 +712,8 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
         verts_stock.append(stock_points)
         uv_chunks.append(np.zeros((len(points), 2), dtype=np.float32))
         uv1_chunks.append(np.zeros((len(points), 2), dtype=np.float32))
+        normals_conv.append(vertex_normals(points, np.asarray(face_list, dtype=np.int32)))
+        normals_stock.append(vertex_normals(stock_points, np.asarray(face_list, dtype=np.int32)))
         tris.append(faces)
         color_ids.append(np.full(len(points), float(palette_index), dtype=np.float32))
         span = (tri_base, tri_base + len(faces), vert_base, vert_base + len(points))
@@ -730,6 +750,8 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
         uvs=np.vstack(uv_chunks),
         uvs1=np.vstack(uv1_chunks),
         surfaces=tuple(surfaces),
+        normals_converted=np.vstack(normals_conv),
+        normals_stock=np.vstack(normals_stock),
     )
 
 
@@ -738,12 +760,14 @@ VERTEX_SHADER = """
 uniform mat4 mvp;
 uniform mat4 view;
 in vec3 in_pos;
+in vec3 in_normal;
 in float in_color;
 in float in_selected;
 in float in_dimmed;
 in vec2 in_uv;
 in vec2 in_uv1;
 out vec3 v_viewpos;
+out vec3 v_normal;
 out float v_color;
 out float v_selected;
 out float v_dimmed;
@@ -752,6 +776,7 @@ out vec2 v_uv1;
 void main() {
     gl_Position = mvp * vec4(in_pos, 1.0);
     v_viewpos = (view * vec4(in_pos, 1.0)).xyz;
+    v_normal = mat3(view) * in_normal;
     v_color = in_color;
     v_selected = in_selected;
     v_dimmed = in_dimmed;
@@ -770,6 +795,7 @@ uniform sampler2D albedo;
 uniform bool use_texture;
 uniform float alpha_cutoff;
 in vec3 v_viewpos;
+in vec3 v_normal;
 in float v_color;
 in float v_selected;
 in float v_dimmed;
@@ -777,6 +803,7 @@ in vec2 v_uv;
 in vec2 v_uv1;
 out vec4 frag;
 // LAYER_FUNCTIONS
+// LIGHTING_FUNCTIONS
 void main() {
     vec3 normal = normalize(cross(dFdx(v_viewpos), dFdy(v_viewpos)));
     float diffuse = abs(normal.z);                       // headlight
@@ -791,6 +818,11 @@ void main() {
     if (use_texture && texel.a < alpha_cutoff) discard;
     vec3 base = texel.rgb;
     vec3 color = base * (0.38 + 0.62 * diffuse) + rim;
+    if (use_texture && layer_count > 0) {
+        vec3 smooth_normal = unit_vector(v_normal, normal);
+        if (dot(smooth_normal, -v_viewpos) < 0.0) smooth_normal = -smooth_normal;
+        color = material_lighting(base, smooth_normal);
+    }
     if (use_texture) {
         color = mix(1.055 * pow(max(color, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055,
                     color * 12.92, lessThanEqual(color, vec3(0.0031308)));
@@ -878,6 +910,7 @@ void main() {
 
 # 2026-10-27: Share UV-aware material opacity with the picking pass.
 FRAGMENT_SHADER = FRAGMENT_SHADER.replace("// LAYER_FUNCTIONS", LAYER_SHADER)
+FRAGMENT_SHADER = FRAGMENT_SHADER.replace("// LIGHTING_FUNCTIONS", LIGHTING_SHADER)
 PICK_FRAGMENT_SHADER = PICK_FRAGMENT_SHADER.replace("// LAYER_FUNCTIONS", LAYER_SHADER)
 
 OUTLINE_FRAGMENT_SHADER = """
@@ -941,8 +974,11 @@ class GLRenderer:
         from beamxp.preview_texture_renderer import TextureRenderer
 
         self.textures = TextureRenderer(self)
+        bind_layers(self.prog, None, {})
+        bind_layers(self.pick_prog, None, {})
         self._vbo_uv = None
         self._vbo_uv1 = None
+        self._vbo_normal_conv = self._vbo_normal_stock = None
         palette = (
             [MODE_COLORS[m] for m in MODE_PALETTE_ORDER]
             + [TRIGGER_UNMOVED_COLOR, SELECTED_COLOR]
@@ -1039,6 +1075,7 @@ class GLRenderer:
                 "_vbo_pickid",
                 "_vbo_uv",
                 "_vbo_uv1",
+                "_vbo_normal_conv", "_vbo_normal_stock",
                 "_ibo",
                 "_ibo_outline",
                 "_ibo_trigger",
@@ -1070,6 +1107,10 @@ class GLRenderer:
             self._vbo_uv = self.ctx.buffer(uv.tobytes())
             uv1 = scene.uvs1 if scene.uvs1 is not None else np.zeros_like(uv)
             self._vbo_uv1 = self.ctx.buffer(uv1.tobytes())
+            nc = scene.normals_converted if scene.normals_converted is not None else vertex_normals(scene.verts_converted, scene.triangles)
+            ns = scene.normals_stock if scene.normals_stock is not None else vertex_normals(scene.verts_stock, scene.triangles)
+            self._vbo_normal_conv = self.ctx.buffer(nc.astype(np.float32).tobytes())
+            self._vbo_normal_stock = self.ctx.buffer(ns.astype(np.float32).tobytes())
             self._vbo_selected = self.ctx.buffer(np.zeros(len(scene.color_ids), dtype=np.float32).tobytes())
             self._vbo_dimmed = self.ctx.buffer(np.zeros(len(scene.color_ids), dtype=np.float32).tobytes())
             self._ibo = self.ctx.buffer(scene.triangles.tobytes())
@@ -1077,6 +1118,7 @@ class GLRenderer:
             self._ibo_trigger = self.ctx.buffer(reserve=4)
             layout = [
                 (self._vbo_conv, "3f", "in_pos"),
+                (self._vbo_normal_conv, "3f", "in_normal"),
                 (self._vbo_color, "1f", "in_color"),
                 (self._vbo_selected, "1f", "in_selected"),
                 (self._vbo_dimmed, "1f", "in_dimmed"),
@@ -1086,6 +1128,7 @@ class GLRenderer:
             self._vao_conv = self.ctx.vertex_array(self.prog, layout, index_buffer=self._ibo)
             layout_stock = [
                 (self._vbo_stock, "3f", "in_pos"),
+                (self._vbo_normal_stock, "3f", "in_normal"),
                 (self._vbo_color, "1f", "in_color"),
                 (self._vbo_selected, "1f", "in_selected"),
                 (self._vbo_dimmed, "1f", "in_dimmed"),
@@ -1554,9 +1597,12 @@ class MeshPreview:
             variable=self.stock_var,
             command=self._toggle_stock,
         ).pack(side="right", padx=(0, 10))
-        self.texture_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(toolbar, text="Textures", variable=self.texture_var,
-                        command=self._toggle_textures).pack(side="right", padx=(0, 10))
+        from beamxp.preview_vehicle_state import RENDER_STATES
+        self.render_state_var = tk.StringVar(value="Untextured")
+        render_mode = ttk.Combobox(toolbar, textvariable=self.render_state_var,
+                                  values=RENDER_STATES, state="readonly", width=14)
+        render_mode.pack(side="right", padx=(0, 10))
+        render_mode.bind("<<ComboboxSelected>>", self._set_render_state)
 
         self.canvas = tk.Canvas(self.frame, width=420, height=420, background="#131519", highlightthickness=1)
         self.canvas.grid(row=1, column=0, sticky="nsew")
@@ -1664,8 +1710,11 @@ class MeshPreview:
         self.show_stock = bool(self.stock_var.get())
         self.request_render()
 
-    def _toggle_textures(self) -> None:
-        self.show_textures = bool(self.texture_var.get())
+    def _set_render_state(self, _event=None) -> None:
+        self._texture_upload_generation += 1
+        state = self.render_state_var.get()
+        self.show_textures = state != "Untextured"
+        self.renderer.textures.state = state if self.show_textures else "Ignition off"
         self.texture_status_var.set(self._correction_status if self.show_textures else "")
         if self.show_textures:
             self.set_texture_materials(self._texture_materials, pending=self._texture_pending)
@@ -1712,11 +1761,13 @@ class MeshPreview:
                 self._texture_uploading = False
                 self._notify_texture_activity()
                 available = sum(all(key in self.renderer.textures.resident
-                                    for stock in (False, True) for key in material_keys(material, stock))
+                                    for stock in (False, True) for key in gpu_keys(material, stock))
                                 for _surface, material in self.renderer.textures.matches)
                 total = len(self.scene.surfaces) if self.scene else 0
+                reduced = self.renderer.textures.reduced_maps
+                quality = f" · Reduced resolution: {reduced} map(s)" if reduced else ""
                 self.texture_status_var.set(
-                    f"Textures: {available}/{total} surfaces · {self._correction_status}")
+                    f"Textures: {available}/{total} surfaces{quality} · {self._correction_status}")
                 self.request_render()
 
         self.frame.after_idle(upload_next)

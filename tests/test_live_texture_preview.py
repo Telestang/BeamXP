@@ -260,8 +260,8 @@ def test_tk_completion_uploads_both_variants_without_resetting_camera(tmp_path, 
     try:
         viewer.show_scene(scene)
         viewer.yaw, viewer.pitch, viewer.distance = 1.2, .3, 4.0
-        viewer.texture_var.set(True)
-        viewer._toggle_textures()
+        viewer.render_state_var.set("Ignition off")
+        viewer._set_render_state()
         class ProgressHarness(TexturePreparationMixin, BuildAndPreviewMixin):
             pass
 

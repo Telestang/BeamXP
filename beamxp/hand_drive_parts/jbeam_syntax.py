@@ -237,22 +237,10 @@ def reachable_common_part_index(
 
 
 def extract_node_positions_from_array(array_text: str) -> dict[str, tuple[float, float, float]]:
-    node_re = re.compile(
-        rf'^\s*\[\s*"(?P<id>(?:[^"\\]|\\.)*)"\s*,\s*'
-        rf'(?P<x>{NUMBER_RE})\s*,\s*(?P<y>{NUMBER_RE})\s*,\s*(?P<z>{NUMBER_RE})',
-        re.MULTILINE,
-    )
-    nodes: dict[str, tuple[float, float, float]] = {}
-    for match in node_re.finditer(array_text):
-        node_id = match.group("id")
-        if node_id in {"id", "type", "mesh", "func"}:
-            continue
-        nodes[node_id] = (
-            float(match.group("x")),
-            float(match.group("y")),
-            float(match.group("z")),
-        )
-    return nodes
+    # 2026-10-30: Share the active-row SJSON reader with config resolution;
+    # the context index must not lose comma-optional nodes or include comments.
+    from beamxp.core.mesh_resolution import iter_node_rows
+    return {name: position for name, position, _ in iter_node_rows(array_text)}
 
 
 def build_node_position_index(jbeam_texts: dict[str, str]) -> dict[str, tuple[float, float, float]]:

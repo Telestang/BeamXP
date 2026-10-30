@@ -458,6 +458,7 @@ def prepare_native_plate_designs(context, mods_folder: Path | None = None) -> No
     if mods_folder is not None:
         paths.extend(_iter_zips(mods_folder, MODS_SCAN_DEPTH))
     shared: dict[str, tuple[str, str]] = {}
+    design_sources: dict[str, str] = {}
     for path in dict.fromkeys(paths):
         try:
             with zipfile.ZipFile(path) as archive:
@@ -473,10 +474,14 @@ def prepare_native_plate_designs(context, mods_folder: Path | None = None) -> No
                         continue
                     for part_id, entry in core.build_part_body_index({normalized: text}).items():
                         shared.setdefault(part_id, entry)
+                        design_sources.setdefault(part_id, str(path))
         except (OSError, zipfile.BadZipFile):
             continue
     shared.update(context.part_body_index)
     context._beamxp_plate_design_parts = shared
+    # 2026-10-28: The preview needs assets from a selected standalone design
+    # mod as well as its JBeam, including mods in inventory subdirectories.
+    context._beamxp_plate_design_sources = design_sources
     context._beamxp_native_plate_designs = None
     native_plate_designs(context)
 

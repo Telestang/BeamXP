@@ -2149,8 +2149,10 @@ def write_generated_jbeam_and_configs(
             part_modes = placed_modes if placed else object_modes
             # A placed part sits on its own nodes, not the trim part's it replaced.
             part_node_positions = plan_node_positions if placed else prop_node_positions
-            # A placed part is not in the trim's physical plan.
-            part_structure = None if placed else structure_plan
+            # 2026-10-29: The physical plan covers this trim's selected parts.
+            # Optional clones can share node names with an inactive sibling;
+            # applying the plan there compensates frames that do not exist.
+            part_structure = structure_plan if not placed and str(source_part_id) in selected_part_ids else None
             part_meshes = part_mesh_names_for_context(context, str(source_part_id))
             mesh_hits = sorted(mesh for mesh in part_meshes if mesh in part_modes)
             new_part_id = (
@@ -3231,11 +3233,14 @@ def full_vehicle_preview_payload(
         view: str = "",
     ) -> None:
         from beamxp.preview_bindings import resolved_material_rows
+        from beamxp.preview_plates import plate_side
 
         skip_child_roots = skip_child_roots or set()
         row_meshes = row_meshes or {}
         for part_instance in selected_part_instances(selected_tree):
             part_id = str(part_instance.get("part_id") or "")
+            body = preview_part_index.get(part_id, ("", ""))[0]
+            side = plate_side(part_id, body) if body else ""
             instance_id = str(part_instance.get("instance_id") or "")
             slot_path = str(part_instance.get("slot_path") or "/")
             if only_child_root:
@@ -3339,6 +3344,7 @@ def full_vehicle_preview_payload(
                                 "slot_path": slot_path,
                                 "kind": kind,
                                 "material_overrides": material_overrides,
+                                "plate_side": side,
                                 # 2026-10-25: colour follows the controlling row;
                                 # placement still follows the export's reflection.
                                 "mode": display_mode if target_hand is not None else MODE_SKIP,
@@ -3501,7 +3507,7 @@ def full_vehicle_preview_payload(
         "vehicle_id": context.vehicle_id,
         "config_name": config_name,
         "output_name": output_name,
-        "appearance": appearance_inputs(context, config_name, selected, source_selected, source_preview_pc),
+        "appearance": appearance_inputs(context, config_name, selected, source_selected, source_preview_pc, conversion),
         "target_hand": target_hand,
         "dae_files": dae_entries,
         "instances": instances,

@@ -2652,6 +2652,7 @@ class MultiPartPreviewTests(FinalMaskPreviewFixture):
                 patch.object(rhd, "build_rhd_texture", return_value=texture_result) as build_texture,
                 patch.object(rhd, "write_blender_preview", return_value=None),
                 patch.object(rhd, "sweep_part", return_value=object()),
+                patch.object(rhd, "archive_texture_bindings_for_part", return_value=()),
                 patch.object(
                     rhd, "export_transformed_part_dae", return_value=export_info
                 ) as export_dae,
@@ -2766,6 +2767,7 @@ class MultiPartPreviewTests(FinalMaskPreviewFixture):
                 patch.object(rhd, "build_rhd_texture", return_value=texture_result),
                 patch.object(rhd, "write_blender_preview", return_value=None),
                 patch.object(rhd, "sweep_part", return_value=object()),
+                patch.object(rhd, "archive_texture_bindings_for_part", return_value=()),
                 patch.object(rhd, "export_transformed_part_dae", side_effect=results),
             ):
                 return rhd.export_parts_preview(
@@ -3288,6 +3290,7 @@ class PerMeshCorrectionOutputTests(FinalMaskPreviewFixture):
                 patch.object(rhd, "build_rhd_texture", side_effect=build),
                 patch.object(rhd, "write_blender_preview", return_value=None),
                 patch.object(rhd, "sweep_part", return_value=object()),
+                patch.object(rhd, "archive_texture_bindings_for_part", return_value=()),
                 patch.object(
                     rhd, "export_transformed_part_dae",
                     side_effect=self._record_export,
@@ -4191,6 +4194,7 @@ class ParallelTextureCorrectionTests(FinalMaskPreviewFixture):
                 patch.object(rhd, "build_rhd_texture", side_effect=build),
                 patch.object(rhd, "write_blender_preview", return_value=None),
                 patch.object(rhd, "sweep_part", return_value=object()),
+                patch.object(rhd, "archive_texture_bindings_for_part", return_value=()),
                 patch.object(
                     rhd, "export_transformed_part_dae",
                     return_value={"rigid_symmetric_nodes": []},
@@ -4374,6 +4378,7 @@ class PoolFailureFallbackTests(FinalMaskPreviewFixture):
                 patch.object(rhd, "build_rhd_texture", side_effect=build_side_effect),
                 patch.object(rhd, "write_blender_preview", return_value=None),
                 patch.object(rhd, "sweep_part", return_value=object()),
+                patch.object(rhd, "archive_texture_bindings_for_part", return_value=()),
                 patch.object(
                     rhd, "export_transformed_part_dae",
                     return_value={"rigid_symmetric_nodes": []},

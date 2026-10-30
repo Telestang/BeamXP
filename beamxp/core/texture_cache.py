@@ -17,7 +17,7 @@ from PIL import __version__ as PILLOW_VERSION
 from .texture_image import open_texture_image
 
 PIXEL_CACHE_VERSION = 1
-DISK_BYTES = 4 * 1024**3
+DISK_BYTES = 16 * 1024**3  # 2026-10-29: Retain multiple vehicles between sessions.
 MEMORY_BYTES = 256 * 1024**2
 
 

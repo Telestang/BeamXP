@@ -76,6 +76,29 @@ def test_a_report_without_transforms_still_lists_its_meshes():
     assert concerns["visualOnly"][0]["transform"] == "Other"
 
 
+def test_distinct_failure_reasons_do_not_double_count_meshes(tmp_path):
+    import json
+    data = {'configs': {cfg: {'meshModes': {'m': MODE_MIRROR}, 'candidates': [
+        {'meshes': ['m'], 'status': 'visual-only', 'reason': reason}]}
+        for cfg, reason in [('a', 'first cause'), ('b', 'second cause')]}}
+    path = tmp_path / 'report.json'
+    path.write_text(json.dumps(data))
+    summary = write_structure_concerns(path, tmp_path, vehicle='test', tolerance_mm=0)
+    assert summary['visualOnly'] == 1
+    text = (tmp_path / 'structure_fixes_concerns.txt').read_text()
+    assert 'Fell back to visual only (1)' in text and 'Mirror (1)' in text
+    assert 'first cause' in text and 'second cause' in text
+
+
+def test_graph_errors_name_the_missing_nodes_once():
+    data = {'configs': {'trim': {'candidates': [], 'graphErrors': [
+        {'parts': ['roof'], 'missingNodes': ['rail_node']}]}}}
+    concerns = structure_concerns(data)
+    text = format_structure_concerns(concerns, vehicle='test', tolerance_mm=0, trim_count=1)
+    assert 'Parts: roof' in text and 'Missing resolved nodes: rail_node' in text
+    assert 'No concerns' not in text
+
+
 def test_a_correction_onto_near_mirror_mounts_is_reported():
     attachments = {"anchors": [{"source": "c21ll", "target": "c21rr", "error": 0.0309},
                                {"source": "c11l", "target": "c11r", "error": 0.0}],
@@ -109,4 +132,5 @@ def test_changed_mount_lengths_are_reported_with_exact_anchors():
     text = format_structure_concerns(concerns, vehicle="v", tolerance_mm=0, trim_count=1)
     assert "Adjusted mounting geometry (1):" in text
     assert "shifter, boot" in text
+    assert "all 1 matched anchors are exact; the change is in mounting-beam geometry" in text
     assert "2 mount beam(s) re-lengthened to 0.650-1.490 of their rest length" in text

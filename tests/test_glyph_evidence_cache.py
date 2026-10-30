@@ -148,7 +148,8 @@ class EvidenceIdentityTests(unittest.TestCase):
             ):
                 original = key()
                 context["config"] = replace(context["config"], texture_job_workers=4,
-                                             write_preview_png=False, write_debug_overlays=False)
+                                             write_preview_png=False, write_debug_overlays=False,
+                                             bc7_profile="fast", reuse_unchanged_dds_blocks=False)
                 self.assertEqual(key(), original)
                 for name, path in paths.items():
                     with self.subTest(dependency=name):

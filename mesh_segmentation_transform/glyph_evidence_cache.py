@@ -58,9 +58,13 @@ class EvidenceRecipe:
         # paths and timestamps change between builds without changing geometry.
         dae = hashlib.sha256(ET.tostring(loaded.tree.getroot())).hexdigest()
         ignored = {"texture_job_workers", "write_preview_png", "write_debug_overlays",
-                   "enable_glyph_evidence_cache", "enable_decoded_texture_cache"}
+                   "enable_glyph_evidence_cache", "enable_decoded_texture_cache", "enable_correction_work_cache"}
         config = {f.name: getattr(context["config"], f.name)
                   for f in fields(context["config"]) if f.name not in ignored}
+        # 2026-10-29: Encoder choices cannot affect glyphs. Canonical values
+        # preserve existing default-quality records while sharing other tiers.
+        config["bc7_profile"] = rhd.DEFAULT_RHD_CONFIG.bc7_profile
+        config["reuse_unchanged_dds_blocks"] = True
         self.base = _digest((CACHE_VERSION, dae, loaded.unit_scale, config,
                              context["mser_config"], context["relief_mser_config"],
                              rhd.DEFAULT_GLYPH_LAB_CONFIG))

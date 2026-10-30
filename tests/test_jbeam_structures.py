@@ -15,6 +15,16 @@ NODE_HEADER = ["id", "posX", "posY", "posZ"]
 BEAM_HEADER = ["id1:", "id2:"]
 
 
+def mock_surface_cloud(monkeypatch, reader):
+    # 2026-10-30: Support fixtures declare which points are indexed by faces.
+    # Degenerate triangles keep these point-only fixtures' original semantics.
+    import numpy as np
+    def triangles(context, mesh, placement):
+        points = reader(context, mesh, placement, max_points=2**63 - 1)
+        return None if points is None else np.repeat(np.asarray(points)[:, None, :], 3, axis=1)
+    monkeypatch.setattr(core, "surface_triangles_for_resolved_placement", triangles)
+
+
 def window_net():
     return {
         "frame": {
@@ -252,6 +262,31 @@ def latched_net(break_group):
     return documents
 
 
+@pytest.mark.parametrize('problem', [None, 'other_consumer', 'external_actuator'])
+def test_actuator_base_with_chassis_braces_is_one_complete_assembly(problem):
+    documents = window_net()
+    net = documents['net']
+    net['nodes'].extend([['base1', 1.05, .2, .2, {'group': ''}],
+                         ['base2', 1.05, .3, .2, {'group': ''}]])
+    net['beams'].extend([['base1', 'base2'], ['base1', 'n1'], ['base2', 'n2'],
+                         ['base2', 'n3'], ['base1', 'a'], ['base2', 'b']])
+    net['torsionHydros'] = [['id1:', 'id2:', 'id3:', 'id4:'],
+                            ['n1', 'base1', 'base2', 'n2', {'factor': .2, 'inputSource': 'gear'}]]
+    if problem == 'other_consumer':
+        net['props'] = [['func', 'mesh', 'idRef:', 'idX:', 'idY:'],
+                        ['constant', 'unmoved', 'base1', 'base2', 'n2']]
+    elif problem == 'external_actuator':
+        net['torsionHydros'].append(['base1', 'a', 'b', 'c', {'factor': .2, 'inputSource': 'gear'}])
+    plan, context = planned(documents, modes={'net_mesh': core.MODE_TRANSLATE}, magnitudes={'net_mesh': 2})
+    if problem:
+        assert not plan.positions
+    else:
+        assert set(plan.positions) == {'n1', 'n2', 'n3', 'n4', 'base1', 'base2'}
+        result = rewritten(plan, context)
+        assert result['torsionHydros'] == net['torsionHydros']
+        assert result['beams'][-2:] == [['base1', 'a_target'], ['base2', 'b_target']]
+
+
 def test_coupler_break_group_kept_by_the_moving_assembly_is_supported():
     # 2026-10-24: the Percheron mixer's folding stairs latch on breakGroup
     # "mixer_ladder", carried only by the ladder's own beams.
@@ -320,7 +355,7 @@ def test_small_asymmetric_mount_is_reattached_with_explicit_rest_length_evidence
     assert evidence["mountingBeams"][0]["afterLength"] == pytest.approx((0.08 ** 2 + 0.1 ** 2) ** 0.5)
 
 
-@pytest.mark.parametrize("problem", ["connectivity", "hydro", "bounded", "support_extent", "too_far"])
+@pytest.mark.parametrize("problem", ["connectivity", "hydro", "bounded", "support_extent", "precompression_range", "too_far"])
 def test_approximate_mounts_do_not_relax_mechanism_or_connectivity_checks(problem):
     documents = asymmetric_mounts()
     if problem == "connectivity":
@@ -332,6 +367,8 @@ def test_approximate_mounts_do_not_relax_mechanism_or_connectivity_checks(proble
         documents["net"]["beams"][2].append({"beamType": "|BOUNDED"})
     elif problem == "support_extent":
         documents["net"]["beams"][2].append({"beamType": "|SUPPORT", "beamLongExtent": 0.1})
+    elif problem == "precompression_range":
+        documents["net"]["beams"][2].append({"precompressionRange": .02})
     else:
         documents["frame"]["nodes"][3][2] = 0.21
     plan, _ = planned(documents)
@@ -412,7 +449,7 @@ def test_disabled_actuator_does_not_make_a_passive_candidate_unsupported():
     assert set(plan.positions) == {"n1", "n2", "n3", "n4"}
 
 
-@pytest.mark.parametrize("controller", ["propAnimation/singleAxisLever", "propAnimation/hPattern"])
+@pytest.mark.parametrize("controller", ["propAnimation/singleAxisLever", "propAnimation/hPattern", "propAnimation/sequentialLever"])
 def test_shifter_sound_follows_its_moved_node(controller):
     documents = window_net()
     documents["net"]["controller"] = [["fileName"], [controller, {"name": "selector"}]]
@@ -603,7 +640,7 @@ def test_a_merged_move_mesh_must_validate_its_support(monkeypatch, move, toleran
         measured.append(mesh)
         return points if mesh == "wheel_mesh" else None
 
-    monkeypatch.setattr(core, "vertex_cloud_for_resolved_placement", cloud)
+    mock_surface_cloud(monkeypatch, cloud)
     plan, _ = planned(documents, modes={"net_mesh": core.MODE_MIRROR, "wheel_mesh": core.MODE_TRANSLATE},
                       magnitudes={"wheel_mesh": move}, symmetry_tolerance=tolerance)
     assert plan.positions["k1"] == (-1, 0.25, 0.5)
@@ -646,7 +683,7 @@ GAUGE_ART = [(1, 0.12, 0.1), (1, 0.3, 0.12), (1, 0.28, 0.3), (1, 0.1, 0.28)]
 
 
 def planned_rider(monkeypatch, documents, art=GAUGE_ART, move=2.0, **options):
-    monkeypatch.setattr(core, "vertex_cloud_for_resolved_placement",
+    mock_surface_cloud(monkeypatch,
                         lambda context, mesh, placement, max_points=350: art if mesh == "gauge_mesh" else None)
     return planned(documents, modes={"net_mesh": core.MODE_MIRROR, "gauge_mesh": core.MODE_TRANSLATE},
                    magnitudes={"gauge_mesh": move}, **options)

@@ -1,0 +1,243 @@
+"""2026-10-28: Real GL lighting maps, normal packing, layering and state reuse."""
+
+import struct
+
+import numpy as np
+import pytest
+from test_textured_preview import CAMERA
+from test_textured_preview import textured_renderer as _textured_renderer
+
+from beamxp.preview_layers import layer_plan
+from beamxp.preview_map_specs import MAP_SPECS, normal_encoding
+from beamxp.preview_materials import corrected_materials
+from beamxp.preview_vehicle_state import switch_target
+
+textured_renderer = _textured_renderer
+
+
+def material(stage, images, **properties):
+    from beamxp.preview_texture_renderer import decoded_texture_cache
+    cache = decoded_texture_cache()
+    maps = {}
+    for name, color in images.items():
+        pixels = np.full((16, 16, 4), color, np.uint8) if np.ndim(color) == 1 else color
+        maps[name] = {"key": cache.store_pixels(pixels), "member": name, "size": (pixels.shape[1], pixels.shape[0])}
+    recipe = {"material": {"version": 1.5, "Stages": [stage], **properties}, "maps": maps, "paints": [],
+              "materials_member": "materials.json", "material_key": "paint"}
+    plan = layer_plan(recipe)
+    return {"source_zip": "car.zip", "dae_member": "car.dae", "nodes": ["panel"], "material": "paint",
+            "key": cache.store_pixels(np.full((1, 1, 4), 255, np.uint8)), "recipe": recipe,
+            "layers": plan, "stock_layers": plan, "cutoff": .5, "translucent": False}
+
+
+def draw(renderer, materials, stock=True):
+    for key in renderer.textures.set_materials(materials):
+        assert renderer.textures.upload(key)
+    renderer.textures.rebuild()
+    assert renderer.textures.fallback_count == 0
+    return np.asarray(renderer.render(200, 200, **CAMERA, show_stock=stock, show_textures=True)).astype(float)
+
+
+def test_normal_map_and_authored_normal_change_lighting_without_changing_albedo(textured_renderer):
+    renderer, _ = textured_renderer
+    base = {"baseColorFactor": [.35, .35, .35, 1], "normalMap": "normal"}
+    flat = draw(renderer, [material(base, {"normal": [128, 128, 255, 255]})])
+    tilted = draw(renderer, [material(base, {"normal": [240, 128, 188, 255]})])
+    assert abs(flat[100, 100, :3].mean() - tilted[100, 100, :3].mean()) > 15
+    scene = renderer.scene
+    scene.normals_stock = np.tile(np.array([.8, -.6, 0], np.float32), (len(scene.color_ids), 1))
+    renderer.upload_scene(scene)
+    smooth = draw(renderer, [material(base, {"normal": [128, 128, 255, 255]})])
+    assert np.abs(smooth[80:120, 80:120] - flat[80:120, 80:120]).mean() > 10
+
+
+@pytest.mark.parametrize("field,color", [("metallicMap", [255]*4), ("roughnessMap", [10, 10, 10, 255]),
+                                        ("ambientOcclusionMap", [0, 0, 0, 255]), ("emissiveMap", [200, 50, 10, 255]),
+                                        ("clearCoatMap", [255]*4)])
+def test_lighting_companions_affect_render(textured_renderer, field, color):
+    renderer, _ = textured_renderer
+    stage = {"baseColorFactor": [.2, .25, .3, 1], "emissiveFactor": [0, 0, 0]}
+    if field == "roughnessMap":
+        stage["metallicFactor"] = 1
+    before = draw(renderer, [material(stage, {})])
+    after_stage = {**stage, field: "map"}
+    if field == "emissiveMap":
+        after_stage["emissiveFactor"] = [1, 1, 1]
+    after = draw(renderer, [material(after_stage, {"map": color})])
+    assert np.abs(before[70:130, 70:130] - after[70:130, 70:130]).mean() > 1
+
+
+def test_corrected_normal_is_live_and_stock_remains_original(textured_renderer):
+    from beamxp.preview_texture_renderer import decoded_texture_cache
+    renderer, _ = textured_renderer
+    cache = decoded_texture_cache()
+    source = material({"baseColorFactor": [.3]*4, "normalMap": "normal"}, {"normal": [128, 128, 255, 255]})
+    changed = cache.store_pixels(np.full((16, 16, 4), [240, 128, 188, 255], np.uint8))
+    bundles = [{"source": {"source_zip": "car.zip", "dae_member": "car.dae"}, "maps": [
+        {"member": "normal", "key": changed, "parts": ["panel"], "layers": [["materials.json", "paint"]]}]}]
+    corrected = corrected_materials([source], bundles, cache)
+    old = draw(renderer, [source])
+    stock = draw(renderer, corrected)
+    np.testing.assert_array_equal(old, stock)
+    new = draw(renderer, corrected, stock=False)
+    assert np.abs(new[80:120, 80:120] - old[80:120, 80:120]).mean() > 5
+    renderer.scene.modes["panel"] = "skip"
+    uncorrected = draw(renderer, corrected, stock=False)
+    np.testing.assert_allclose(uncorrected, old, atol=3)
+
+
+def test_four_layers_over_sampler_limit_render_and_pick(textured_renderer):
+    renderer, _ = textured_renderer
+    images, stages = {}, []
+    for i in range(4):
+        stage = {"opacityFactor": .5, "baseColorFactor": [.3, .4, .5, 1]}
+        for channel in (0, 1, 3, 4, 5, 6):
+            reference = f"map{i}_{channel}"
+            stage[MAP_SPECS[channel][0][0]] = reference
+            images[reference] = [128 + i, 128 + channel, 255, 255] if channel == 3 else [170 + i * 3 + channel]*3 + [255]
+        stages.append(stage)
+    descriptor = material(stages[0], images, Stages=stages)
+    assert descriptor["layers"]["array"]
+    picture = draw(renderer, [descriptor])
+    assert picture[100, 100, :3].mean() > 40
+    assert renderer.ctx.error == "GL_NO_ERROR"
+    assert renderer.pick(100, 100, width=200, height=200, **CAMERA, show_textures=True) == "panel"
+
+
+def test_normal_encoding_comes_from_dds_format(tmp_path):
+    header = bytearray(148)
+    header[:4], header[84:88] = b"DDS ", b"DX10"
+    path = tmp_path / "unrelated_name.dds"
+    struct.pack_into("<I", header, 128, 83)
+    path.write_bytes(header)
+    assert normal_encoding(path) == 1
+    struct.pack_into("<I", header, 128, 98)
+    path.write_bytes(header)
+    assert normal_encoding(path) == 0
+
+
+def test_glow_thresholds_use_electrics_and_missing_controller_does_not_erase_known_inputs():
+    row = {"simpleFunction": {"ignitionLevel": .1, "lowhighbeam": 1}, "off": "black", "on": "screen", "on_intense": "screen_dim"}
+    assert switch_target(row, "Ignition off")[0] == "black"
+    assert switch_target(row, "Ignition on")[0] == "screen"
+    assert switch_target(row, "Headlights")[0] == "screen_dim"
+    row = {"simpleFunction": {"lowbeam": .49, "signal_controller": 2}, "off": "black", "on": "lamp", "on_intense": "indicator"}
+    target, warning = switch_target(row, "Headlights")
+    assert target == "lamp" and "held at zero" in warning
+    assert switch_target({"advancedFunction": {"cmd": "__import__('os').system('bad')"}, "off": "black"}, "Ignition on")[0] == "black"
+
+
+def test_state_change_reuses_base_map_and_only_uploads_emissive_map(textured_renderer):
+    renderer, _ = textured_renderer
+    images = {"base": [50, 50, 50, 255], "glow": [0, 220, 0, 255]}
+    off = material({"baseColorMap": "base"}, images)
+    on = material({"baseColorMap": "base", "emissiveMap": "glow", "emissiveFactor": [1, 1, 1]}, images)
+    off["states"], on["states"] = ["Ignition off"], ["Headlights"]
+    before = draw(renderer, [off, on])
+    residents = dict(renderer.textures.resident)
+    renderer.textures.state = "Headlights"
+    uploads = renderer.textures.set_materials([off, on])
+    assert len(uploads) == 1
+    assert all(renderer.textures.resident[key] is entry for key, entry in residents.items())
+    after = draw(renderer, [off, on])
+    assert after[100, 100, 1] > before[100, 100, 1] + 100
+
+
+def test_normal_map_obeys_independent_uv_channel(textured_renderer):
+    renderer, _ = textured_renderer
+    renderer.scene.uvs1 = renderer.scene.uvs.copy()
+    renderer.scene.uvs1[:, 0] = 1 - renderer.scene.uvs1[:, 0]
+    renderer.upload_scene(renderer.scene)
+    normals = np.full((32, 32, 4), [128, 128, 255, 255], np.uint8)
+    normals[:, 16:] = [128, 240, 188, 255]
+    stage = {"baseColorFactor": [.3]*4, "normalMap": "normal"}
+    first = draw(renderer, [material(stage, {"normal": normals})])
+    second = draw(renderer, [material({**stage, "normalMapUseUV": 1}, {"normal": normals})])
+    assert abs(first[100, 70, :3].mean() - second[100, 70, :3].mean()) > 10
+    np.testing.assert_allclose(first[100, 70], second[100, 130], atol=5)
+
+
+def test_custom_filament_expressions_and_emissive_scaling_follow_source():
+    from beamxp.preview_vehicle_state import emission_scale, resolved_state_values
+    custom = [{"electricsName": "filament", "electricsFunction": "electrics.lowhighbeam * electrics.electricalLoadCoef", "electricsDefault": 0},
+              {"electricsName": "screen", "electricsFunction": "case(electrics.ignitionLevel, 0, 0.2, 1)", "electricsDefault": 0}]
+    values = resolved_state_values("Headlights", custom)
+    assert values["filament"] == 1 and values["screen"] == .2
+    row = {"simpleFunction": {"filament": .3}, "off": "off", "on": "on", "materialEmissiveScaling": {"on_max": .6}}
+    assert switch_target(row, "Headlights", values) == ("on", None)
+    assert emission_scale(row, "Headlights", values) == .5
+    off = resolved_state_values("Ignition off", custom)
+    assert switch_target(row, "Ignition off", off) == ("off", None)
+
+
+def test_preparation_uses_active_config_glow_bindings_not_archive_alternatives(tmp_path, monkeypatch):
+    import json
+    import zipfile
+    from types import SimpleNamespace
+
+    from beamxp.core.texture_cache import DecodedTextureCache
+    from beamxp.preview_materials import prepare_materials
+    from beamxp.texture_preparation import TextureSource
+    from mesh_segmentation_transform import beamxp_transform_sym_mesh_POC as assets
+
+    path = tmp_path / "car.zip"
+    definitions = {name: {"name": name, "mapTo": name, "version": 1.5, "Stages": [
+        {"baseColorFactor": [.1]*4, "emissiveFactor": emission}]} for name, emission in
+        (("off", [0]*3), ("on", [1]*3), ("intense", [2]*3), ("inactive_part", [5]*3))}
+    definitions["on"]["Stages"][0]["emissiveMap"] = "@game_screen"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("vehicles/car/car.dae", "<COLLADA/>")
+        z.writestr("vehicles/car/main.materials.json", json.dumps(definitions))
+    archive = assets.scan_vehicle_archive(path, tmp_path / "assets", include_surface_materials=True)
+    archive.material_switch_states = {"lamp": (assets.ArchiveMaterialSwitchState("off", "inactive_part"),)}
+    monkeypatch.setattr(assets, "_material_alias_groups_for_part", lambda *_: (("lamp",),))
+    appearance = {"converted": {"glow_maps": {"lamp": {"simpleFunction": {"lowbeam": .49, "highbeam": 1},
+                                                                 "off": "off", "on": "on", "on_intense": "intense"}}}}
+    cache, warnings = DecodedTextureCache(tmp_path / "cache"), []
+    result = prepare_materials(archive, None, [SimpleNamespace(key="panel", node_id="panel", node_name="panel")],
+                               TextureSource(str(path), "car.dae", ("panel",)), cache,
+                               lambda: None, appearance=appearance, warnings=warnings)
+    assert {item["recipe"]["material_key"] for item in result} == {"off", "on", "intense"}
+    assert next(m["recipe"]["material_key"] for m in result if "Headlights" in m["states"]) == "on"
+    assert next(m["recipe"]["material_key"] for m in result if "High beam" in m["states"]) == "intense"
+    screen = next(m for m in result if "Headlights" in m["states"])["recipe"]["maps"]["@game_screen"]
+    np.testing.assert_array_equal(cache.cached_pixels(screen["key"])[0, 0], [0, 0, 0, 255])
+    assert any("game-generated texture unavailable" in warning for warning in warnings)
+
+
+def test_authored_normal_seams_are_preserved_and_transformed(tmp_path):
+    from beamxp.mesh_preview import build_scene, parse_dae_geometry
+    path = tmp_path / "normals.dae"
+    path.write_text('''<COLLADA><library_geometries><geometry id="g"><mesh>
+    <source id="p"><float_array>0 0 0 1 0 0 0 1 0</float_array><technique_common><accessor count="3" stride="3"/></technique_common></source>
+    <source id="n"><float_array>0 0 1 0 1 0</float_array><technique_common><accessor count="2" stride="3"/></technique_common></source>
+    <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+    <triangles count="2"><input semantic="VERTEX" source="#v" offset="0"/><input semantic="NORMAL" source="#n" offset="1"/>
+    <p>0 0 1 0 2 0 0 1 1 1 2 1</p></triangles></mesh></geometry></library_geometries>
+    <library_visual_scenes><visual_scene><node id="panel"><instance_geometry url="#g"/></node></visual_scene></library_visual_scenes></COLLADA>''')
+    geometry = parse_dae_geometry(path)
+    assert len(geometry.geoms["g"][0]) == 6
+    assert {tuple(n) for n in geometry.normals["g"]} == {(0, 0, 1), (0, 1, 0)}
+    matrix = np.diag([2., -3., 4., 1.])
+    scene = build_scene({"dae_files": [{"geometry": geometry}], "instances": [
+        {"dae": 0, "node": "panel", "mesh": "panel", "matrix": matrix.reshape(-1).tolist()}]})
+    assert {tuple(n) for n in scene.normals_converted} == {(0, 0, 1), (0, -1, 0)}
+
+
+def test_paint_surface_properties_only_affect_palette_coverage(textured_renderer):
+    renderer, _ = textured_renderer
+    stage = {"baseColorFactor": [.3]*4, "colorPaletteMap": "mask", "paletteMetallic": True, "metallicFactor": 1}
+    for alpha in (0, 255):
+        source = material(stage, {"mask": [255, 0, 0, alpha]})
+        source["recipe"]["paint_surface"] = [[.5, 0, 0, 0]] * 3
+        first = layer_plan(source["recipe"])
+        source.update(layers=first, stock_layers=first)
+        nonmetal = draw(renderer, [source])
+        source["recipe"]["paint_surface"] = [[.5, 1, 0, 0]] * 3
+        second = layer_plan(source["recipe"])
+        source.update(layers=second, stock_layers=second)
+        metal = draw(renderer, [source])
+        if alpha:
+            assert np.abs(nonmetal[70:130, 70:130] - metal[70:130, 70:130]).mean() > 5
+        else:
+            np.testing.assert_array_equal(nonmetal, metal)

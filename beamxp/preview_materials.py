@@ -110,10 +110,17 @@ def compose_material(material, read, paints=None):
 
 
 def prepare_materials(archive, loaded, parts, source, cache, check, errors=None, *, pixel_overrides=None, appearance=None,
-                      on_progress=None, material_overrides=()):
+                      on_progress=None, material_overrides=(), warnings=None):
     from concurrent.futures import CancelledError
 
     from beamxp.preview_layers import layer_plan
+    from beamxp.preview_map_specs import normal_encoding, references
+    from beamxp.preview_plates import plate_pixels
+    from beamxp.preview_vehicle_state import (
+        RENDER_STATES,
+        emission_scale,
+        switch_target,
+    )
     from mesh_segmentation_transform import beamxp_transform_sym_mesh_POC as assets
 
     records = getattr(archive, "surface_materials", ()) or archive.materials
@@ -138,67 +145,142 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
                    for state in archive.material_switch_states.get(normalise(name), ()) if state.state == "off"}
             keys = off or {key for name in aliases for key in assets._material_alias_lookup_keys(name)}
             candidates = [record for key in keys for record in records_by_alias.get(key, ())]
+            # 2026-10-28: The active slot tree can declare a different off
+            # binding from other parts in the archive; include all its targets.
+            for view in (appearance or {}).values():
+                for name in aliases:
+                    definition = view.get("glow_maps", {}).get(normalise(name), {})
+                    for field in ("off", "on", "on_intense"):
+                        candidates.extend(records_by_alias.get(normalise(str(definition.get(field, ""))), ()))
             if not candidates:
                 continue
-            def record_for(view, candidates=candidates, keys=keys, alias=alias, off=off):
+            def record_for(view, state, candidates=candidates, keys=keys, alias=alias, off=off, aliases=aliases):
                 choices = candidates
+                switch_keys = keys
+                scale = 1.
+                if "glow_maps" in view:
+                    definitions = [view["glow_maps"][normalise(name)] for name in aliases if normalise(name) in view["glow_maps"]]
+                    if definitions:
+                        values = view.get("state_values", {}).get(state)
+                        target, warning = switch_target(definitions[0], state, values)
+                        scale = emission_scale(definitions[0], state, values)
+                        if warning and warnings is not None:
+                            message = f"{alias}: static state ({warning})"
+                            if message not in warnings:
+                                warnings.append(message)
+                        switch_keys = {normalise(str(target))} if target else {normalise(name) for name in aliases}
+                    else:
+                        switch_keys = {normalise(name) for name in aliases}
+                    choices = [record for key in switch_keys for record in records_by_alias.get(key, ())]
+                    if not choices:
+                        raise ValueError(f"Missing material for {state}: {', '.join(switch_keys)}")
                 # 2026-10-27: setSkin(slot.name) selects the exact declared
                 # <base>.skin[_slot].<name> alias; an absent variant keeps base.
                 for suffix in view.get("skins", ()):
-                    variants = [record for key in keys for record in records_by_alias.get(key + suffix.lower(), ())]
+                    variants = [record for key in switch_keys for record in records_by_alias.get(key + suffix.lower(), ())]
                     if variants:
                         choices = variants
                 return min(choices, key=lambda record: (
                     assets._material_alias_match_rank(record, alias) if not off else 0,
                     record.archive_index, 0 if normalise(record.map_to) == alias else 1,
-                    record.materials_member.count("/"), record.materials_member.lower(), record.key.lower()))
+                    record.materials_member.count("/"), record.materials_member.lower(), record.key.lower())), scale
 
-            def prepared_view(view, record_for=record_for, part=part):
-                record = record_for(view)
+            def prepared_view(view, side, state, record_for=record_for, part=part, alias=alias):
+                record, scale = record_for(view, state)
                 colors = tuple(tuple(color) for color in view.get("paints", ()))
-                identity = (record.materials_member, record.key, part.key if pixel_overrides else "", colors)
+                identity = (record.materials_member, record.key, part.key if pixel_overrides else "", colors,
+                            json.dumps(view.get("paint_surface"), sort_keys=True),
+                            side, scale, json.dumps(view.get("plates"), sort_keys=True))
                 if identity in prepared:
                     return prepared[identity]
                 maps = {}
 
                 def read(reference):
                     check()
-                    if not reference or str(reference).startswith("@"):
+                    if not reference:
                         return None
+                    if str(reference) in maps:
+                        return cache.cached_pixels(maps[str(reference)]["key"])
+                    if str(reference).startswith("@"):
+                        pixels = plate_pixels(reference, side, view.get("plates", {}), archive, cache, check)
+                        if pixels is None and not str(reference).startswith("@licenseplate-"):
+                            if warnings is not None:
+                                message = f"{alias}: game-generated texture unavailable: {reference}"
+                                if message not in warnings:
+                                    warnings.append(message)
+                            # 2026-10-28: HTML/Lua render targets need the game.
+                            # Missing emissive content must not become a white
+                            # glowing screen through the map's neutral fallback.
+                            from beamxp.preview_map_specs import stages
+                            color_fields = ("baseColorMap", "diffuseMap", "colorMap", "emissiveMap")
+                            if any(stage.get(field) == reference for stage in stages(record.source_material) for field in color_fields):
+                                pixels = np.array([[[0, 0, 0, 255]]], np.uint8)
+                        if pixels is not None:
+                            maps[str(reference)] = {"member": str(reference), "key": cache.store_pixels(pixels),
+                                                    "size": (pixels.shape[1], pixels.shape[0])}
+                        return pixels
                     member = assets.resolve_archive_texture_member(archive, str(reference), record.materials_member)
                     if member is None:
                         raise FileNotFoundError(str(reference))
                     override = (pixel_overrides or {}).get((part.key, record.materials_member, record.key, member))
+                    path = assets.extract_archive_member(archive, member)
                     if override is not None:
                         pixels = np.load(override, allow_pickle=False)
                         key = cache.store_pixels(pixels)
                     else:
-                        path = assets.extract_archive_member(archive, member)
                         pixels = cache.pixels(path)
                         key = cache.source_key(path)
-                    maps[str(reference)] = {"member": member, "key": key, "size": (pixels.shape[1], pixels.shape[0])}
+                    maps[str(reference)] = {"member": member, "key": key, "size": (pixels.shape[1], pixels.shape[0]),
+                                            "normal_encoding": normal_encoding(path)}
                     return pixels
 
                 pixels, cutoff, translucent = compose_material(record.source_material, read, colors or None)
+                for reference in references(record.source_material):
+                    try:
+                        read(reference)
+                    except CancelledError:
+                        raise
+                    except Exception as exc:
+                        if errors is not None:
+                            errors.append(f"{alias} / {reference}: {exc}")
                 prepared[identity] = {"key": cache.store_pixels(pixels), "cutoff": cutoff, "translucent": translucent,
                                       "size": (pixels.shape[1], pixels.shape[0]),
                                       "recipe": {"material": record.source_material, "maps": maps, "paints": colors,
+                                                 "paint_surface": view.get("paint_surface"),
+                                                 "emission_scale": scale,
                                                  "materials_member": record.materials_member, "material_key": record.key}}
                 prepared[identity]["layers"] = layer_plan(prepared[identity]["recipe"])
+                if any(ref.startswith("@licenseplate-") for ref in maps):
+                    prepared[identity]["recipe"]["plate_archive_paths"] = [str(path) for path in archive.archive_paths]
                 return prepared[identity]
 
-            try:
-                converted = prepared_view((appearance or {}).get("converted", {}))
-                stock = prepared_view((appearance or {}).get("stock", (appearance or {}).get("converted", {})))
-            except CancelledError:
-                raise
-            except Exception as exc:
-                if errors is not None:
-                    errors.append(f"{alias}: {exc}")
-                continue
-            descriptors.append({"source_zip": source.source_zip, "dae_member": source.dae_member,
-                                "nodes": tuple({part.key, part.node_id, part.node_name}), "material": alias,
-                                **converted, "stock_key": stock["key"], "stock_size": stock["size"], "stock_layers": stock["layers"]})
+            plate = any("@licenseplate-" in json.dumps(record.source_material) for record in candidates)
+            for side in (("", "front", "rear") if plate else ("",)):
+                variants = {}
+                for state in RENDER_STATES[1:]:
+                    try:
+                        converted = prepared_view((appearance or {}).get("converted", {}), side, state)
+                        stock = prepared_view((appearance or {}).get("stock", (appearance or {}).get("converted", {})), side, state)
+                    except CancelledError:
+                        raise
+                    except Exception as exc:
+                        if errors is not None:
+                            message = f"{alias}: {exc}"
+                            if message not in errors:
+                                errors.append(message)
+                        continue
+                    identity = (id(converted), id(stock))
+                    if identity in variants:
+                        variants[identity]["states"].append(state)
+                        continue
+                    descriptor = {"source_zip": source.source_zip, "dae_member": source.dae_member,
+                                    "nodes": tuple({part.key, part.node_id, part.node_name}), "material": alias,
+                                    "plate_side": side, "states": [state],
+                                    **converted, "stock_key": stock["key"], "stock_size": stock["size"], "stock_layers": stock["layers"]}
+                    if plate:
+                        descriptor["stock_recipe"] = stock["recipe"]
+                    variants[identity] = descriptor
+                    descriptors.append(descriptor)
         if on_progress is not None:
             on_progress((part_index + 1) / len(parts))
     return descriptors
@@ -254,7 +336,11 @@ def corrected_materials(source_materials, bundles, cache):
     return result
 
 
-def match_surface(surface, materials):
-    return next((material for material in materials
-                 if material["source_zip"] == surface.source_zip and material["dae_member"] == surface.dae_member
-                 and surface.node in material["nodes"] and material["material"] == normalise(surface.material)), None)
+def match_surface(surface, materials, state="Ignition off"):
+    matches = [material for material in materials
+               if material["source_zip"] == surface.source_zip and material["dae_member"] == surface.dae_member
+               and surface.node in material["nodes"] and material["material"] == normalise(surface.material)
+               and state in material.get("states", [state])]
+    side = getattr(surface, "plate_side", "")
+    return next((material for material in matches if material.get("plate_side", "") == side),
+                next((material for material in matches if not material.get("plate_side")), None))

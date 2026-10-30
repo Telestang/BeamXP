@@ -3,9 +3,17 @@ from __future__ import annotations
 import copy
 
 import pytest
+from test_jbeam_structures import (
+    BEAM_HEADER,
+    NODE_HEADER,
+    mock_surface_cloud,
+    planned,
+    reasons,
+    rewritten,
+    window_net,
+)
 
 from beamxp import hand_drive_core as core
-from test_jbeam_structures import BEAM_HEADER, NODE_HEADER, planned, reasons, rewritten, window_net
 
 
 def test_shared_external_group_member_remains_a_mount_and_binding_follows_it():
@@ -75,6 +83,37 @@ def test_spring_rebinds_to_matching_live_opposite_group_without_moving_suspensio
     assert rewritten(plan, context, "spring")["flexbodies"][1][1] == ["b"]
     assert rewritten(plan, context, "suspension") == documents["suspension"]
     assert any(d["status"] == "rebound" for d in plan.decisions)
+
+
+def test_unnamed_counterpart_gets_private_binding_without_moving_nodes():
+    documents = spring_pair()
+    documents['suspension']['nodes'][5]['group'] = 'chassis'
+    documents['suspension']['nodes'].append(['extra', -3, 2, 0])
+    plan, context = planned(documents, modes={'spring_mesh': core.MODE_MIRROR})
+    assert not plan.positions
+    target = rewritten(plan, context, 'spring')['flexbodies'][1][1][0]
+    assert target.startswith('beamxp_binding_')
+    node_rows = rewritten(plan, context, 'suspension')['nodes']
+    for row in node_rows[6:9]:
+        assert set(row[-1]['group']) == {'chassis', target}
+    assert node_rows[9] == ['extra', -3, 2, 0]
+    assert rewritten(plan, context, 'suspension')['beams'] == documents['suspension']['beams']
+
+
+def test_unnamed_counterpart_does_not_bypass_spring_mismatch():
+    documents = spring_pair()
+    documents['suspension']['nodes'][5]['group'] = 'chassis'
+    documents['suspension']['nodes'].append(['extra', -3, 2, 0])
+    documents['suspension']['beams'][4][-1]['beamSpring'] = 200
+    plan, _ = planned(documents, modes={'spring_mesh': core.MODE_MIRROR})
+    assert not plan.edits
+
+
+def test_explicit_default_precompression_matches_absent_default():
+    documents = spring_pair()
+    documents['suspension']['beams'][4][-1]['beamPrecompression'] = 1
+    plan, context = planned(documents, modes={'spring_mesh': core.MODE_MIRROR})
+    assert rewritten(plan, context, 'spring')['flexbodies'][1][1] == ['b']
 
 
 @pytest.mark.parametrize("problem", ["stiffness", "mass", "ambiguous", "actuator", "mesh_damage"])
@@ -258,7 +297,7 @@ def planned_trim(monkeypatch, documents, art, **options):
         offset = [placement.matrices[0][axis][3] for axis in range(3)]
         return [tuple(point[axis] + offset[axis] for axis in range(3)) for point in art]
 
-    monkeypatch.setattr(core, "vertex_cloud_for_resolved_placement", cloud)
+    mock_surface_cloud(monkeypatch, cloud)
     return planned(documents, modes={"trim_mesh": core.MODE_MIRROR}, **options)
 
 

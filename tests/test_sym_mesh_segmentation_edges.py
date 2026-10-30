@@ -126,6 +126,30 @@ class RigidCopyClearanceTests(unittest.TestCase):
         self.assertIsNotNone(kept)
         self.assertEqual(kept.rigid_copy_clearance, math.inf)
 
+    def test_spatial_batches_match_exhaustive_signed_triangle_distances(self):
+        from mesh_segmentation_transform import (
+            beamxp_transform_sym_mesh_POC as geometry,
+        )
+        rng = np.random.default_rng(81)
+        points = rng.uniform(-.06, .06, (700, 3))
+        surfaces = rng.uniform(-.07, .07, (90, 3, 3))
+        reflected = points.copy()
+        reflected[:, 0] *= -1
+        normals = np.cross(surfaces[:, 1] - surfaces[:, 0], surfaces[:, 2] - surfaces[:, 0])
+        normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+        def exhaustive(cloud):
+            nearest = np.zeros(len(cloud), dtype=int)
+            distance = geometry._nearest_triangle_distances(cloud, surfaces, nearest=nearest)
+            side = np.einsum('ij,ij->i', cloud - surfaces[nearest, 0], normals[nearest])
+            return np.where(distance <= .005, np.where(side < 0, -distance, distance), np.nan)
+        original, copy = exhaustive(points), exhaustive(reflected)
+        orientation = -1 if np.nanmedian(original) < 0 else 1
+        expected = np.nanmin(original * orientation), np.nanmin(copy * orientation)
+        with patch.object(geometry, '_dense_surface_samples', return_value=points):
+            actual = geometry.measure_rigid_copy_clearance(
+                self._strip(), (0, 1), (0, 0, 0), (1, 0, 0), surfaces)
+        np.testing.assert_allclose(actual, expected, atol=1e-14, rtol=0)
+
 
 def _open_square_topology():
     vertices = np.array(

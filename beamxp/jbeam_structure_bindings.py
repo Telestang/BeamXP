@@ -31,31 +31,41 @@ def _signature(node):
                  ("nodeWeight", "nodeMaterial", "collision", "selfCollision", "fixed"))
 
 
-def equivalent_group(nodes, rows, groups, source, transform, tolerance=EXACT_MIRROR_TOLERANCE, deviations=None):
-    """Match the complete bound set and its internal passive constraints.
-
-    ``deviations`` collects, per bound node, how far its match sits from the
-    exact image when that is beyond ``EXACT_MIRROR_TOLERANCE``.
-    """
+def _node_counterparts(nodes, members, transform, tolerance, diagnostics=None):
     tolerance = max(tolerance, EXACT_MIRROR_TOLERANCE)
     mapping = {}
     found = {}
-    for name in groups[source]:
+    for name in sorted(members):
         point = nodes[name].position
         expected = (transform[0] * point[0] + transform[1], point[1], point[2])
         matches = [(math.dist(node.position, expected), other) for other, node in nodes.items()
                    if _signature(node) == _signature(nodes[name])
                    and math.dist(node.position, expected) < tolerance]
+        compatible = bool(matches)
         if len(matches) > 1:
             # 2026-10-25: a wider tolerance may take in neighbours; only an
             # exact image still settles which one is meant.
             matches = [match for match in matches if match[0] < EXACT_MIRROR_TOLERANCE]
         if len(matches) != 1:
+            if diagnostics is not None:
+                geometric = [other for other, node in nodes.items() if math.dist(node.position, expected) < tolerance]
+                diagnostics.update(failure="node-properties" if geometric and not compatible else "node-geometry",
+                                   node=name)
             return None
         found[name] = matches[0][0]
         mapping[name] = matches[0][1]
     if not mapping or len(set(mapping.values())) != len(mapping):
         return None
+    return mapping, found
+
+
+def equivalent_group(nodes, rows, groups, source, transform, tolerance=EXACT_MIRROR_TOLERANCE, deviations=None,
+                     diagnostics=None):
+    """Match the complete bound set and its internal passive constraints."""
+    matched = _node_counterparts(nodes, groups[source], transform, tolerance, diagnostics)
+    if matched is None:
+        return None
+    mapping, found = matched
     matches = [group for group, names in groups.items() if names == set(mapping.values())]
     if source in matches:
         # 2026-10-25: Rebinding to exactly the same nodes changes neither
@@ -81,6 +91,8 @@ def equivalent_group(nodes, rows, groups, source, transform, tolerance=EXACT_MIR
             # sufficient evidence; a collision triangle on the Percheron's
             # off-road knuckles is compared, not treated as an actuator.
             if row.section not in {"beams", "triangles", "quads"}:
+                if diagnostics is not None:
+                    diagnostics.update(failure="actuator", section=row.section)
                 return None
             refs = tuple(sorted(remap.get(name, name) for name in row.refs))
             # 2026-10-25: Damage-group labels stay with the existing support;
@@ -90,11 +102,23 @@ def equivalent_group(nodes, rows, groups, source, transform, tolerance=EXACT_MIR
             options = {key: value for key, value in row.effective.items()
                        if key not in {"breakGroup", "deformGroup", "group"}
                        and not (":" in key and key.split(":", 1)[1] in ("", "nodes"))}
+            if row.section == "beams":
+                # 2026-10-30: vehicle/jbeam/stage2.lua/pushToPhysics uses
+                # checkNum(beam.beamPrecompression, 1). Explicit unity and
+                # an absent value are equivalent; other force-law fields stay.
+                options.setdefault("beamPrecompression", 1)
             result[(row.section, refs, json.dumps(options, sort_keys=True))] += 1
         return result
 
     before = constraints(groups[source], mapping)
     after = constraints(groups[target], {})
+    if before and after and before != after and diagnostics is not None:
+        old = {(section, refs): json.loads(options) for section, refs, options in before}
+        new = {(section, refs): json.loads(options) for section, refs, options in after}
+        fields = sorted({key for record in old.keys() & new.keys()
+                         for key in old[record].keys() | new[record].keys()
+                         if old[record].get(key) != new[record].get(key)})
+        diagnostics.update(failure="constraint-properties" if fields else "constraint-topology", fields=fields)
     return target if before and before == after else None
 
 
@@ -115,13 +139,17 @@ def swapped_support(core, nodes, rows, groups, row, twin, tolerance=EXACT_MIRROR
         return {"meshes": [row.effective.get("mesh")], "status": "visual-only",
                 "reason": "Swap Mesh twin is not bound in this trim."}
     misses = []
+    failures = []
     for other in twin_rows:
         twin_groups = list(core.jbeam_group_names(other.effective.get("[group]:")))
         if not twin_groups or any(group not in groups for group in twin_groups):
             continue
         deviations = {}
-        reflected = [equivalent_group(nodes, rows, groups, group, (-1.0, 0.0), tolerance, deviations)
+        diagnostic = {}
+        reflected = [equivalent_group(nodes, rows, groups, group, (-1.0, 0.0), tolerance, deviations, diagnostic)
                      for group in twin_groups]
+        if diagnostic:
+            failures.append(diagnostic)
         if sorted(map(str, reflected)) == sorted(names):
             decision = {"meshes": [row.effective.get("mesh")], "status": "existing",
                         "reason": "Verified the twin's physical groups mirror this row's own.",
@@ -134,6 +162,12 @@ def swapped_support(core, nodes, rows, groups, row, twin, tolerance=EXACT_MIRROR
                                       set().union(*(groups[group] for group in names))))
     decision = {"meshes": [row.effective.get("mesh")], "status": "visual-only",
                 "reason": "Swap Mesh twin's physical groups are not a mirror image of this row's own."}
+    property_failure = next((item for item in failures if item["failure"] == "constraint-properties"), None)
+    if property_failure:
+        decision.update(reason="Swap Mesh support has different physical constraint properties: "
+                        + ", ".join(property_failure["fields"]) + ".", equivalenceFailure=property_failure)
+    elif failures and all(item["failure"] == "node-properties" for item in failures):
+        decision.update(reason="Swap Mesh support has different physical node properties.", equivalenceFailure=failures[0])
     if misses and math.isfinite(min(misses)):
         decision["mirrorMiss"] = round(min(misses), 6)
     return decision
@@ -158,6 +192,7 @@ def existing_bindings(core, nodes, rows, transform_for, excluded_parts, toleranc
                       swap_sources=None):
     groups = groups_for(nodes)
     edits, decisions, handled = {}, [], set()
+    memberships = defaultdict(set)
     for row in rows:
         if row.section != "flexbodies" or row.part in excluded_parts:
             continue
@@ -179,7 +214,39 @@ def existing_bindings(core, nodes, rows, transform_for, excluded_parts, toleranc
             continue
         deviations = {}
         replacements = [equivalent_group(nodes, rows, groups, group, transform, tolerance, deviations) for group in names]
+        proposed = {name: set(values) for name, values in memberships.items()}
+        virtual = {}
+        for index, source in enumerate(names):
+            if replacements[index] is not None:
+                continue
+            match = _node_counterparts(nodes, groups[source], transform, tolerance)
+            if match is None:
+                continue
+            destination = set(match[0].values())
+            # 2026-10-30: An unnamed exact counterpart can acquire a private
+            # binding. Ambiguous existing labels retain their previous guard.
+            if any(members == destination for members in groups.values()):
+                continue
+            if any(nodes[n].part in excluded_parts for n in destination):
+                continue
+            digest = hashlib.sha256(json.dumps([source, sorted(destination)]).encode()).hexdigest()[:16]
+            target = "beamxp_binding_" + digest
+            if target in groups and groups[target] != destination:
+                continue
+            if equivalent_group(nodes, rows, {**groups, target: destination}, source, transform,
+                                tolerance, deviations) != target:
+                continue
+            virtual[target] = destination
+            replacements[index] = target
+            for name in destination:
+                proposed.setdefault(name, set()).add(target)
         if any(group is None for group in replacements):
+            continue
+        combined = {**groups, **virtual}
+        if any(nodes[name].part in excluded_parts for group in replacements for name in combined[group]):
+            continue
+        membership_edits = _membership_edits(nodes, rows, proposed)
+        if membership_edits is None:
             continue
         # 2026-10-25: No ownership gate. A flexbody's [group] only chooses the
         # nodes that deform it (meshs.lua/processFlexbodies); it moves no
@@ -190,16 +257,36 @@ def existing_bindings(core, nodes, rows, transform_for, excluded_parts, toleranc
         column = row.header.index("[group]:")
         if column >= len(row.values):
             continue
+        memberships = proposed
+        groups.update(virtual)
+        for key, values in membership_edits.items():
+            edits.setdefault(key, {}).update(values)
         if replacements != list(names):
             edits[row.key] = {column: replacements}
         handled.add(row.key)
         decision = {"meshes": [mesh], "status": "rebound" if replacements != list(names) else "existing",
                     "reason": "Verified existing physical groups support the transformed mesh.",
                     "sourceGroups": list(names), "targetGroups": replacements}
+        if virtual:
+            decision["bindingNodes"] = sorted({n for members in virtual.values() for n in members})
         if deviations:
             decision["mirrorDeviations"] = {name: round(error, 6) for name, error in sorted(deviations.items())}
         decisions.append(decision)
     return edits, decisions, handled
+
+
+def _membership_edits(nodes, rows, memberships):
+    """2026-10-30: Stage literal memberships atomically, preserving old groups."""
+    edits = {}
+    for name, additions in memberships.items():
+        node = nodes[name]
+        matches = [row for row in rows if row.section == "nodes" and row.effective.get("id") == name]
+        if (len(matches) != 1 or matches[0].part != node.part
+                or "$" in json.dumps(node.raw.get("group"))):
+            return None
+        row = matches[0]
+        edits[row.key] = option_replacements(row.header, row.values, {"group": sorted(set(node.groups) | additions)})
+    return edits
 
 
 # 2026-10-25: Ashley's allowance for a rider's new support: its vertices may sit
@@ -220,7 +307,7 @@ def _distances(points, nodes_xyz):
 
 
 def vertex_support_bindings(core, nodes, rows, after, transform_for, meshes, riders, excluded_parts, row_cloud,
-                            tolerance=EXACT_MIRROR_TOLERANCE):
+                            tolerance=EXACT_MIRROR_TOLERANCE, row_correspondence=None):
     """Verify, or rebind, the visual support of meshes no physical plan moved.
 
     2026-10-25: meshs.lua/processFlexbodies skins a flexbody to its declared
@@ -243,6 +330,7 @@ def vertex_support_bindings(core, nodes, rows, after, transform_for, meshes, rid
     (edits, decisions).
     """
     import numpy as np
+    from scipy.spatial import cKDTree
 
     groups = groups_for(nodes)
     names = sorted(nodes)
@@ -269,15 +357,21 @@ def vertex_support_bindings(core, nodes, rows, after, transform_for, meshes, rid
                     or cloud is None or len(cloud) == 0):
                 break
             source = np.asarray(cloud, dtype=float)[:, :3]
-            source = source[::max(1, -(-len(source) // SUPPORT_MAX_VERTICES))]
             moved = source.copy()
             moved[:, 0] = transform[0] * moved[:, 0] + transform[1]
-            reach_before = _distances(source, before_points)
-            reach_after = _distances(moved, after_points)
+            correspondence = row_correspondence(row, transform) if row_correspondence else None
 
-            def support(index, before=reach_before, after=reach_after):
-                near = before[:, index].min(axis=1)
-                return float(np.abs(after[:, index].min(axis=1) - near).max()), float(near.mean())
+            def support(index, source=source, moved=moved, correspondence=correspondence):
+                # 2026-10-30: Query all indexed vertices without allocating
+                # two vertices-by-entire-vehicle-node distance matrices.
+                near = cKDTree(before_points[index]).query(source)[0]
+                destination = cKDTree(after_points[index]).query(moved)[0]
+                change = float(np.abs(destination - near).max())
+                if correspondence is not None:
+                    order, surface_offset = correspondence
+                    alternative = max(float(np.abs(destination - near[order]).max()), surface_offset)
+                    change = min(change, alternative)
+                return change, float(near.mean())
 
             kept_change, kept_reach = support(sorted({position[name] for group in current for name in groups[group]}))
             best = None

@@ -123,6 +123,14 @@ def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equival
     if any(nodes[mapping[name]].part in excluded_parts for name in external):
         return None, "Destination attachment belongs to a separately converted physical part.", {}
     evidence = {"strategy": strategy, "anchors": [], "mountingBeams": [], "changedMountingRows": []}
+    row_mappings = {}
+    if strategy == 'opposite-mount-layout' and not moving_external:
+        from beamxp.jbeam_structure_remount import improve_passive_mounts
+        row_mappings, improvement = improve_passive_mounts(
+            nodes, rows, names, transform, mapping, excluded_parts, moving_anchors)
+        if row_mappings:
+            evidence['passiveRemountImprovement'] = improvement
+            evidence['rowMappings'] = [{'key': list(key), 'mapping': value} for key, value in sorted(row_mappings.items())]
     if moving_external:
         evidence["movingAnchors"] = sorted(moving_external)
     for name in sorted(fixed_external):
@@ -131,9 +139,10 @@ def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equival
     for row in physical:
         if row.section != "beams" or len(row.refs) != 2 or len(set(row.refs) & names) != 1:
             continue
+        row_mapping = {**mapping, **row_mappings.get(row.key, {})}
         before = [nodes[name].position for name in row.refs]
         after = [_point(transform, nodes[name].position) if name in names
-                 else moving_anchors.get(name, nodes[mapping[name]].position) for name in row.refs]
+                 else moving_anchors.get(name, nodes[row_mapping[name]].position) for name in row.refs]
         old, new = math.dist(*before), math.dist(*after)
         if abs(old - new) <= min(EXACT_TOLERANCE, old * 0.002):
             continue
@@ -159,10 +168,10 @@ def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equival
         ratio = new / old if old > 1e-8 else 0
         if new < 0.02 or not 0.25 <= ratio <= 4 or (preload != 1 and not 0.8 <= ratio <= 1.2):
             return None, "Mount would require excessive length or preload changes.", {}
-        if "beamPrecompressionRange" in row.effective:
+        if {"beamPrecompressionRange", "precompressionRange"}.intersection(row.effective):
             return None, "Mount has an absolute precompression range.", {}
         evidence["changedMountingRows"].append(list(row.key))
         evidence["mountingBeams"].append({"part": row.part, "section": row.section, "index": row.index,
-                                         "sourceNodes": list(row.refs), "targetNodes": [mapping[name] for name in row.refs],
+                                         "sourceNodes": list(row.refs), "targetNodes": [row_mapping[name] for name in row.refs],
                                          "beforeLength": old, "afterLength": new, "ratio": ratio})
     return mapping, "Verified physical mount counterparts.", evidence

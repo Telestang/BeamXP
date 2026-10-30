@@ -125,6 +125,7 @@ class StructurePlan:
     decisions: list = field(default_factory=list)
     before_positions: dict = field(default_factory=dict)
     visual_parts: set = field(default_factory=set)
+    graph_errors: list = field(default_factory=list)
 
     @property
     def required_parts(self):
@@ -140,6 +141,7 @@ class StructurePlan:
                                  or _distance(self.before_positions[name], point) > 1e-9),
             "changedParts": sorted(self.required_parts),
             "candidates": self.decisions,
+            **({"graphErrors": self.graph_errors} if self.graph_errors else {}),
         }
 
     def rewrite(self, part, body):
@@ -472,7 +474,7 @@ def _coupler_dependencies(rows, documents):
     return dependencies
 
 
-def _sound_controller_sections(rows, documents, names):
+def _sound_controller_sections(rows, documents, names, controller_fields=None):
     # 2026-10-24: controller.lua/init merges the named section into its row.
     # propAnimation/singleAxisLever.lua/init and updateGFX use shiftSoundNode
     # only as a live CID for playSFXOnceCT; moving that node needs no rewrite.
@@ -503,17 +505,22 @@ def _sound_controller_sections(rows, documents, names):
         # 2026-10-26: propAnimation/hPattern.lua/init and updateGFX likewise
         # use shiftSoundNode only for playSFXOnceCT/debug text. Gear coordinates
         # drive electrics, independently of that positional sound reference.
-        if row.section != "controller" or row.effective.get("fileName") not in {
-            "propAnimation/singleAxisLever", "propAnimation/hPattern",
-        }:
+        builtin = {"propAnimation/singleAxisLever", "propAnimation/hPattern", "propAnimation/sequentialLever"}
+        filename = row.effective.get("fileName")
+        if row.section != "controller" or filename not in builtin | (controller_fields or {}).keys():
             continue
+        permitted = ({"shiftSoundNode:", "shiftSoundNode:nodes"} if filename in builtin
+                     else controller_fields[filename])
         section = row.effective.get("name", row.effective["fileName"])
+        # 2026-10-29: propAnimation/sequentialLever.lua/init and updateGFX
+        # likewise use shiftSoundNode only for positional sound/debug text;
+        # its lever electrics follow gearbox state, not a node-derived axis.
         definitions = [(part, doc[section]) for part, doc in documents.items() if isinstance(doc.get(section), dict)]
         if len(definitions) != 1:
             continue
         part, config = definitions[0]
         other = {key: value for key, value in {**row.effective, **config}.items()
-                 if key not in {"shiftSoundNode:", "shiftSoundNode:nodes"}}
+                 if key not in permitted}
         if not names.intersection(_strings(other)):
             supported.add((part, section))
     return supported
@@ -555,6 +562,17 @@ def _assembly_closure(nodes, rows, names, transform, consumers, couplers):
                 frontier = following
             boundary = set().union(*(neighbours[name] for name in component)) - component
             if len(boundary) >= 3 and boundary <= names:
+                added.update(component)
+            # 2026-10-30: An actuator's ungrouped base can itself brace to
+            # the chassis (LC500 shifter). Adopt the connected base only when
+            # at least three moving supports and a complete actuated frame
+            # identify it. All external mounts still undergo normal validation.
+            mechanism = names | component
+            actuated = [row for row in rows if row.section in {"hydros", "torsionHydros"}
+                        and names.intersection(row.refs) and component.intersection(row.refs)]
+            motion = [row for row in rows if row.section in MOTION_SECTIONS and component.intersection(row.refs)]
+            if (len(boundary & names) >= 3 and actuated
+                    and all(set(row.refs) <= mechanism for row in motion)):
                 added.update(component)
         for row in rows:
             # 2026-10-21: stage2.lua/processTorsionhydros uses the first node
@@ -662,7 +680,7 @@ def _equivalent_owners(nodes, rows, source_part, target_part, transform):
 
 
 def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, excluded_parts, couplers,
-                     companion_targets=None):
+                     companion_targets=None, controller_fields=None):
     if any(not nodes[name].editable or nodes[name].part in excluded_parts for name in names):
         return None, "Node ownership, coordinates or inherited transforms are unresolved."
     targets = {name: _apply(transform, nodes[name].position) for name in names}
@@ -699,7 +717,7 @@ def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, e
     # advancedCouplerControl frame retains IDs, ranges and node-derived forces.
     # sounds.lua/createSoundscapeSound attaches sound to its live node ID.
     known_sections = PHYSICAL_SECTIONS | VISUAL_SECTIONS | FRAME_SECTIONS | RAIL_SECTIONS | {"nodes", "soundscape"}
-    sound_sections = _sound_controller_sections(rows, documents, names)
+    sound_sections = _sound_controller_sections(rows, documents, names, controller_fields)
     for part, document in documents.items():
         for section, value in document.items():
             if section in known_sections or (part, section) in supported_couplers | sound_sections:
@@ -734,13 +752,15 @@ def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, e
     if coupler_break_groups & renamed:
         return None, "A coupler's breakGroup would be renamed by the damage-group counterpart."
     changed_mounts = {tuple(key) for key in evidence.get("changedMountingRows", [])}
+    row_mappings = {tuple(entry['key']): entry['mapping'] for entry in evidence.get('rowMappings', [])}
     edits = {}
     constraint_changes = []
     for row in physical:
+        row_mapping = {**mapping, **row_mappings.get(row.key, {})}
         if any(name not in mapping for name in row.refs):
             return None, "Physical row contains an unresolved node reference."
         old_points = [nodes[name].position for name in row.refs]
-        new_points = [combined_targets.get(name, nodes[mapping[name]].position) for name in row.refs]
+        new_points = [combined_targets.get(name, nodes[row_mapping[name]].position) for name in row.refs]
         for i in range(len(old_points)):
             for j in range(i):
                 old_length = _distance(old_points[i], old_points[j])
@@ -760,7 +780,7 @@ def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, e
             if key in _node_links(row.effective):
                 if index >= len(row.values) or not isinstance(row.values[index], str) or row.values[index] not in mapping:
                     return None, "Physical link is not a direct authored node reference."
-                replacements[index] = mapping[row.values[index]]
+                replacements[index] = row_mapping[row.values[index]]
         if set(row.refs) != {row.values[i] for i in replacements}:
             return None, "Physical links in row options require unsupported rewriting."
         option_updates = dict(damage_updates.get(row.key, {}))
@@ -822,10 +842,16 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
     """
     positions = core.selected_node_positions_for_config(context, config_name)
     nodes, rows, documents, repeated, unreadable = _read_graph(core, context, selected, positions)
+    from beamxp.jbeam_structure_controllers import verified_sound_fields
+    controller_fields = verified_sound_fields(context, rows)
     if unreadable:
-        return StructurePlan(before_positions=dict(positions), decisions=[{
-            "meshes": sorted(modes), "status": "visual-only",
-            "reason": "Selected JBeam graph could not be fully read.", "parts": sorted(unreadable),
+        active = {r.effective.get("mesh") for r in rows if r.section in VISUAL_SECTIONS}
+        missing = sorted({str(r.effective.get("id")) for r in rows
+                          if r.section == "nodes" and r.effective.get("id") not in positions})
+        error = {"parts": sorted(set(unreadable)), "missingNodes": missing}
+        return StructurePlan(before_positions=dict(positions), graph_errors=[error], decisions=[{
+            "meshes": sorted(mesh for mesh in active if mesh in modes and modes[mesh] != core.MODE_SKIP),
+            "status": "visual-only", "reason": "Selected JBeam graph could not be fully read.", **error,
         }])
     from beamxp.core.models import ResolvedMeshPosition
     from beamxp.jbeam_structure_bindings import (
@@ -833,16 +859,41 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
         existing_bindings,
         moved_bindings,
     )
+    from beamxp.jbeam_structure_geometry import (
+        surface_vertices,
+        symmetric_surface_order,
+    )
     from beamxp.jbeam_structure_visuals import effective_row_text
 
+    geometry = {}
+
     def row_cloud(row, max_points=SUPPORT_MAX_VERTICES):
+        key = row.key, json.dumps(row.effective, sort_keys=True)
+        if key in geometry:
+            return geometry[key][0]
         try:
             matrix = core.flexbody_row_source_matrix(effective_row_text(row.header, row.effective), (), {})
         except (TypeError, ValueError, KeyError):
             return None
         placement = ResolvedMeshPosition((0.0, 0.0, 0.0), (tuple(tuple(line) for line in matrix),))
-        return core.vertex_cloud_for_resolved_placement(context, row.effective["mesh"], placement,
-                                                        max_points=max_points)
+        # 2026-10-30: Unreferenced POSITION entries are not rendered support
+        # evidence (Ardente shaft boot). Keep every indexed vertex, including
+        # a small unsupported island that striding could miss.
+        triangles = core.surface_triangles_for_resolved_placement(context, row.effective["mesh"], placement)
+        points = surface_vertices(triangles)
+        geometry[key] = points, triangles
+        return points
+
+    def row_correspondence(row, transform):
+        if transform[0] != 1:
+            return None
+        points = row_cloud(row)
+        key = row.key, json.dumps(row.effective, sort_keys=True)
+        symmetry = symmetric_surface_order(geometry.get(key, (None, None))[1], points)
+        if symmetry is None:
+            return None
+        order, centre = symmetry
+        return order, abs(2 * centre + transform[1])
 
     def transform_for(mesh):
         return _mesh_transform(core, context, config_name, mesh, modes, magnitudes, hand) if isinstance(mesh, str) else None
@@ -896,7 +947,7 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
     def evaluate(index, companions=None):
         meshes, names, transform, recovery = candidates[index]
         result, reason = _candidate_edits(core, nodes, rows, documents, repeated, names, transform,
-                                          set(excluded_parts), couplers, companions)
+                                          set(excluded_parts), couplers, companions, controller_fields)
         if result and recovery is not None:
             if any(name in result[2] and result[2][name] != target for name, target in recovery["anchors"].items()):
                 result, reason = None, "Visual supports disagree with the physical attachment mapping."
@@ -936,8 +987,14 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
     reserved_groups = {group for decision in binding_decisions
                        for group in decision.get("sourceGroups", []) + decision.get("targetGroups", [])}
     reserved_nodes = {name for name, node in nodes.items() if reserved_groups.intersection(node.groups)}
+    reserved_nodes.update(name for decision in binding_decisions for name in decision.get("bindingNodes", []))
     for i, ((targets, edits, mapping, _), _) in enumerate(accepted):
         if reserved_nodes.intersection(targets):
+            conflicts.add(i)
+        # 2026-10-30: A private existing-support binding must survive later
+        # physical edits, including options added to stationary anchor nodes.
+        if any(column in binding_edits.get(key, {}) and binding_edits[key][column] != value
+               for key, values in edits.items() for column, value in values.items()):
             conflicts.add(i)
         for j, ((other_targets, other_edits, other_mapping, _), _) in enumerate(accepted[i + 1:], i + 1):
             anchors = set(mapping.values()) - set(targets)
@@ -1007,7 +1064,7 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
         core, nodes, rows, {**positions, **plan.positions},
         lambda mesh: _mesh_transform(core, context, config_name, mesh, modes, magnitudes, hand),
         unsupported, {mesh for decision in riding for mesh in decision["meshes"]}, set(excluded_parts),
-        row_cloud, symmetry_tolerance,
+        row_cloud, symmetry_tolerance, row_correspondence,
     )
     for key, replacements in support_edits.items():
         plan.edits.setdefault(key, {}).update(replacements)
@@ -1029,6 +1086,10 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
                       if not (decision["meshes"] and set(decision["meshes"]) <= separate)]
     plan.decisions += [{"meshes": [mesh], "status": "separate", "reason": SEPARATE_REASON}
                        for mesh in sorted(mentioned)]
+    from beamxp.jbeam_structure_assessment import assess_support
+
+    assess_support(core, nodes, rows, plan, transform_for, set(excluded_parts),
+                   lambda row: row_cloud(row, max_points=2**63 - 1), symmetry_tolerance, row_correspondence)
     # 2026-10-26: Rebinding a symmetric subset can strand an asymmetric latch
     # on the same mechanism. Try complete physical ownership atomically;
     # retain the original plan unless every previously supported mesh remains
@@ -1043,11 +1104,17 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
             core, context, config_name, selected, modes, magnitudes, hand, excluded_parts,
             symmetry_tolerance, swap_sources, _defer_coupled_bindings=True)
 
-        def supported(candidate):
+        def supported(candidate, *, include_props=False):
+            statuses = {"fixed", "existing", "rebound", "separate"}
+            if include_props:
+                statuses.add("prop-visual")
             return {mesh for decision in candidate.decisions
-                    if decision["status"] in {"fixed", "existing", "rebound", "separate"}
+                    if decision["status"] in statuses
                     for mesh in decision["meshes"]}
 
-        if supported(plan) < supported(alternative):
+        # 2026-10-29: Verified prop visuals must not replace an existing
+        # physical result when choosing the alternative ownership plan.
+        if (supported(plan) < supported(alternative)
+                and supported(plan, include_props=True) <= supported(alternative, include_props=True)):
             return alternative
     return plan

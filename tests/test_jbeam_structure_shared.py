@@ -5,6 +5,7 @@ import pytest
 from test_jbeam_structures import (
     BEAM_HEADER,
     NODE_HEADER,
+    mock_surface_cloud,
     planned,
     rewritten,
     window_net,
@@ -37,7 +38,7 @@ def clouds(monkeypatch, cover=None):
         cloud = data.get(mesh)
         return None if cloud is None else cloud[:max_points]
 
-    monkeypatch.setattr(core, "vertex_cloud_for_resolved_placement", read_cloud)
+    mock_surface_cloud(monkeypatch, read_cloud)
     return data
 
 
@@ -94,6 +95,37 @@ def test_missing_physical_mount_still_rejects_shared_candidate(monkeypatch):
     documents["frame"]["nodes"][3][1] -= .5
     plan, _ = planned(documents)
     assert not plan.positions
+
+
+def test_local_recovery_protects_a_consumer_on_the_same_group(monkeypatch):
+    documents = shared_mechanism()
+    documents['net']['nodes'][6].append({'group': ['mechanism', 'broad']})
+    for index in (7, 8):
+        documents['net']['nodes'][index].append({'group': ['mechanism', 'broad']})
+    documents['net']['flexbodies'][2][1] = ['mechanism']
+    clouds(monkeypatch, cover=np.array([[1, 1, 1], [-1, 1, 1]]))
+    plan, _ = planned(documents)
+    assert plan.positions == {'n1': (-.7, .1, .1), 'n2': (.6, .3, .3)}
+    decision = next(d for d in plan.decisions if d['status'] == 'fixed')
+    assert decision['attachments']['sharedBinding']['kind'] == 'local-support'
+
+
+def test_local_recovery_compensates_a_configured_prop_frame(monkeypatch):
+    documents = shared_mechanism()
+    documents['net']['nodes'][6].append({'group': ['mechanism', 'broad']})
+    for index in (7, 8):
+        documents['net']['nodes'][index].append({'group': ['mechanism', 'broad']})
+    documents['net']['flexbodies'][2][1] = ['mechanism']
+    documents['net']['props'] = [['func', 'mesh', 'idRef:', 'idX:', 'idY:'],
+                                 ['steering', 'wheel', 'n1', 'pin', 'pin_target',
+                                  {'rotation': {'x': 0, 'y': 0, 'z': 0},
+                                   'translation': {'x': 0, 'y': 0, 'z': 0}}]]
+    clouds(monkeypatch, cover=np.array([[1, 1, 1], [-1, 1, 1]]))
+    plan, _ = planned(documents, modes={'net_mesh': core.MODE_MIRROR, 'wheel': core.MODE_TRANSLATE},
+                      magnitudes={'wheel': 1.4})
+    assert plan.positions['n1'] == (-.7, .1, .1)
+    fixed = next(d for d in plan.decisions if d['status'] == 'fixed')
+    assert any(p.get('frameCompensated') for p in fixed['attachments']['sharedBinding']['protectedMeshes'])
 
 
 def test_unknown_replacement_placement_cannot_use_shared_binding_exception(monkeypatch):

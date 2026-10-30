@@ -7,7 +7,7 @@ from pathlib import Path
 from beamxp.core.sjson import decode
 
 
-def appearance_inputs(context, config_name, selected, source_selected, pc):
+def appearance_inputs(context, config_name, selected, source_selected, pc, conversion=None):
     from beamxp import hand_drive_core as core
 
     def info(path):
@@ -39,8 +39,17 @@ def appearance_inputs(context, config_name, selected, source_selected, pc):
 
     model = info(context.vehicle_path.rstrip("/") + "/info.json")
     config = info(context.variants[config_name].info_path)
-    return {"model": model, "config": config, "pc": {key: pc[key] for key in ("paints", "colors") if key in pc},
-            "skins": skins(selected), "stock_skins": skins(source_selected)}
+    result = {"model": model, "config": config, "pc": {key: pc[key] for key in ("paints", "colors") if key in pc},
+              "skins": skins(selected), "stock_skins": skins(source_selected)}
+    from beamxp.preview_vehicle_state import selected_custom_values, selected_glow_maps
+    result["glow_maps"] = selected_glow_maps(context, selected)
+    result["stock_glow_maps"] = selected_glow_maps(context, source_selected)
+    result["custom_electrics"] = selected_custom_values(context, selected)
+    result["stock_custom_electrics"] = selected_custom_values(context, source_selected)
+    if conversion is not None:
+        from beamxp.preview_plates import plate_inputs
+        result["plates"] = plate_inputs(context, conversion, config_name, source_selected, pc)
+    return result
 
 
 @lru_cache(maxsize=128)
@@ -104,11 +113,16 @@ def resolve_appearance(inputs, archives, check=lambda: None):
                 value = found
             else:
                 value = value.replace(",", " ").split()
-        if isinstance(value, dict):
-            value = value.get("baseColor")
+        properties = value if isinstance(value, dict) else {}
+        if properties:
+            value = properties.get("baseColor")
         if isinstance(value, (tuple, list)) and len(value) >= 3:
             try:
-                return [float(v) for v in value[:3]] + [float(value[3]) if len(value) > 3 else 1.0]
+                # 2026-10-28: ge_utils.lua/createVehiclePaint supplies these
+                # scalar defaults when a legacy colour has no paint properties.
+                return {"color": [float(v) for v in value[:3]] + [float(value[3]) if len(value) > 3 else 1.0],
+                        "surface": [float(properties.get(key, default)) for key, default in
+                                    (("roughness", .5), ("metallic", .2), ("clearcoat", .8), ("clearcoatRoughness", 0))]}
             except (ValueError, TypeError):
                 pass
         return None
@@ -130,9 +144,9 @@ def resolve_appearance(inputs, archives, check=lambda: None):
     # 2026-10-27: vehiclePaints.lua/setupPaints falls back to primary for
     # missing secondary defaults. loader.loadBundle applies skin defaults,
     # then colors.lua/paints.lua applies explicit saved-PC paints last.
-    defaults_rgb = defaults(config, defaults(model, [1., 1., 1., 1.])[0])
+    defaults_rgb = defaults(config, defaults(model, colour([1., 1., 1., 1.]))[0])
 
-    def view(skins):
+    def view(skins, glow_maps, custom_values):
         colors = list(defaults_rgb)
         suffixes = {}
         for skin in skins:
@@ -144,6 +158,19 @@ def resolve_appearance(inputs, archives, check=lambda: None):
         if isinstance(explicit, list):
             for i, value in enumerate(explicit[:3]):
                 colors[i] = colour(value) or colors[i]
-        return {"paints": colors, "skins": [f".{slot}.{name}" for slot, name in suffixes.items() if name]}
+        result = {"paints": [p["color"] for p in colors], "paint_surface": [p["surface"] for p in colors],
+                  "skins": [f".{slot}.{name}" for slot, name in suffixes.items() if name]}
+        if glow_maps is not None:
+            result["glow_maps"] = glow_maps
+            from beamxp.preview_vehicle_state import (
+                RENDER_STATES,
+                resolved_state_values,
+            )
+            result["state_values"] = {state: resolved_state_values(state, custom_values) for state in RENDER_STATES[1:]}
+        if "plates" in inputs:
+            result["plates"] = inputs["plates"]
+        return result
 
-    return {"converted": view(inputs.get("skins", ())), "stock": view(inputs.get("stock_skins", inputs.get("skins", ())))}
+    return {"converted": view(inputs.get("skins", ()), inputs.get("glow_maps"), inputs.get("custom_electrics", [])),
+            "stock": view(inputs.get("stock_skins", inputs.get("skins", ())), inputs.get("stock_glow_maps", inputs.get("glow_maps")),
+                          inputs.get("stock_custom_electrics", inputs.get("custom_electrics", [])))}

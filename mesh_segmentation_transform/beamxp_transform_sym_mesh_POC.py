@@ -17,6 +17,7 @@ import zipfile
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from tkinter import filedialog, messagebox, ttk
 from xml.etree import ElementTree as ET
@@ -3034,30 +3035,44 @@ def measure_rigid_copy_clearance(
 
     tri_low = triangles.min(axis=1)
     tri_high = triangles.max(axis=1)
+    cell_candidates = {}
 
     def signed(points: np.ndarray) -> np.ndarray:
-        # Only surfaces within ``band`` of a patch of points can be nearest to
-        # any of them, so points are taken in ``band``-sized cells and each run
-        # is tested against the triangles that reach it. Testing every point
-        # against every surrounding triangle cost 40 s per region against 3000.
+        # 2026-10-30: Keep batches inside actual spatial cells. Fixed-size
+        # slices across sorted cells joined distant patches and pulled almost
+        # the entire LC500 interior into each exact distance calculation.
+        # Cache the conservative cell bounds for both original/reflected grids;
+        # all samples, triangle distances and signed-clearance gates stay exact.
         cells = np.floor(points / band).astype(np.int64)
         order = np.lexsort((cells[:, 2], cells[:, 1], cells[:, 0]))
         ordered = points[order]
+        ordered_cells = cells[order]
+        boundaries = np.r_[0, np.flatnonzero(np.any(np.diff(ordered_cells, axis=0), axis=1)) + 1, len(points)]
         values = np.full(len(points), np.nan, dtype=float)
-        for start in range(0, len(ordered), 512):
-            block = ordered[start : start + 512]
-            reach = np.all(
-                (tri_high >= block.min(axis=0) - band) & (tri_low <= block.max(axis=0) + band),
-                axis=1,
-            )
-            candidates = np.nonzero(reach)[0]
+        for start, stop in pairwise(boundaries):
+            block = ordered[start:stop]
+            key = tuple(ordered_cells[start])
+            candidates = cell_candidates.get(key)
+            if candidates is None:
+                low = np.asarray(key) * band - band
+                high = (np.asarray(key) + 1) * band + band
+                candidates = np.flatnonzero(np.all((tri_high >= low) & (tri_low <= high), axis=1))
+                cell_candidates[key] = candidates
+            if len(candidates) == 0:
+                continue
+            candidates = candidates[np.all(
+                (tri_high[candidates] >= block.min(axis=0) - band)
+                & (tri_low[candidates] <= block.max(axis=0) + band), axis=1)]
             if len(candidates) == 0:
                 continue
             nearest = np.zeros(len(block), dtype=np.int64)
-            distance = _nearest_triangle_distances(block, triangles[candidates], nearest=nearest)
+            # 2026-10-30: Sparse local surfaces permit larger vector batches
+            # within the same bounded point/triangle memory budget.
+            chunk = max(256, min(8192, 65536 // len(candidates)))
+            distance = _nearest_triangle_distances(block, triangles[candidates], chunk=chunk, nearest=nearest)
             nearest = candidates[nearest]
             side = np.einsum("ij,ij->i", block - triangles[nearest, 0], tri_normals[nearest])
-            values[order[start : start + 512]] = np.where(
+            values[order[start:stop]] = np.where(
                 distance <= band, np.where(side < 0.0, -distance, distance), np.nan
             )
         return values

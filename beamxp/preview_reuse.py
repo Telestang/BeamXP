@@ -1,6 +1,8 @@
 """2026-10-27: Reuse completed texture work independently of mesh placement."""
 
+import hashlib
 import json
+from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -18,9 +20,10 @@ def source_signature(scene):
 def correction_settings():
     from beamxp.corrected_preview import PREVIEW_VERSION
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+    from mesh_segmentation_transform.correction_work_cache import WORK_VERSION
     from mesh_segmentation_transform.glyph_evidence_cache import CACHE_VERSION
 
-    return json.dumps([PREVIEW_VERSION, CACHE_VERSION, asdict(rhd.DEFAULT_RHD_CONFIG),
+    return json.dumps([PREVIEW_VERSION, WORK_VERSION, CACHE_VERSION, asdict(rhd.DEFAULT_RHD_CONFIG),
                        asdict(rhd.DEFAULT_CONFIG), asdict(rhd.DEFAULT_RELIEF_DETECTION_CONFIG)], sort_keys=True)
 
 
@@ -77,16 +80,83 @@ class PreparedPreview:
 
 
 _READY = None
+_HISTORY = OrderedDict()
+_SOURCES = OrderedDict()
 
 
-def ready_preview(context, scene):
-    ready = _READY
-    if (ready is not None and ready.context is context and ready.source == source_signature(scene)
+def metadata_cache():
+    from beamxp.core.constants import USER_DATA_DIR
+    from beamxp.core.work_cache import WorkCache
+
+    return WorkCache(USER_DATA_DIR / "cache" / "preview_metadata", max_bytes=512 * 1024**2)
+
+
+def metadata_key(kind, identity):
+    return hashlib.sha256(json.dumps([1, kind, identity], sort_keys=True).encode()).hexdigest()
+
+
+def load_source_preparation(identity):
+    key = metadata_key("sources", identity)
+    result = _SOURCES.get(key)
+    if result is None:
+        result = metadata_cache().load(key)
+    if result is not None and materials_available(result["render_materials"]):
+        _remember(_SOURCES, key, result)
+        return result
+    return None
+
+
+def save_source_preparation(identity, result):
+    key = metadata_key("sources", identity)
+    _remember(_SOURCES, key, result)
+    metadata_cache().store(key, result)
+
+
+def _remember(cache, key, value):
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > 32:
+        cache.popitem(last=False)
+
+
+def _persistent_identity(context, source):
+    # 2026-10-29: No process object IDs in disk keys. Actual sources, resolved
+    # appearance and material bindings distinguish projects/configs.
+    return (str(context.source_zip), source) if hasattr(context, "source_zip") else None
+
+
+def ready_preview(context, scene, *, ignore_plates=False):
+    source = source_signature(scene)
+
+    def comparable(value):
+        if not ignore_plates:
+            return value
+        appearance = json.loads(value[1])
+        if isinstance(appearance, dict):
+            appearance.pop("plates", None)
+        return (value[0], json.dumps(appearance, sort_keys=True), value[2])
+
+    def valid(ready):
+        return (ready is not None and ready.context is context and comparable(ready.source) == comparable(source)
             and ready.settings == correction_settings()
             and ready.stamps == archive_stamps(row[0] for row in ready.stamps)
             and ready.geometry_stamps == archive_stamps(row[0] for row in ready.geometry_stamps)
-            and materials_available(ready.result["render_materials"])):
-        return ready
+            and materials_available(ready.result["render_materials"]))
+
+    for ready in [_READY, *reversed(_HISTORY.values())]:
+        if valid(ready):
+            return ready
+    identity = _persistent_identity(context, source)
+    if identity is not None and not ignore_plates:
+        stored = metadata_cache().load(metadata_key("ready", identity))
+        if stored is not None:
+            try:
+                ready = PreparedPreview(context=context, **stored)
+                if valid(ready):
+                    _remember(_HISTORY, (id(context), source), ready)
+                    return ready
+            except (KeyError, TypeError, ValueError):
+                pass
     return None
 
 
@@ -98,6 +168,11 @@ def remember_preview(context, scene, stamps, prepared, result, jobs, bundles):
         _READY = PreparedPreview(context, source_signature(scene), stamps, correction_settings(), geometry_stamps, prepared,
                                  {key: value for key, value in result.items() if key != "scene"},
                                  {job_signature(job, prepared): bundle for job, bundle in zip(jobs, bundles)})
+        _remember(_HISTORY, (id(context), source_signature(scene)), _READY)
+        identity = _persistent_identity(context, _READY.source)
+        if identity is not None:
+            metadata_cache().store(metadata_key("ready", identity),
+                                   {key: value for key, value in vars(_READY).items() if key != "context"})
 
 
 def reuse_textured_scene(context, scene):

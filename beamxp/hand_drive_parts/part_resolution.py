@@ -1732,18 +1732,9 @@ def iter_node_rows(
 ) -> Iterable[tuple[str, tuple[float, float, float], str]]:
     """Yield active node rows after resolving instance-specific expressions."""
     for row in iter_resolved_rows(node_array, variables):
-        match = _NODE_ROW_RE.match(row)
-        if match is None:
-            continue
-        node_id = match.group("id")
-        if node_id in {"id", "type", "mesh", "func"}:
-            continue
-        position = (
-            float(match.group("x")),
-            float(match.group("y")),
-            float(match.group("z")),
-        )
-        yield node_id, position, row
+        parsed = mesh_resolution.numeric_node_row(row)
+        if parsed is not None:
+            yield *parsed, row
 
 
 # Columns of a wheel row whose value names a group the engine puts on the

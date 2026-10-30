@@ -56,7 +56,7 @@ def load_project(core, args):
     return context, conversion
 
 
-def generate(core, context, conversion, output):
+def generate(core, context, conversion, output, *, many=False):
     targets, skipped = core.selected_variant_targets(context, conversion)
     if not targets:
         raise ValueError(f"No conversion target: {skipped}")
@@ -102,7 +102,7 @@ def generate(core, context, conversion, output):
         meshes(core.MODE_MIRROR_STRUCTURAL, props) | meshes(core.MODE_REPLACE_SOURCE, props),
         bakes, authored, slots,
     )
-    if len(written) != 1:
+    if not many and len(written) != 1:
         raise AssertionError(f"Expected one generated config, got {written}")
     part_sources = {core.generated_variant_part_name(part, hand, config): part
                     for config, hand in targets.items() for part in context.part_body_index}
@@ -110,7 +110,7 @@ def generate(core, context, conversion, output):
         report = json.loads((output / "jbeam/structure_fixes.report.json").read_text(encoding="utf-8"))
         for config_report in report["configs"].values():
             part_sources.update({generated: source for source, generated in config_report["generatedParts"].items()})
-    return written[0], {"targets": targets, "modes": modes, "sharedBakes": len(bakes)}, part_sources
+    return (written if many else written[0]), {"targets": targets, "modes": modes, "sharedBakes": len(bakes)}, part_sources
 
 
 def reload_generated(core, source, output, config):

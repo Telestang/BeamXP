@@ -396,6 +396,7 @@ class BuildAndPreviewMixin:
                     "config": config,
                     "output": self._selected_preview_output_name(),
                     "conversion": conversion,
+                    "plate_revision": getattr(self, "_plate_preview_revision", 0),
                     # Selected-but-inactive parts are injected into the scene, so
                     # the scene must rebuild when that set changes (and only then;
                     # selection moves between active parts leave it empty/equal).

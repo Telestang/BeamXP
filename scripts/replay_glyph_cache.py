@@ -85,7 +85,8 @@ def main():
         config = replace(rhd.DEFAULT_RHD_CONFIG, detect_on_normal_map=True,
                          write_preview_png=False, write_debug_overlays=False,
                          texture_job_workers=args.workers, enable_glyph_evidence_cache=phase != "baseline",
-                         enable_decoded_texture_cache=phase != "baseline")
+                         enable_decoded_texture_cache=phase != "baseline",
+                         enable_correction_work_cache=False)
         preparation = None
         if phase == "prepared":
             from threading import Event
