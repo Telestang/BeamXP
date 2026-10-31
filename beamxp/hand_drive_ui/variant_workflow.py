@@ -30,7 +30,10 @@ class VariantWorkflowMixin:
             if not isinstance(settings, dict):
                 continue
             detected = self._detected_hand_for_ui(config_name)
-            build_mode = core.variant_build_mode(settings)
+            # 2026-10-31: Only legacy choices requesting a conversion remain selected.
+            build_mode = (core.BUILD_CONVERTED
+                          if core.variant_build_mode(settings) in {core.BUILD_CONVERTED, core.BUILD_BOTH}
+                          else core.BUILD_OFF)
             core.set_variant_build_mode(settings, build_mode)
             stock_hand = (
                 self._variant_stock_hand_label(config_name, settings, detected)

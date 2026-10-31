@@ -8,11 +8,13 @@ only the display name, so a trim picked in one is recognisable in the other.
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from beamxp import hand_drive_core as core
 from beamxp.core.models import VariantInfo
 from beamxp.hand_drive_ui import layout, variant_workflow
+from beamxp.hand_drive_ui.parts_workflow import PartsWorkflowMixin
 from beamxp.hand_drive_ui.variant_workflow import VariantWorkflowMixin
 
 TRIMS = {
@@ -85,6 +87,35 @@ def refresh(app: Harness) -> dict[str, tuple]:
 
 
 class VariantTableColumnTests(unittest.TestCase):
+    def test_build_cell_migrates_conversion_modes_without_losing_plate_settings(self) -> None:
+        for mode in (core.BUILD_OFF, core.BUILD_CONVERTED, core.BUILD_ORIGINAL, core.BUILD_BOTH):
+            with self.subTest(mode=mode):
+                app = Harness({'trim': 'Trim'}, build=mode)
+                settings = app.conversion['variants']['trim']
+                settings.update(registration='KEEP 123', plate={'mode': 'set', 'setId': 'uk'})
+                rows = refresh(app)
+                enabled = mode in {core.BUILD_CONVERTED, core.BUILD_BOTH}
+                self.assertEqual(rows['trim'][0], 'Y' if enabled else 'N')
+                self.assertEqual(settings['build'], core.BUILD_CONVERTED if enabled else core.BUILD_OFF)
+                self.assertEqual(settings['selected'], enabled)
+                self.assertEqual(settings['registration'], 'KEEP 123')
+                self.assertEqual(settings['plate'], {'mode': 'set', 'setId': 'uk'})
+                _, outputs = app._output_config_sources_for_ui()
+                self.assertEqual(list(outputs.values()), ['trim_rhd'] if enabled else [])
+
+    def test_build_click_toggles_directly_without_opening_editor(self) -> None:
+        toggled = []
+        app = SimpleNamespace(
+            context=object(),
+            variant_tree=SimpleNamespace(identify_row=lambda y: 'trim', identify_column=lambda x: '#1'),
+            _close_tree_combo_editor=lambda: None,
+            _tree_body_click=lambda tree, event: True,
+            _tree_column_name=lambda tree, column: 'build',
+            _toggle_variant_selected=toggled.append,
+        )
+        self.assertEqual(PartsWorkflowMixin._variant_click(app, SimpleNamespace(x=1, y=1)), 'break')
+        self.assertEqual(toggled, ['trim'])
+
     def test_the_config_cell_holds_the_display_name(self) -> None:
         rows = refresh(Harness(TRIMS))
         # Keyed by config name still: the row's identity is unchanged, only

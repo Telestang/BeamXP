@@ -166,10 +166,8 @@ TYPING_WIDGET_CLASSES = {
 }
 
 BUILD_LABELS = {
-    core.BUILD_OFF: "Off",
-    core.BUILD_CONVERTED: "Converted",
-    core.BUILD_ORIGINAL: "Plates Only",
-    core.BUILD_BOTH: "Both",
+    core.BUILD_OFF: "N",
+    core.BUILD_CONVERTED: "Y",
 }
 
 # How long (in milliseconds) a mesh may sit on Swap Mesh before the source

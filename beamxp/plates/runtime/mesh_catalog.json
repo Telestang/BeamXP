@@ -1,0 +1,74 @@
+{
+  "licenseplate": {
+    "material": "licenseplate",
+    "format": "30-15"
+  },
+  "licenseplate-52-11-r1": {
+    "material": "licenseplate-52-11",
+    "format": "52-11"
+  },
+  "licenseplate-52-11-r0_5": {
+    "material": "licenseplate-52-11",
+    "format": "52-11"
+  },
+  "licenseplate-52-11-r1_5": {
+    "material": "licenseplate-52-11",
+    "format": "52-11"
+  },
+  "licenseplate-52-11-r4": {
+    "material": "licenseplate-52-11",
+    "format": "52-11"
+  },
+  "licenseplate-52-11-r2": {
+    "material": "licenseplate-52-11",
+    "format": "52-11"
+  },
+  "licenseplate-52-11-r0_3": {
+    "material": "licenseplate-52-11",
+    "format": "52-11"
+  },
+  "licenseplate-52-11-r0_2": {
+    "material": "licenseplate-52-11",
+    "format": "52-11"
+  },
+  "licenseplate-52-11-b45": {
+    "material": "licenseplate-52-11",
+    "format": "52-11"
+  },
+  "licenseplate-52-11": {
+    "material": "licenseplate-52-11",
+    "format": "52-11"
+  },
+  "licenseplate-52-11-r1-src": {
+    "material": "licenseplate-52-11",
+    "format": "52-11"
+  },
+  "licenseplate-52-11-r0_5-src": {
+    "material": "licenseplate-52-11",
+    "format": "52-11"
+  },
+  "licenseplate-52-11-r1_5-src": {
+    "material": "licenseplate-52-11",
+    "format": "52-11"
+  },
+  "licenseplate-52-11-r4-src": {
+    "material": "licenseplate-52-11",
+    "format": "52-11"
+  },
+  "licenseplate-52-11-r2-src": {
+    "material": "licenseplate-52-11",
+    "format": "52-11"
+  },
+  "licenseplate-52-11-r0.3-src": {
+    "material": "licenseplate-52-11",
+    "format": "52-11"
+  },
+  "licenseplate-52-11-r0_2-src": {
+    "material": "licenseplate-52-11",
+    "format": "52-11"
+  },
+  "licenseplate-52-11-b45-src": {
+    "material": "licenseplate-52-11",
+    "format": "52-11"
+  }
+}

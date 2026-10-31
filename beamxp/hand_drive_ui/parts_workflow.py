@@ -1297,7 +1297,7 @@ class PartsWorkflowMixin:
         self._schedule_parts_refresh(reset_view=True)
         self._refresh_delta_label()
         self._update_detail()
-        state = BUILD_LABELS[core.variant_build_mode(settings)] if isinstance(settings, dict) else "Off"
+        state = BUILD_LABELS[core.variant_build_mode(settings)] if isinstance(settings, dict) else "N"
         self.status_var.set(f"{config_name} {state}; updating used parts...")
 
     def _variant_click(self, event: tk.Event) -> None:
@@ -1310,16 +1310,7 @@ class PartsWorkflowMixin:
             return
         name = self._tree_column_name(self.variant_tree, column)
         if name == "build":
-            settings = self.conversion.setdefault("variants", {}).setdefault(item, {})
-            current = BUILD_LABELS[core.variant_build_mode(settings)] if isinstance(settings, dict) else BUILD_LABELS[core.BUILD_OFF]
-            self._edit_tree_combo(
-                self.variant_tree,
-                item,
-                column,
-                list(BUILD_LABELS.values()),
-                current,
-                lambda value: self._set_variant_build_label(item, value),
-            )
+            self._toggle_variant_selected(item)
             return "break"
         if name == "stock_hand":
             settings = self.conversion.get("variants", {}).get(item, {})

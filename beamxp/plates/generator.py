@@ -84,7 +84,7 @@ _EU_BLUE = "#003399"
 _ATLAS_WIDTH = 1024
 _ATLAS_PAD = 6
 _CAP_TARGET = 100  # target capital letter height in atlas pixels
-_ASSET_VERSION = 11  # bump to invalidate hashed asset folders
+_ASSET_VERSION = 14  # 2026-10-31: Rescale Skia strength to 0–8.
 EMBOSS_MAX_UI = 2.0  # upper bound of the emboss slider in the UI
 _EMBOSS_BLUR_RADIUS = 1.2
 _EMBOSS_NORMAL_HEIGHT = 10.0
@@ -635,6 +635,11 @@ def _effective_emboss_strength(cfg: dict[str, object]) -> float:
     """Convert the UI's compact 0-2 scale into a stronger normal-map value."""
     strength = emboss_strength(cfg)
     return strength * (2.0 + strength)
+
+
+def skia_emboss_strength(cfg: dict[str, object]) -> float:
+    """2026-10-31: Map the 0–2 UI range to the user-selected 0–8 relief range."""
+    return emboss_strength(cfg) * 4.0
 
 
 def default_user_data_dir() -> Path:
@@ -2037,6 +2042,12 @@ def _emit_design(
         "data": {"format": formats},
     }
     core.write_text_file(design_dir / "licensePlate.json", encode_beamng_json(design_json, indent=2), encoding="utf-8")
+    from beamxp.plates.skia import native_design
+
+    # 2026-10-31: The user-selected maximum is relief 8, not a claimed C++ limit.
+    native = native_design(design_json, atlas.layout, skia_emboss_strength(cfg))
+    core.write_text_file(design_dir / "licensePlate.sktemplate.json",
+                         encode_beamng_json(native, indent=2), encoding="utf-8")
 
     if not set_id:
         # Only ever emitted into the vehicle's own folder, so the content hash
@@ -2065,6 +2076,7 @@ def _design_part_body(out: _DesignOutput, size_label: str, *, custom: bool = Fal
         },
         "slotType": _DESIGN_SLOT,
         "licenseplate_path": out.design_json_rel,
+        "beamxpLoadTimePlates": 1,
     }, indent=4)
 
 
@@ -3526,34 +3538,17 @@ def _retarget_plate_tags(value: object, fmt: str) -> object:
 
 
 def _apply_custom_format_maps(entry: dict[str, object]) -> None:
-    """Keep only the tags a *custom* plate format actually binds.
+    """2026-10-31: Native Skia custom formats support generated normals on UV1.
 
-    A stock format's material reads four - base, -normal, -specular and
-    -metallic - and inheriting it retargets all four at the BeamXP rear format.
-    Tested in game, a format the engine does not ship binds the base and
-    -specular tags but neither -normal nor -metallic: referencing either leaves
-    the rear shading visibly wrong, without the missing-texture placeholder a
-    broken base map would give. EuroPlates reaches the same shape from the same
-    constraint - it builds custom formats exactly the way we do (own
-    licenseplateFormat, renamed mesh under vehicles/common), pins its metallic
-    map to the stock "@licenseplate-default-metallic" and carries no normal map.
-
-    So the rear plate has no relief of its own. Restoring the -normal tag was
-    tried and broke the shading again; a per-design normal PNG is not available
-    either, because this material is shared across every design. Giving the rear
-    relief means a single static normal map for all BeamXP rear plates - plate
-    edge relief but no per-character emboss - which is a deliberate look to
-    choose, not a fix to apply silently.
-
-    Which maps the renderer emits per format is C++ (veh:renderLicensePlateSkia)
-    and not provable from the game's Lua; this records what the game does.
+    Confirmed with the load-time probes in game. Keep the established stock
+    metallic-map fallback; that binding was not part of the normal-map test.
     """
     stages = entry.get("Stages")
     if not isinstance(stages, list) or not stages or not isinstance(stages[0], dict):
         return
     stage = stages[0]
-    stage.pop("normalMap", None)
-    stage.pop("normalMapUseUV", None)
+    if "normalMap" in stage:
+        stage["normalMapUseUV"] = 1
     # BeamXP's own multiplier, never present on a stock plate material.
     stage.pop("normalMapStrength", None)
     if "metallicMap" in stage:
@@ -3908,8 +3903,36 @@ def apply_to_build(
         contents = "{\n// Generated physical plate parts and designs (BeamXP).\n" + body_text + "\n}\n"
         core.write_text_file(jbeam_dir / "bhdc_licenseplates.jbeam", contents, encoding="utf-8")
 
+    if design_cache:
+        _write_plate_runtime(output_root)
     summary["designs"] = len(design_cache)
     return summary
+
+
+def _write_plate_runtime(output_root: Path) -> None:
+    """2026-10-31: Ship identical support files in library and standalone vehicle exports."""
+    assets = Path(__file__).with_name("runtime")
+    destinations = {
+        "beamxpPlateLoader.lua": "lua/ge/extensions/beamxpPlateLoader.lua",
+        "modScript.lua": "scripts/beamxpPlateLoader/modScript.lua",
+        "mesh_catalog.json": "vehicles/common/licenseplates/beamxp_runtime/mesh_catalog.json",
+    }
+    for source, relative in destinations.items():
+        target = output_root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((assets / source).read_bytes())
+    sources = json.loads((assets / "source_materials.json").read_text(encoding="utf-8"))
+    materials = {
+        "beamxpPlateRear_" + fmt: _rear_material_entry("beamxpPlateRear_" + fmt, rear, sources[source])
+        for fmt, rear, source in (
+            (_FORMAT_WIDE, _REAR_FORMAT_WIDE, "licenseplate-52-11"),
+            (_FORMAT_2_1, _REAR_FORMAT_2_1, "licenseplate"),
+        )
+    }
+    target = output_root / "vehicles/common/licenseplates/beamxp_runtime/main.materials.json"
+    target.write_text(encode_beamng_json(materials, indent=2), encoding="utf-8")
+    # 2026-10-31: Preserve old conversions' custom formats when selecting a native design.
+    _write_rear_design_compat(output_root)
 
 
 def export_plate_sets(records: list[dict[str, object]], target_zip: Path) -> dict[str, object]:
@@ -3961,6 +3984,7 @@ def export_plate_sets(records: list[dict[str, object]], target_zip: Path) -> dic
         encoding="utf-8",
     )
     target_zip.parent.mkdir(parents=True, exist_ok=True)
+    _write_plate_runtime(output_root)
     core.make_zip(output_root, target_zip)
     fingerprint = _plate_export_fingerprint(records)
     _plate_export_fingerprint_path(target_zip).write_text(

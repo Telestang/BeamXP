@@ -482,12 +482,10 @@ class PlateXpTests(unittest.TestCase):
         self.assertEqual(stage["roughnessMap"], "@licenseplate-bhdc-rear-wide-specular")
         self.assertNotIn("normalMapStrength", stage)
         self.assertIsNot(stage, source["Stages"][0])
-        # ...except the maps a custom format does not bind. Tested in game: the
-        # base and -specular tags bind, -normal and -metallic do not, and
-        # referencing either leaves the rear shading wrong.
+        # 2026-10-31: Native Skia normals were verified in game; metallic retains its fallback.
         self.assertEqual(stage["metallicMap"], "@licenseplate-default-metallic")
-        self.assertNotIn("normalMap", stage)
-        self.assertNotIn("normalMapUseUV", stage)
+        self.assertEqual(stage["normalMap"], "@licenseplate-bhdc-rear-wide-normal")
+        self.assertEqual(stage["normalMapUseUV"], 1)
 
     def test_clone_inherits_the_source_material_and_effect(self) -> None:
         """Rebuilding them as a bare lambert drops whatever the exporter wrote.
@@ -630,7 +628,7 @@ class PlateXpTests(unittest.TestCase):
         self.assertEqual(stage["baseColorMap"], "@licenseplate-bhdc-rear-2-1")
         self.assertEqual(stage["metallicFactor"], 1)
         self.assertEqual(stage["metallicMap"], "@licenseplate-default-metallic")
-        self.assertNotIn("normalMap", stage)
+        self.assertEqual(stage["normalMap"], "@licenseplate-bhdc-rear-2-1-normal")
         self.assertEqual(stage["retroreflectivity"], 0.5)
         self.assertEqual(stage["roughnessMap"], "@licenseplate-bhdc-rear-2-1-specular")
         # The module-level template must not be mutated by a previous call.
@@ -713,8 +711,10 @@ class PlateXpTests(unittest.TestCase):
         self.assertNotIn("30-15", formats)
         # The GE extension this replaced could never load: extNameToLuaPath()
         # maps '_' to '/', so "bhdc_rearPlates" resolved to bhdc/rearPlates.
-        self.assertFalse((result.unpacked_dir / "lua").exists())
-        self.assertFalse((result.unpacked_dir / "scripts").exists())
+        self.assertFalse((result.unpacked_dir / "lua/ge/extensions/bhdc_rearPlates.lua").exists())
+        # 2026-10-31: The load-time extension has a valid name and preserves legacy rear parts.
+        self.assertTrue((result.unpacked_dir / "lua/ge/extensions/beamxpPlateLoader.lua").is_file())
+        self.assertTrue((result.unpacked_dir / "scripts/beamxpPlateLoader/modScript.lua").is_file())
 
     def test_two_line_eu_design_carries_its_segment_ranges(self) -> None:
         """licensePlateDesign.translateLegacyFormat() turns each line's `limit`

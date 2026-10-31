@@ -1,0 +1,68 @@
+{
+  "licenseplate": {
+    "name": "licenseplate",
+    "mapTo": "licenseplate",
+    "class": "Material",
+    "Stages": [
+      {
+        "baseColorMap": "@licenseplate-default",
+        "metallicFactor": 1,
+        "metallicMap": "@licenseplate-default-metallic",
+        "normalMap": "@licenseplate-default-normal",
+        "normalMapUseUV": 1,
+        "retroreflectivity": 0.200000003,
+        "roughnessMap": "@licenseplate-default-specular"
+      },
+      {
+        "metallicFactor": null,
+        "normalMapUseUV": null,
+        "retroreflectivity": null
+      },
+      {
+        "metallicFactor": null,
+        "normalMapUseUV": null,
+        "retroreflectivity": null
+      },
+      {
+        "metallicFactor": null,
+        "normalMapUseUV": null,
+        "retroreflectivity": null
+      }
+    ],
+    "dynamicCubemap": true,
+    "version": 1.5
+  },
+  "licenseplate-52-11": {
+    "name": "licenseplate-52-11",
+    "mapTo": "licenseplate-52-11",
+    "class": "Material",
+    "Stages": [
+      {
+        "baseColorMap": "@licenseplate-52-11",
+        "metallicFactor": 1,
+        "metallicMap": "@licenseplate-52-11-metallic",
+        "normalMap": "@licenseplate-52-11-normal",
+        "normalMapUseUV": 1,
+        "retroreflectivity": 0.200000003,
+        "roughnessMap": "@licenseplate-52-11-specular"
+      },
+      {
+        "metallicFactor": null,
+        "normalMapUseUV": null,
+        "retroreflectivity": null
+      },
+      {
+        "metallicFactor": null,
+        "normalMapUseUV": null,
+        "retroreflectivity": null
+      },
+      {
+        "metallicFactor": null,
+        "normalMapUseUV": null,
+        "retroreflectivity": null
+      }
+    ],
+    "dynamicCubemap": true,
+    "version": 1.5
+  }
+}

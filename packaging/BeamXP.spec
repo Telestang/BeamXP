@@ -10,6 +10,8 @@ a = Analysis(
     pathex=[str(ROOT)],
     binaries=[],
     datas=[
+        # 2026-10-31: Native-load plate assets are copied into generated mods at export time.
+        (str(ROOT / "beamxp" / "plates" / "runtime"), "beamxp/plates/runtime"),
         (str(ROOT / "beamxp" / "blender_preview_backend.py"), "."),
         (str(ROOT / "assets" / "BeamXP_icon.ico"), "assets"),
         # Composited onto generated config previews; xp_sticker_path() looks

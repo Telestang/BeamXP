@@ -232,7 +232,7 @@ class LayoutMixin:
             "rear_plate": "Rear plate",
         }
         widths = {
-            "build": 88,
+            "build": 64,
             "config": 260,
             "stock_hand": 110,
             "plate": 150,
@@ -249,9 +249,9 @@ class LayoutMixin:
             self.variant_tree.column(
                 col,
                 width=widths[col],
-                minwidth=48,
+                minwidth=64 if col == "build" else 48,
                 stretch=col == "config",
-                anchor="w",
+                anchor="center" if col == "build" else "w",
             )
         self._register_tree_headings(self.variant_tree, headings)
         yscroll = ttk.Scrollbar(
