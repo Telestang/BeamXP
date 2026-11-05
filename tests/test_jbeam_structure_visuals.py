@@ -254,3 +254,23 @@ def test_trigger_partial_frame_and_special_offsets_are_declined():
     row = {"id": "switch", "idRef:": "a", "idX:": "b", "idY:": "c", "baseTranslation": {}, "baseRotation": {}}
     assert not supported_structure_visual_frame(core, "triggers2", TRIGGER_HEADER, row, POSITIONS, {**POSITIONS, "a": (-1, 0, 0)})
     assert not supported_structure_visual_frame(core, "triggers2", TRIGGER_HEADER, {**row, "baseTranslationGlobalElastic": {}}, POSITIONS)
+
+
+def test_trigger_uses_verified_stationary_counterpart_with_moved_nodes():
+    # 2026-11-02: The source c node remains stationary; only the live trigger
+    # reference changes to its verified counterpart, completing a rigid Move.
+    row = ["control", "a", "b", "c", "box", {"x": .03, "y": .04, "z": .05},
+           {"x": .1, "y": .02, "z": .03}, {"x": 14, "y": 22, "z": 5}, {}, {}]
+    before = {**POSITIONS, "far_c": tuple(np.asarray(POSITIONS["c"]) + (-2, 0, 0))}
+    after = {**before, **{n: tuple(np.asarray(before[n]) + (-2, 0, 0)) for n in ("a", "b")}}
+    body = json.dumps({"part": {"triggers2": [TRIGGER_HEADER, row]}})
+    output = sjson.decode(preserve_structure_visuals(
+        core, body, before, after, source_body=body,
+        frame_mappings=[{"section": "triggers2", "sourceNodes": ["a", "b", "c"],
+                         "targetNodes": ["a", "b", "far_c"]}],
+    ))["part"]["triggers2"][1]
+    assert output[1:4] == ["a", "b", "far_c"]
+    original_anchor, original_rotation = _trigger_pose(row, before, before)
+    anchor, rotation = _trigger_pose(output, after, after)
+    np.testing.assert_allclose(anchor, original_anchor, atol=1e-10)
+    np.testing.assert_allclose(rotation, original_rotation, atol=1e-10)

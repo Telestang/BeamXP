@@ -10,13 +10,16 @@ import hashlib
 import json
 import os
 import tempfile
-import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 
 import numpy as np
 
+from beamxp.core.xml_cache import xml_cache_digest
+
+# 2026-11-01: XML identity normalization preserves standard app entries without
+# changing detection/domain rules, so their version remains valid.
 CACHE_VERSION = 2
 DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 
@@ -56,11 +59,15 @@ class EvidenceRecipe:
         loaded = context["loaded"]
         # 2026-10-26: Use the parsed tree, including in-memory edits; extraction
         # paths and timestamps change between builds without changing geometry.
-        dae = hashlib.sha256(ET.tostring(loaded.tree.getroot())).hexdigest()
+        dae = xml_cache_digest(loaded.tree.getroot())
         ignored = {"texture_job_workers", "write_preview_png", "write_debug_overlays",
                    "enable_glyph_evidence_cache", "enable_decoded_texture_cache", "enable_correction_work_cache"}
         config = {f.name: getattr(context["config"], f.name)
                   for f in fields(context["config"]) if f.name not in ignored}
+        # 2026-11-02: An absent steering reference changes no detection input.
+        # Preserve completed fascia-only records instead of invalidating them.
+        if not config.get("steering_columns"):
+            config.pop("steering_columns", None)
         # 2026-10-29: Encoder choices cannot affect glyphs. Canonical values
         # preserve existing default-quality records while sharing other tiers.
         config["bc7_profile"] = rhd.DEFAULT_RHD_CONFIG.bc7_profile

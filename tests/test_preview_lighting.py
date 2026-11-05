@@ -38,6 +38,35 @@ def draw(renderer, materials, stock=True):
     return np.asarray(renderer.render(200, 200, **CAMERA, show_stock=stock, show_textures=True)).astype(float)
 
 
+def test_pbr_spare_stages_do_not_cover_the_textured_engine(textured_renderer):
+    renderer, _ = textured_renderer
+    stage = {"baseColorMap": "engine", "roughnessFactor": .421}
+    images = {"engine": [70, 35, 20, 255]}
+    expected = draw(renderer, [material(stage, images)])
+    spare = [stage, {"pixelSpecular": True, "roughnessFactor": .608}, {}, {}]
+    actual = draw(renderer, [material(stage, images, Stages=spare)])
+    np.testing.assert_allclose(actual, expected, atol=1)
+    explicit = draw(renderer, [material(stage, images, Stages=spare, activeLayers=2)])
+    assert np.abs(explicit - expected).mean() > 10
+
+
+@pytest.mark.parametrize("properties,count", [({"version": 1.5}, 1),
+                                             ({"version": 1.5, "activeLayers": 2}, 2),
+                                             ({"version": 1}, 2)])
+def test_layer_selection_agrees_for_cpu_gpu_and_texture_reads(properties, count):
+    from beamxp.preview_map_specs import references
+    from beamxp.preview_materials import compose_material
+
+    definition = {**properties, "Stages": [{"baseColorMap": "base"}, {"baseColorMap": "spare"}]}
+    pixels = {"base": np.full((2, 2, 4), [60, 80, 100, 255], np.uint8),
+              "spare": np.full((2, 2, 4), [180, 160, 140, 255], np.uint8)}
+    assert references(definition) == ("base", "spare")[:count]
+    plan = layer_plan({"material": definition, "maps": {}})
+    assert len(plan["layers"]) == count
+    composite, _, _ = compose_material(definition, pixels.get)
+    np.testing.assert_allclose(composite, pixels["base" if count == 1 else "spare"], atol=1)
+
+
 def test_normal_map_and_authored_normal_change_lighting_without_changing_albedo(textured_renderer):
     renderer, _ = textured_renderer
     base = {"baseColorFactor": [.35, .35, .35, 1], "normalMap": "normal"}
@@ -96,7 +125,7 @@ def test_four_layers_over_sampler_limit_render_and_pick(textured_renderer):
             stage[MAP_SPECS[channel][0][0]] = reference
             images[reference] = [128 + i, 128 + channel, 255, 255] if channel == 3 else [170 + i * 3 + channel]*3 + [255]
         stages.append(stage)
-    descriptor = material(stages[0], images, Stages=stages)
+    descriptor = material(stages[0], images, Stages=stages, activeLayers=4)
     assert descriptor["layers"]["array"]
     picture = draw(renderer, [descriptor])
     assert picture[100, 100, :3].mean() > 40

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from beamxp import prop_origin_repair
+
 from .shared import *
 
 
@@ -15,6 +17,9 @@ class PartEditingMixin:
         column = self.part_tree.identify_column(event.x)
         if not item:
             return None
+        if getattr(self, "_exhaust_picking", False):
+            self._pick_exhaust_mesh(self._part_row_mesh_id(item))
+            return "break"
         self._claim_selection("parts", item)
         if isinstance(getattr(self, "side_pair_pick_target", None), dict):
             self.part_tree.selection_set([item])
@@ -24,10 +29,10 @@ class PartEditingMixin:
             return "break"
         object_id = self._part_row_mesh_id(item)
         name = self._tree_column_name(self.part_tree, column)
-        if name in {"visible", "solo", "mode", "textureCorrection", "source", "children", "offset", "steering"}:
+        if name in {"visible", "solo", "mode", "textureCorrection", "source", "children", "offset", "offsetY", "offsetZ", "steering"}:
             self._select_row_for_edit("parts", item)
         child_override = self._part_child_override(item)
-        if child_override and name in {"mode", "source", "children", "offset"}:
+        if child_override and name in {"mode", "source", "children", "offset", "offsetY", "offsetZ"}:
             self.status_var.set(self._part_override_status_label(child_override))
             return "break"
         if name == "visible":
@@ -40,8 +45,13 @@ class PartEditingMixin:
             current = mode_label(str(self._get_part_setting(object_id, "mode", core.MODE_SKIP)))
             replace_label = mode_label(core.MODE_REPLACE_SOURCE)
             disabled = set()
+            disabled_message = "Replace Source needs another part that fits this slot"
             if not self._replace_source_candidate_ids(object_id, item):
                 disabled.add(replace_label)
+            if (object_id in prop_origin_repair.automatic_repairs(core, self.context)
+                    or self._get_part_setting(object_id, "propOriginRepair", False)):
+                disabled.update({mode_label(core.MODE_MIRROR_STRUCTURAL), replace_label})
+                disabled_message = "Swap Mesh and Replace Source are unavailable for this mesh"
             self._edit_tree_combo(
                 self.part_tree,
                 item,
@@ -50,7 +60,7 @@ class PartEditingMixin:
                 current,
                 lambda value: self._set_part_row_mode_from_label(item, value),
                 disabled_values=disabled,
-                disabled_message="Replace Source needs another part that fits this slot",
+                disabled_message=disabled_message,
             )
             return "break"
         if name == "textureCorrection":
@@ -94,16 +104,17 @@ class PartEditingMixin:
         if name == "children":
             self._toggle_include_children(object_id)
             return "break"
-        if name == "offset":
+        if name in {"offset", "offsetY", "offsetZ"}:
+            axis = {"offset": "X", "offsetY": "Y", "offsetZ": "Z"}[name]
             if self._get_part_setting(object_id, "mode", core.MODE_SKIP) not in OFFSET_MODES:
-                self.status_var.set("Move X only applies to Move and Mirror")
+                self.status_var.set(f"Δ{axis} only applies to Move and Mirror")
                 return "break"
             self._edit_tree_entry(
                 self.part_tree,
                 item,
                 column,
-                offset_label(self._get_part_setting(object_id, "translateOffset", None)),
-                lambda value: self._set_part_offset(object_id, value),
+                offset_label(self._get_part_setting(object_id, "translateOffset" + (axis if axis != "X" else ""), None)),
+                lambda value: self._set_part_offset(object_id, value) if axis == "X" else self._set_part_offset(object_id, value, axis),
             )
             return "break"
         if name == "steering":
@@ -119,31 +130,37 @@ class PartEditingMixin:
         column = self.part_tree.identify_column(event.x)
         if not item:
             return
+        if getattr(self, "_exhaust_picking", False):
+            self._pick_exhaust_mesh(self._part_row_mesh_id(item))
+            return "break"
         object_id = self._part_row_mesh_id(item)
         name = self._tree_column_name(self.part_tree, column)
-        if name in {"mode", "offset"}:
+        if name in {"mode", "offset", "offsetY", "offsetZ"}:
             self._select_row_for_edit("parts", item)
         child_override = self._part_child_override(item)
-        if child_override and name in {"mode", "source", "children", "offset"}:
+        if child_override and name in {"mode", "source", "children", "offset", "offsetY", "offsetZ"}:
             self.status_var.set(self._part_override_status_label(child_override))
             return "break"
         if name == "mode":
             return "break"
-        elif name == "offset":
+        elif name in {"offset", "offsetY", "offsetZ"}:
+            axis = {"offset": "X", "offsetY": "Y", "offsetZ": "Z"}[name]
             if self._get_part_setting(object_id, "mode", core.MODE_SKIP) not in OFFSET_MODES:
-                self.status_var.set("Move X only applies to Move and Mirror")
+                self.status_var.set(f"Δ{axis} only applies to Move and Mirror")
                 return
             self._edit_tree_entry(
                 self.part_tree,
                 item,
                 column,
-                offset_label(self._get_part_setting(object_id, "translateOffset", None)),
-                lambda value: self._set_part_offset(object_id, value),
+                offset_label(self._get_part_setting(object_id, "translateOffset" + (axis if axis != "X" else ""), None)),
+                lambda value: self._set_part_offset(object_id, value) if axis == "X" else self._set_part_offset(object_id, value, axis),
             )
 
     def _set_part_mode_from_label(self, object_id: str, label: str) -> None:
         mode = MODE_VALUES_BY_LABEL.get(label)
         if mode is None:
+            return
+        if self._prop_origin_repair_blocks_mode(object_id, mode):
             return
         self._set_part_mode(object_id, mode)
         if mode != core.MODE_MIRROR_STRUCTURAL:
@@ -525,6 +542,24 @@ class PartEditingMixin:
         self.status_var.set(
             f"{self._part_display_name(object_id)} texture correction {'enabled' if enabled else 'disabled'}"
         )
+
+    def _prop_origin_repair_blocks_pair(self, *object_ids: str) -> bool:
+        automatic = prop_origin_repair.automatic_repairs(core, self.context)
+        if not any(mesh in automatic or self._get_part_setting(mesh, "propOriginRepair", False) for mesh in object_ids):
+            return False
+        self.status_var.set("Swap Mesh and Replace Source are unavailable for this mesh")
+        return True
+
+    def _prop_origin_repair_blocks_mode(self, object_id: str, mode: str) -> bool:
+        if mode in {core.MODE_SKIP, core.MODE_TRANSLATE, core.MODE_MIRROR}:
+            return False
+        if mode in {core.MODE_MIRROR_STRUCTURAL, core.MODE_REPLACE_SOURCE}:
+            return self._prop_origin_repair_blocks_pair(object_id)
+        if (not self._get_part_setting(object_id, "propOriginRepair", False)
+                and object_id not in prop_origin_repair.automatic_repairs(core, self.context)):
+            return False
+        self.status_var.set(f"{mode_label(mode)} is unavailable for this mesh")
+        return True
 
     def _toggle_include_children(self, object_id: str) -> None:
         object_id = self._part_row_mesh_id(object_id)
@@ -961,6 +996,8 @@ class PartEditingMixin:
     def _set_replace_source(self, object_id: str, source_id: str) -> None:
         object_id = self._part_row_mesh_id(object_id)
         source_id = self._part_row_mesh_id(source_id)
+        if self._prop_origin_repair_blocks_pair(object_id, source_id):
+            return
         existing_settings = self._part_settings(object_id)
         existing_source_settings = self._part_settings(source_id)
         already_replace_source = existing_settings.get("mode") == core.MODE_REPLACE_SOURCE
@@ -1025,6 +1062,8 @@ class PartEditingMixin:
     def _set_structural_pair(self, object_id: str, source_id: str) -> None:
         object_id = self._part_row_mesh_id(object_id)
         source_id = self._part_row_mesh_id(source_id)
+        if self._prop_origin_repair_blocks_pair(object_id, source_id):
+            return
         self._cancel_structural_prompt(object_id)
         self._cancel_structural_prompt(source_id)
         self._clear_structural_pair(object_id)
@@ -1048,6 +1087,8 @@ class PartEditingMixin:
 
     def _set_part_mode(self, object_id: str, mode: str, *, row_id: str | None = None) -> None:
         object_id = self._part_row_mesh_id(object_id)
+        if self._prop_origin_repair_blocks_mode(object_id, mode):
+            return
         current_mode = str(self._get_part_setting(object_id, "mode", core.MODE_SKIP))
         if mode == core.MODE_MIRROR_STRUCTURAL:
             settings = self._part_settings(object_id)
@@ -1085,10 +1126,13 @@ class PartEditingMixin:
         self._refresh_parts()
         self._update_detail()
 
-    def _set_part_offset(self, object_id: str, value: str) -> None:
-        # Signed, and applied to everything selected: positive follows the
-        # trim's own conversion direction, negative walks it back the other way.
-        self._apply_offset_to_selection(value)
+    def _set_part_offset(self, object_id: str, value: str, axis: str = "X") -> None:
+        # 2026-11-04: X follows conversion direction; Y/Z use vehicle axes.
+        # Each edit applies only that axis to the current selection.
+        if axis == "X":
+            self._apply_offset_to_selection(value)
+        else:
+            self._apply_offset_to_selection(value, axis)
 
     def _part_selection_changed(self) -> None:
         # As in _trigger_selection_changed: ownership is decided at click time,
@@ -1109,6 +1153,11 @@ class PartEditingMixin:
         as they can in the tables.
         """
         if self.context is None:
+            return
+        if getattr(self, "_exhaust_picking", False):
+            scene = getattr(self.viewer, "scene", None)
+            mapped = getattr(scene, "pick_to_row", {}).get(str(object_id), str(object_id or ""))
+            self._pick_exhaust_mesh(self._part_row_mesh_id(mapped))
             return
         self._selection_accumulating = bool(accumulate)
         # A viewer click means the user is working with parts: pull keyboard

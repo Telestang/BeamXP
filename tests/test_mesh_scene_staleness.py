@@ -84,6 +84,9 @@ class Harness(BuildAndPreviewMixin):
 
     def _refresh_preview_dependent_part_cells(self) -> None: ...
     def _refresh_viewer(self, *, reset: bool = False) -> None: ...
+    # 2026-11-04: The scene completion path also notifies the exhaust picker;
+    # this scheduler harness has no picker state to update.
+    def _exhaust_scene_ready(self, _scene) -> None: ...
 
     def complete(self, snapshot: str, *, error: Exception | None = None) -> None:
         self._handle_mesh_scene_done(

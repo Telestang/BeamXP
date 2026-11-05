@@ -1,6 +1,7 @@
 """2026-10-29: Completed preview work survives restarts and is safe for export."""
 
 import copy
+import hashlib
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from dataclasses import replace
@@ -12,6 +13,7 @@ from PIL import Image
 
 from beamxp import preview_reuse
 from beamxp.core.work_cache import WorkCache
+from beamxp.core.xml_cache import COLLADA_NAMESPACE
 from mesh_segmentation_transform import correction_work_cache as caching
 from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
 
@@ -32,13 +34,20 @@ def test_atomic_records_preserve_arrays_and_failed_replace_keeps_previous(tmp_pa
 
 def test_sweep_survives_reload_but_geometry_and_parameters_invalidate(tmp_path, monkeypatch):
     monkeypatch.setattr(caching, "work_cache", lambda _: WorkCache(tmp_path))
-    loaded = SimpleNamespace(tree=ET.ElementTree(ET.fromstring("<COLLADA/>")), unit_scale=1)
+    monkeypatch.setattr(ET, '_namespace_map', dict(ET._namespace_map))
+    ET.register_namespace('', COLLADA_NAMESPACE)
+    loaded = SimpleNamespace(tree=ET.ElementTree(ET.fromstring(f'<COLLADA xmlns="{COLLADA_NAMESPACE}"/>')), unit_scale=1)
     part = rhd.DaePart("dash", "dash", "dash", "dash", np.eye(4), ())
     compute = Mock(return_value={"candidates": np.arange(4)})
     monkeypatch.setattr(rhd, "analyse_symmetry_sweep", compute)
     config = rhd.DEFAULT_RHD_CONFIG
-    first = rhd.sweep_part(loaded, part, config)
+    # 2026-11-01: Seed an actual legacy app entry, then reload after a different
+    # module has registered a prefix. Reuse must not depend on import order.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(caching, 'xml_cache_digest', lambda root: hashlib.sha256(ET.tostring(root)).hexdigest())
+        first = rhd.sweep_part(loaded, part, config)
     first["candidates"][0] = 99
+    ET.register_namespace('alternate', COLLADA_NAMESPACE)
     second = rhd.sweep_part(copy.deepcopy(loaded), copy.deepcopy(part), config)
     assert second["candidates"][0] == 0
     assert compute.call_count == 1
@@ -108,6 +117,8 @@ def test_failed_groups_are_not_published(tmp_path, monkeypatch):
 
 
 def test_group_key_tracks_pixels_domains_and_evidence_but_not_encoder_quality(tmp_path, monkeypatch):
+    monkeypatch.setattr(ET, '_namespace_map', dict(ET._namespace_map))
+    ET.register_namespace('before', COLLADA_NAMESPACE)
     paths = {name: tmp_path / name for name in ("colour", "normal", "opacity")}
     for name, path in paths.items():
         path.write_bytes(name.encode())
@@ -116,7 +127,7 @@ def test_group_key_tracks_pixels_domains_and_evidence_but_not_encoder_quality(tm
     masks = rhd.DomainMasks(np.ones((8, 8), bool), np.zeros((8, 8), bool), 0., 1, 0, 1)
     task = rhd.TextureCorrectionTask("colour", "panel", (part,), masks, 0, ("materials", "panel"))
     context = {"archive": SimpleNamespace(materials=[]),
-               "loaded": SimpleNamespace(tree=ET.ElementTree(ET.fromstring("<COLLADA/>")), unit_scale=1.),
+               "loaded": SimpleNamespace(tree=ET.ElementTree(ET.fromstring(f'<COLLADA xmlns="{COLLADA_NAMESPACE}"/>')), unit_scale=1.),
                "config": rhd.DEFAULT_RHD_CONFIG, "mser_config": rhd.DEFAULT_CONFIG,
                "relief_mser_config": rhd.DEFAULT_RELIEF_DETECTION_CONFIG}
     monkeypatch.setattr(rhd, "extract_archive_member", lambda _, member: paths[member])
@@ -129,6 +140,8 @@ def test_group_key_tracks_pixels_domains_and_evidence_but_not_encoder_quality(tm
         return caching.group_key((task,), dict(context))
 
     original = key()
+    ET.register_namespace('', COLLADA_NAMESPACE)
+    assert key() == original
     context["config"] = replace(context["config"], bc7_profile="fast", texture_job_workers=4,
                                 write_preview_png=False, write_debug_overlays=False)
     assert key() == original

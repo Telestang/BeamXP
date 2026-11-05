@@ -317,6 +317,9 @@ class SymmetryMeasurement:
     # the surfaces around it (measure_rigid_copy_clearance); negative is inside.
     original_clearance: float = math.inf
     rigid_copy_clearance: float = math.inf
+    # 2026-11-02: A steering assembly follows the wheel's exact displacement;
+    # its measured symmetry axis may differ slightly from the prop pivot.
+    rigid_translation_metres: tuple[float, float, float] | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -354,6 +357,8 @@ class AcceptedCandidate:
     measurement: SymmetryMeasurement
     host_faces: tuple[int, ...] = ()
     adoptions: tuple[ChildAdoption, ...] = ()
+    # 2026-11-02: Distinguish steering-axis evidence from perimeter fitting.
+    qualification: str = "perimeter"
 
     @property
     def triangle_count(self) -> int:
@@ -1313,7 +1318,7 @@ def _material_alias_groups_for_part(
     loaded: LoadedDae,
     part: DaePart,
 ) -> tuple[tuple[str, ...], ...]:
-    """Return each COLLADA binding's equivalent name, target and symbol aliases."""
+    """2026-11-01: Return aliases for bindings used by this instance's surfaces."""
     root = loaded.tree.getroot()
     namespace = loaded.namespace
     target = _find_target_node(root, namespace, part)
@@ -1328,8 +1333,24 @@ def _material_alias_groups_for_part(
 
     groups: list[tuple[str, ...]] = []
     for instance_geometry in target.findall(qname(namespace, "instance_geometry")):
+        # 2026-11-01: A binding table can retain unused material slots (Hopper
+        # locker buttons retain hopper_interior). Follow primitive symbols in
+        # this geometry instance, not every declared slot or another instance.
+        # BeamNG common/jbeam/materials.lua process() likewise obtains mesh
+        # materials from getMeshsMaterialsTbl before applying material switches.
+        geometry = loaded.geometries.get(instance_geometry.get("url", "").lstrip("#"))
+        if geometry is None:
+            continue
+        used_symbols = {
+            primitive.get("material", "").strip()
+            for primitive in geometry.iter()
+            if local_name(primitive.tag) in PRIMITIVE_TAGS
+            and primitive.get("count") != "0"
+        }
         for instance_material in instance_geometry.iter(qname(namespace, "instance_material")):
             symbol = (instance_material.get("symbol") or "").strip()
+            if not symbol or symbol not in used_symbols:
+                continue
             target_id = (instance_material.get("target") or "").strip().lstrip("#")
             aliases: list[str] = []
             for value in (material_names.get(target_id, ""), target_id, symbol):
@@ -4742,6 +4763,11 @@ def _candidate_rigid_transform(
     case the same exact matrix composition supplies the corresponding 3-D rigid
     correction without Euler-angle reconstruction.
     """
+    if getattr(measurement, "rigid_translation_metres", None) is not None:
+        translation = np.asarray(measurement.rigid_translation_metres, dtype=float)
+        transform = np.eye(4)
+        transform[:3, 3] = translation / max(float(unit_scale), 1e-15)
+        return transform, np.eye(3), 0., translation
     local_reflection = _plane_reflection_in_dae_units(
         measurement.centroid,
         measurement.plane_normal,
@@ -5827,6 +5853,8 @@ def _annotation_status_suffix(annotation_info: dict[str, object] | None) -> str:
 
 
 def _candidate_transform_metres(candidate: AcceptedCandidate) -> np.ndarray:
+    if getattr(candidate.measurement, "rigid_translation_metres", None) is not None:
+        return _candidate_rigid_transform(candidate.measurement, 1.)[0]
     normal = np.asarray(candidate.measurement.plane_normal, dtype=float)
     normal /= max(float(np.linalg.norm(normal)), 1e-15)
     centroid = np.asarray(candidate.measurement.centroid, dtype=float)
@@ -5907,6 +5935,7 @@ def write_transformed_result_obj(path: Path, result: SymmetrySweepResult) -> Non
 def _candidate_json(candidate: AcceptedCandidate) -> dict[str, object]:
     measurement = candidate.measurement
     return {
+        **({"qualification": candidate.qualification} if candidate.qualification != "perimeter" else {}),
         "candidate_id": candidate.candidate_id,
         "island_index": candidate.island_index,
         "accepted_level": candidate.accepted_level,

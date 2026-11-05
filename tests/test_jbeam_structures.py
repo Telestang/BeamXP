@@ -206,6 +206,33 @@ def test_disagreement_with_selected_node_positions_is_left_unchanged():
     assert "unresolved" in reasons(plan)
 
 
+@pytest.mark.parametrize("header", [["id1:", "id2:"], ["id1:nodes", "id2:nodes"]])
+@pytest.mark.parametrize("optional", [False, True])
+def test_engine_discarded_beam_does_not_block_active_attachments(header, optional):
+    documents = window_net()
+    documents["obsolete_mount"] = {
+        "slotType": "mount", "beams": [header, ["n1", "absent", {"optional": optional}]],
+    }
+    plan, context = planned(documents)
+    assert set(plan.positions) == {"n1", "n2", "n3", "n4"}, reasons(plan)
+    assert rewritten(plan, context)["beams"][2] == ["n1", "a_target"]
+    assert "obsolete_mount" not in plan.required_parts
+    assert plan.report()["inactiveSourceRows"] == [{
+        "part": "obsolete_mount", "section": "beams", "index": 1, "missingNodes": ["absent"],
+        "reason": "BeamNG discards this beam during required-link resolution.",
+    }]
+    source = context.part_body_index["obsolete_mount"][0]
+    assert plan.rewrite("obsolete_mount", source) == source
+
+
+def test_discarded_beam_cannot_supply_fixed_attachment_evidence():
+    documents = window_net()
+    documents["net"]["beams"] = [BEAM_HEADER, ["n1", "absent"], ["n1", "n2"]]
+    plan, _ = planned(documents)
+    assert not plan.positions
+    assert "No fixed attachment evidence" in reasons(plan)
+
+
 def test_unknown_controller_keeps_the_whole_assembly():
     documents = window_net()
     documents["net"]["customLatch"] = {"couplerNodes": [["cid1", "cid2"], ["n1", "n2"]]}

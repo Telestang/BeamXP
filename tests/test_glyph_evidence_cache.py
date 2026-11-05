@@ -32,7 +32,8 @@ class EvidenceStorageTests(unittest.TestCase):
         config = replace(rhd.DEFAULT_RHD_CONFIG, bc7_profile="fast", write_preview_png=False,
                          reuse_unchanged_dds_blocks=False)
         old_state = [getattr(config, name) for name in config.__dataclass_fields__
-                     if name not in {"enable_glyph_evidence_cache", "enable_decoded_texture_cache"}]
+                     if name not in {"enable_glyph_evidence_cache", "enable_decoded_texture_cache",
+                                     "enable_correction_work_cache", "steering_columns"}]
         restored = rhd.RhdTextureConfig.__new__(rhd.RhdTextureConfig)
         restored.__setstate__(old_state)
         self.assertEqual(restored, config)

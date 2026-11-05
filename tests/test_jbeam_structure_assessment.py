@@ -70,10 +70,11 @@ def test_local_vertex_evidence_preserves_global_deviations_and_failed_support(su
 
 def test_summary_distinguishes_props_and_beam_length_changes():
     summary = structure_summary_text({"visualOnly": 1, "toleranceUsed": 6, "remounted": 1, "propsPreserved": 7})
-    assert "1 mesh(es) remain visual-only" in summary
-    assert "anchors or beam lengths" in summary
+    assert "1 mesh was converted visually" in summary
+    assert "physical correction could not be verified" in summary
+    assert "attachment positions or mount-beam lengths" in summary
     assert "near-mirror mounts" not in summary
-    assert "7 animated prop(s)" in summary
+    assert "7 animated props retain verified reference frames" in summary
 
 
 def test_local_measurements_do_not_duplicate_one_physical_warning_across_trims():

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+
 from beamxp.core.constants import (
     ACTION_OPPOSITE,
     ACTION_SKIP,
@@ -84,6 +85,8 @@ from beamxp.core.portable_paths import (
 from beamxp.plates import generator as plate_generator
 
 
+from beamxp.exhaust.settings import normalized as normalized_exhaust_reroute
+
 # The conversion.json layout this build writes. Absent means 1: every mesh and
 # every trim spelt out in full, with the plate designs embedded. 2 records only
 # what differs from the defaults and keeps the plate designs in plates.json
@@ -98,9 +101,12 @@ PART_SETTING_KEYS = (
     "mode",
     "mirrorSource",
     "translateOffset",
+    "translateOffsetY",
+    "translateOffsetZ",
     "steeringRef",
     "includeChildren",
     PART_TEXTURE_CORRECTION_KEY,
+    "propOriginRepair",
     "viewerVisible",
     "viewerSolo",
 )
@@ -124,9 +130,12 @@ def default_part_setting(object_id: str, obj: object | None = None) -> dict[str,
         "mode": MODE_SKIP,
         "mirrorSource": None,
         "translateOffset": None,
+        "translateOffsetY": None,
+        "translateOffsetZ": None,
         "steeringRef": is_default_steering_ref(object_id, obj) if obj is not None else False,
         "includeChildren": False,
         PART_TEXTURE_CORRECTION_KEY: False,
+        "propOriginRepair": False,
         "viewerVisible": True,
         "viewerSolo": False,
     }
@@ -327,6 +336,10 @@ def normalized_trigger_modes(value: object) -> list[dict[str, object]]:
         offset = trigger_offset_value(entry.get("offset"))
         if offset is not None:
             record["offset"] = offset
+        for axis in ("Y", "Z"):
+            extra = trigger_offset_value(entry.get("offset" + axis))
+            if extra is not None:
+                record["offset" + axis] = extra
         by_key[key] = record
     return [by_key[key] for key in sorted(by_key)]
 
@@ -347,6 +360,7 @@ def trigger_mode_map(
 
 def trigger_offset_map(
     conversion: dict[str, object],
+    axis: str = "X",
 ) -> dict[tuple[str, tuple[float, float, float]], float]:
     """(trigger id, authored position) -> the Move X the user typed for it.
 
@@ -358,7 +372,7 @@ def trigger_offset_map(
     """
     offsets: dict[tuple[str, tuple[float, float, float]], float] = {}
     for entry in normalized_trigger_modes(conversion.get("triggers")):
-        offset = trigger_offset_value(entry.get("offset"))
+        offset = trigger_offset_value(entry.get("offset" if axis == "X" else "offset" + axis))
         key = trigger_position_key(entry["id"], entry["at"])
         if offset is not None and key is not None:
             offsets[key] = offset
@@ -386,8 +400,10 @@ def set_trigger_mode(
     records = [entry for entry_key, entry in existing.items() if entry_key != key]
     record: dict[str, object] = {"id": key[0], "at": list(key[1]), "mode": mode}
     previous = existing.get(key)
-    if previous is not None and previous.get("offset") is not None:
-        record["offset"] = previous["offset"]
+    if previous is not None:
+        for field in ("offset", "offsetY", "offsetZ"):
+            if previous.get(field) is not None:
+                record[field] = previous[field]
     records.append(record)
     conversion["triggers"] = normalized_trigger_modes(records)
 
@@ -397,6 +413,7 @@ def set_trigger_offset(
     trigger_id: str,
     position: object,
     offset: object,
+    axis: str = "X",
 ) -> None:
     """Set (or clear, with None/blank) one box's Move X override.
 
@@ -412,10 +429,11 @@ def set_trigger_offset(
         if trigger_position_key(entry["id"], entry["at"]) != key:
             continue
         cleaned = trigger_offset_value(offset)
+        field = "offset" if axis == "X" else "offset" + axis
         if cleaned is None:
-            entry.pop("offset", None)
+            entry.pop(field, None)
         else:
-            entry["offset"] = cleaned
+            entry[field] = cleaned
         conversion["triggers"] = normalized_trigger_modes(records)
         return
 
@@ -519,6 +537,7 @@ def base_conversion_config(context: VehicleContext) -> dict[str, object]:
         "textureQuality": DEFAULT_BC7_QUALITY,
         "rearWindowSticker": False,
         "fixJbeamStructures": False,
+        "exhaustReroute": normalized_exhaust_reroute(None),
         "structureSymmetryToleranceMm": 0.0,
         "delta": {
             "manual": False,
@@ -816,6 +835,7 @@ def merge_with_current_inventory(context: VehicleContext, data: dict[str, object
     merged["textureQuality"] = normalized_texture_quality(data.get("textureQuality"))
     merged["rearWindowSticker"] = data.get("rearWindowSticker") is True
     merged["fixJbeamStructures"] = data.get("fixJbeamStructures") is True
+    merged["exhaustReroute"] = normalized_exhaust_reroute(data.get("exhaustReroute"))
     merged["structureSymmetryToleranceMm"] = normalized_symmetry_tolerance_mm(
         data.get("structureSymmetryToleranceMm")
     )
@@ -909,6 +929,8 @@ def import_matching_conversion(
         counts["triggerModeImported"] = len(imported_triggers)
     if isinstance(imported.get("plate"), dict):
         out["plate"] = plate_generator.normalized_plate_binding(imported["plate"])
+    if "exhaustReroute" in imported:
+        out["exhaustReroute"] = normalized_exhaust_reroute(imported["exhaustReroute"])
     if "fixJbeamStructures" in imported:
         out["fixJbeamStructures"] = imported["fixJbeamStructures"] is True
     if "structureSymmetryToleranceMm" in imported:
@@ -926,6 +948,7 @@ def save_conversion(context: VehicleContext, conversion: dict[str, object]) -> P
     conversion["sidePairs"] = normalized_side_pairs(conversion.get("sidePairs"))
     conversion["triggers"] = normalized_trigger_modes(conversion.get("triggers"))
     conversion["fixJbeamStructures"] = conversion.get("fixJbeamStructures") is True
+    conversion["exhaustReroute"] = normalized_exhaust_reroute(conversion.get("exhaustReroute"))
     conversion["structureSymmetryToleranceMm"] = normalized_symmetry_tolerance_mm(
         conversion.get("structureSymmetryToleranceMm")
     )

@@ -7,6 +7,7 @@ Original source lines 2071-2406. Import the public orchestration module
 from __future__ import annotations
 
 import math
+from beamxp.translation_offsets import add_offset
 import re
 from beamxp import transform_helpers
 from beamxp.core.beam_json import (
@@ -153,7 +154,10 @@ def add_baked_shared_mesh(
     # left-handed, so the mirrored orientation is a reflection that
     # baseRotationGlobal (an euler rotation) cannot express. Vehicle-local
     # meshes on other paths keep using the shared "_xp_rhd" copies.
-    if not is_shared_dae_object(bake_context.context, source_mesh) and not (
+    correction = bake_context.translation_offsets.get(mesh, (0.0, 0.0, 0.0))
+    # 2026-11-04: Y/Z edits use a per-row bake even for vehicle-local art,
+    # so the correction stays in vehicle space under each row's placement.
+    if not any(correction) and not is_shared_dae_object(bake_context.context, source_mesh) and not (
         is_prop and mode == MODE_MIRROR
     ):
         return None
@@ -177,6 +181,7 @@ def add_baked_shared_mesh(
             placement_matrix=placement_matrix,
             bake_transform_into_dae=bake_transform_into_dae,
             is_prop=is_prop,
+            translation_offset=correction,
         )
     )
     return output_mesh
@@ -221,7 +226,7 @@ def baked_dae_matrix(
         )
         return multiply_matrix(
             multiply_matrix(
-                multiply_matrix(placement_inverse, translation_matrix((delta, 0.0, 0.0))),
+                multiply_matrix(placement_inverse, translation_matrix(add_offset((delta, 0.0, 0.0), spec.translation_offset))),
                 spec.placement_matrix,
             ),
             source_node_matrix,
@@ -233,7 +238,8 @@ def baked_dae_matrix(
     # T(d)*S*(P*M*g). With no nudge typed d is 0 and this is the matrix that
     # every validated conversion already produces.
     nudge = translation_matrix(
-        (signed_delta_for_target(spec.target_hand, translate_magnitudes.get(spec.configured_mesh, 0.0)), 0.0, 0.0)
+        add_offset((signed_delta_for_target(spec.target_hand, translate_magnitudes.get(spec.configured_mesh, 0.0)), 0.0, 0.0),
+                   spec.translation_offset)
     )
     return multiply_matrix(
         multiply_matrix(

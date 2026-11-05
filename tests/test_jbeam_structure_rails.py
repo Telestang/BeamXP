@@ -92,6 +92,34 @@ def test_disabled_external_slider_does_not_block_complete_mechanism():
     assert plan.positions, reasons(plan)
 
 
+@pytest.mark.parametrize("table", [False, True])
+def test_rail_name_can_equal_a_node_id_without_becoming_a_node_dependency(table):
+    documents = rail_net(table=table)
+    if table:
+        documents["net"]["rails2"][1][0] = "n1"
+    else:
+        documents["net"]["rails"]["n1"] = documents["net"]["rails"].pop("guide")
+    documents["net"]["slidenodes"][1][1] = "n1"
+    original = copy.deepcopy(documents)
+    plan, context = planned(documents)
+    assert set(plan.positions) == {"n1", "n2", "n3", "n4"}, reasons(plan)
+    output = rewritten(plan, context)
+    for section in ("rails2" if table else "rails", "slidenodes"):
+        assert output[section] == original["net"][section]
+    # A real node-valued option still requires its own supported semantics.
+    documents["net"]["slidenodes"][1].append({"directionNode:": "n1"})
+    rejected, _ = planned(documents)
+    assert not rejected.positions
+
+
+def test_unrelated_rail_named_after_moving_node_does_not_join_the_assembly():
+    documents = window_net()
+    documents["frame"]["rails"] = {"n1": {"links:": ["a", "b"], "broken:": []}}
+    documents["frame"]["slidenodes"] = [["id:", "railName"], ["c", "n1"]]
+    plan, _ = planned(documents)
+    assert set(plan.positions) == {"n1", "n2", "n3", "n4"}, reasons(plan)
+
+
 @pytest.mark.parametrize("mode", [core.MODE_MIRROR, core.MODE_SKIP, core.MODE_TRANSLATE])
 def test_separately_owned_slider_merges_only_with_same_transform(mode):
     documents = rail_net()

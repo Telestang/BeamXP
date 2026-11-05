@@ -436,6 +436,7 @@ class VehicleWorkflowMixin:
                             else "Rear-window sticker disabled")
 
     def _sync_fix_jbeam_structures_to_ui(self) -> None:
+        self._sync_exhaust_to_ui()
         self.fix_jbeam_structures_var.set(self.conversion.get("fixJbeamStructures") is True)
         tolerance = core.normalized_symmetry_tolerance_mm(self.conversion.get("structureSymmetryToleranceMm"))
         self.structure_tolerance_var.set(f"{tolerance:g}")

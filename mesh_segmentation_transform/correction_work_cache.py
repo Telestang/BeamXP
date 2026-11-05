@@ -3,14 +3,16 @@
 import dataclasses
 import hashlib
 import json
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import numpy as np
 
 from beamxp.core.work_cache import WorkCache
+from beamxp.core.xml_cache import xml_cache_digest
 from mesh_segmentation_transform.glyph_evidence_cache import EvidenceRecipe, _digest
 
+# 2026-11-01: Namespace-independent XML hashing retains standard app keys;
+# symmetry, correction and encoding algorithms are unchanged.
 WORK_VERSION = 1
 
 
@@ -59,8 +61,12 @@ def sweep_record(loaded, part, config):
                   config.max_candidate_depth_ratio, config.symmetry_tolerance_metres,
                   config.direct_symmetry_tolerance_metres, config.sample_spacing_metres,
                   config.rigid_clipping_tolerance_metres)
-    key = _digest((WORK_VERSION, hashlib.sha256(ET.tostring(loaded.tree.getroot())).hexdigest(),
+    key = _digest((WORK_VERSION, xml_cache_digest(loaded.tree.getroot()),
                    loaded.unit_scale, part, parameters))
+    # 2026-11-02: Keep reusable fascia records; steering-aware surgery has a
+    # separate identity and cannot leak into a different config or reference.
+    if config.steering_columns:
+        key = _digest((key, "steering-columns-v2", config.steering_columns))
     cache = work_cache("symmetry_work")
     return cache, key, cache.load(key, record_types())
 

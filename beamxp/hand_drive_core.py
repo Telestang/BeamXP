@@ -24,6 +24,7 @@ import numpy as np
 
 from beamxp import spatial_visibility_backend
 from beamxp import transform_helpers
+from beamxp.translation_offsets import additional_translation, additional_translations, offset_vector, add_offset
 from beamxp.core import dae
 from beamxp.core import cache as context_cache
 from beamxp.core import mesh_resolution

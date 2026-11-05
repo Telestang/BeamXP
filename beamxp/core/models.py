@@ -101,6 +101,7 @@ class BakedMeshSpec:
     placement_matrix: list[list[float]]
     bake_transform_into_dae: bool
     is_prop: bool = False
+    translation_offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
 @dataclass
@@ -113,6 +114,7 @@ class SharedBakeContext:
     structural_sources: dict[str, str]
     translate_magnitudes: dict[str, float]
     baked_specs: list[BakedMeshSpec]
+    translation_offsets: dict[str, tuple[float, float, float]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

@@ -421,6 +421,10 @@ def generated_mesh_scope(
         covered = authored_group_meshes(context, authored_groups.get(config_name))
         covered |= authored_group_meshes(context, slot_pair_plans.get(config_name))
         scope.update(used_meshes_for_config(context, config_name) - covered)
+        # 2026-11-04: A fitted dashboard can declare controls disabled by every
+        # supplied config. Explicit edits from Inactive must reach those rows.
+        for part_id in selected_parts_for_config(context, config_name)["parts"]:
+            scope.update(part_mesh_names_for_context(context, str(part_id)) - covered)
     return scope
 
 
@@ -618,6 +622,7 @@ def export_texture_correction_artifacts(
     texture_member_scope_by_source: dict[tuple[Path, str], set[str]] | None = None,
     bc7_quality: str | None = None,
     uv_flipped_materials: Mapping[str, frozenset[str]] | None = None,
+    steering_columns: tuple = (),
 ) -> dict[str, object]:
     """Run the standalone atlas-correction exporter for marked meshes.
 
@@ -665,6 +670,7 @@ def export_texture_correction_artifacts(
         ) from exc
     texture_config = replace(
         DEFAULT_RHD_CONFIG,
+        steering_columns=steering_columns,
         detect_on_normal_map=True,
         write_debug_overlays=False,
         # Correct several atlases at once. The exporter defaults to serial
@@ -5458,16 +5464,30 @@ def build_batch(
     whole_mesh_mirror_ids: set[str] = set()
     flexbody_meshes: set[str] = set()
     prop_meshes: set[str] = set()
+    origin_repairs: dict[str, tuple[float, float, float]] = {}
     if generated_variant_targets:
         object_modes = active_part_modes(conversion)
+        from beamxp import hand_drive_core as core
+        from beamxp.prop_origin_repair import repairs, preview_shifts
+        origin_repairs = repairs(core, context, conversion)
+        # 2026-11-04: Origin repair is independent of movement. A skipped prop
+        # still needs a generated mesh and owning part to carry the repair.
+        for mesh in origin_repairs:
+            object_modes.setdefault(mesh, MODE_SKIP)
+        # 2026-11-01: A splice replaces the selected mesh's whole-object
+        # transform; its mixed retained/mirrored faces cannot use a whole
+        # mirrored-atlas correction either. Saved choices remain intact.
+        from beamxp.exhaust.settings import normalized as normalized_exhaust_reroute
+        exhaust_setting = normalized_exhaust_reroute(conversion.get("exhaustReroute"))
+        if exhaust_setting["enabled"]:
+            object_modes.pop(exhaust_setting["mesh"], None)
         # A vehicle whose every converted trim is fully covered by an authored
         # swap needs no transformed parts at all, so an empty mode set is only
         # an error when nothing authored is carrying the conversion.
-        swap_driven = bool(authored_groups or slot_pair_plans)
+        swap_driven = bool(authored_groups or slot_pair_plans or exhaust_setting["enabled"])
         if not object_modes and not swap_driven:
             raise RuntimeError(
-                "Converted outputs require at least one Move, Mirror Move, Mirror, "
-                "Swap Mesh, Replace Source, or slot pair"
+                "Converted outputs require at least one mesh or slot change"
             )
         selected_configs = sorted(generated_variant_targets)
         flexbody_meshes, prop_meshes, _all_meshes = selected_mesh_roles(context, selected_configs)
@@ -5501,12 +5521,16 @@ def build_batch(
         mesh_scope.update(swap_reflections[mesh] for mesh in reflected_by_twin)
         if filter_by_scope:
             object_modes = {mesh: mode for mesh, mode in object_modes.items() if mesh in mesh_scope}
+        origin_repairs = {mesh: pivot for mesh, pivot in origin_repairs.items() if mesh in object_modes}
+        # 2026-11-04: Validate DAE origin/geometry support before build output is
+        # replaced, using the same normalization that supplies the preview.
+        preview_shifts(core, context, origin_repairs)
+        prop_meshes.update(origin_repairs)
         for mesh in relocated - reflected_by_twin:
             object_modes[mesh] = MODE_MIRROR
         if not object_modes and not swap_driven:
             raise RuntimeError(
-                "No Move, Mirror Move, Mirror, Swap Mesh, or Replace Source entries are used "
-                "by the converted trims, and no slot pair applies to them"
+                "No mesh or slot changes apply to the converted trims"
             )
         texture_flip_ids = texture_flip_mesh_ids(context, object_modes)
         object_modes = fallback_structural_part_modes(
@@ -5515,6 +5539,9 @@ def build_batch(
             object_modes,
             selected_configs=selected_configs,
         )
+        if exhaust_setting["enabled"]:
+            object_modes.pop(exhaust_setting["mesh"], None)
+            texture_flip_ids.discard(exhaust_setting["mesh"])
         # Read once the modes are final: the correction only applies to a mesh
         # some transform reflected, and both the mesh scope and the Replace
         # Source fallback to Mirror have had their say by here.
@@ -5625,6 +5652,7 @@ def build_batch(
         "jbeamFiles": [],
         "colladaRetargets": [],
     }
+    exhaust_generated_daes = []
     if variant_targets:
         emit_stage(
             3,
@@ -5651,6 +5679,7 @@ def build_batch(
             baked_shared_specs,
             authored_groups,
             slot_pair_plans,
+            exhaust_generated_daes=exhaust_generated_daes,
         ))
         emit_stage(
             3,
@@ -5683,6 +5712,7 @@ def build_batch(
             context.jbeam_positioned_flexbodies,
             baked_shared_specs,
             texture_flip_ids,
+            origin_repairs=origin_repairs,
             progress=lambda current, total, dae: emit_stage(
                 4,
                 "generate_daes",
@@ -5695,6 +5725,7 @@ def build_batch(
         emit_stage(4, "generate_daes", "Transformed vehicle meshes generated", current=dae_total, total=dae_total)
     else:
         emit_stage(4, "generate_daes", "Transformed DAE work skipped", current=1, total=1)
+    generated_daes.extend(path for path in exhaust_generated_daes if path not in generated_daes)
     if generated_variant_targets and texture_correction_ids:
         emit_stage(
             5,
@@ -5702,6 +5733,8 @@ def build_batch(
             f"Preparing texture correction for {len(texture_correction_ids)} mesh(es)...",
             texture_scopes=len(texture_correction_source_ids),
         )
+        from beamxp import hand_drive_core as core
+        from beamxp.steering_columns import references_for_configs
         texture_correction_report = export_texture_correction_artifacts(
             context,
             context.project_dir / "build" / "texture_correction",
@@ -5715,6 +5748,7 @@ def build_batch(
             # A mesh whose display island the geometry pass already mirrors
             # must not have that material's atlas mirrored under it as well.
             uv_flipped_materials=display_texture_flip_scope(context),
+            steering_columns=references_for_configs(core, context, conversion, generated_variant_targets),
         )
         auto_included = texture_correction_report.get("autoIncludedTargets", {})
         if isinstance(auto_included, dict):
@@ -5893,6 +5927,7 @@ def build_batch(
         "structuralMirrorSources": structural_sources,
         "structuralPropMeshes": sorted(structural_prop_meshes),
         "bakedSharedMeshCount": len(baked_shared_specs),
+        "propOriginRepairs": {mesh: list(pivot) for mesh, pivot in origin_repairs.items()},
         "cameraNodeMirrorCount": len(node_mirror_map),
         "plates": plate_summary,
         "rearWindowSticker": sticker_summary,

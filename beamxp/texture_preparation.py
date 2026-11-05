@@ -32,6 +32,8 @@ def sources_from_payload(payload, correction_ids=()):
         names = {str(n) for n in instance.get("node_names", ()) if n}
         if instance.get("node"):
             names.add(str(instance["node"]))
+        if instance.get("material_source_node"):
+            names = {str(instance["material_source_node"])}
         nodes.update(names)
         if instance.get("mesh") in correction_ids and instance.get("view") != "stock":
             glyphs.update(names)

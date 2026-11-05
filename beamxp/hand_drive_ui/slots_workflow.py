@@ -447,6 +447,8 @@ class SlotsWorkflowMixin:
         if self.context is None:
             self._show_error("No source", "Open a vehicle zip first.")
             return
+        if getattr(self, "_exhaust_picking", False):
+            self._cancel_exhaust_pick()
         self.side_pair_pick_target = {"mode": "new"}
         self.status_var.set(
             "Equivalent Parts: click a row in Mesh Transforms or a mesh in the preview"

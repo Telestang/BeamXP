@@ -16,6 +16,7 @@ from pathlib import Path
 from collections.abc import Iterable
 from xml.etree import ElementTree as ET
 from beamxp import transform_helpers
+from beamxp.translation_offsets import additional_translation, additional_translations, offset_vector, add_offset
 from beamxp.core.beam_json import (
     add_missing_json_commas,
     display_name_from_localization_key,
@@ -188,6 +189,7 @@ def generate_daes(
     baked_shared_specs: list[BakedMeshSpec],
     texture_flip_ids: set[str] | None = None,
     progress: Callable[[int, int, str], None] | None = None,
+    origin_repairs: dict[str, tuple[float, float, float]] | None = None,
 ) -> list[Path]:
     texture_flip_ids = texture_flip_ids or set()
     # Per-mesh display material scope: which UV island(s) to reflect. A
@@ -238,12 +240,33 @@ def generate_daes(
         }
         selected_nodes: list[ET.Element] = []
         generated_geometry: dict[str, ET.Element] = {}
+        repaired_sources = {}
+
+        def source_view(mesh, source_node_id, source_root=root, source_geometries=geometries_by_id,
+                        cache=repaired_sources):
+            # 2026-11-04: A DAE id and name can be separate configured aliases.
+            # Normalize a private view only for the repaired copy, so another
+            # alias still exports its original geometry. Prop texture
+            # integration only changes bindings and retains this origin.
+            if mesh not in (origin_repairs or {}):
+                return source_root, source_geometries
+            key = source_node_id, origin_repairs[mesh]
+            if key not in cache:
+                from beamxp.prop_origin_repair import normalize_tree
+                repaired_root = copy.deepcopy(source_root)
+                normalize_tree(repaired_root, source_node_id, origin_repairs[mesh])
+                cache[key] = repaired_root, {
+                    geometry.get("id"): geometry
+                    for geometry in repaired_root.findall("c:library_geometries/c:geometry", NS)
+                }
+            return cache[key]
 
         for object_id, source_id in sorted(object_pairs):
             mode = object_modes[object_id]
             source_obj = context.objects.get(source_id)
             source_node_id = source_obj.id if source_obj is not None else source_id
-            source_node = find_dae_node(root, source_node_id)
+            source_root, source_geometries = source_view(object_id, source_node_id)
+            source_node = find_dae_node(source_root, source_node_id)
             if source_node is None:
                 continue
             for target_hand in sorted(target_hands):
@@ -290,7 +313,7 @@ def generate_daes(
                     if not url.startswith("#"):
                         continue
                     old_geom_id = url[1:]
-                    old_geom = geometries_by_id.get(old_geom_id)
+                    old_geom = source_geometries.get(old_geom_id)
                     if old_geom is None:
                         continue
                     new_geom_id = safe_id(f"{old_geom_id}{suffix}_{object_id}")
@@ -326,7 +349,8 @@ def generate_daes(
             source_obj = context.objects.get(spec.source_mesh)
             if source_obj is None:
                 continue
-            source_node = find_dae_node(root, source_obj.id)
+            source_root, source_geometries = source_view(spec.configured_mesh, source_obj.id)
+            source_node = find_dae_node(source_root, source_obj.id)
             if source_node is None:
                 continue
             new_node = copy.deepcopy(source_node)
@@ -345,7 +369,7 @@ def generate_daes(
                 if not url.startswith("#"):
                     continue
                 old_geom_id = url[1:]
-                old_geom = geometries_by_id.get(old_geom_id)
+                old_geom = source_geometries.get(old_geom_id)
                 if old_geom is None:
                     continue
                 new_geom_id = safe_id(f"{old_geom_id}_{spec.output_mesh}")
@@ -824,6 +848,7 @@ def _mesh_world_transform(
     object_modes: dict[str, str],
     translate_magnitudes: dict[str, float],
     target_hand: str,
+    translation_offsets: dict[str, tuple[float, float, float]] | None = None,
 ) -> tuple[str, float] | None:
     action = _MESH_ACTION_FOR_MODE.get(object_modes.get(mesh, ""))
     if action is None:
@@ -836,6 +861,9 @@ def _mesh_world_transform(
         if action in ("translate", "mirror", "mirrorPosition")
         else 0.0
     )
+    extra = (translation_offsets or {}).get(mesh)
+    if extra and any(extra) and action in ("translate", "mirror", "mirrorPosition"):
+        delta = add_offset((delta, 0.0, 0.0), extra)
     return action, delta
 
 
@@ -846,16 +874,17 @@ def _owner_transform_matrix(
 ) -> list[list[float]] | None:
     # The mirrors take the same world-space x slide on top of their reflection
     # that the geometry they own does, so a trigger keeps following its mesh.
+    dx, dy, dz = offset_vector(delta)
     if action == "translate":
-        target_matrix = multiply_matrix(translation_matrix((delta, 0.0, 0.0)), source_matrix)
+        target_matrix = multiply_matrix(translation_matrix((dx, dy, dz)), source_matrix)
     elif action == "mirrorPosition":
         target_matrix = multiply_matrix(
-            translation_matrix((-2.0 * source_matrix[0][3] + delta, 0.0, 0.0)),
+            translation_matrix((-2.0 * source_matrix[0][3] + dx, dy, dz)),
             source_matrix,
         )
     elif action == "mirror":
         target_matrix = multiply_matrix(
-            multiply_matrix(translation_matrix((delta, 0.0, 0.0)), mirror_x_matrix4()),
+            multiply_matrix(translation_matrix((dx, dy, dz)), mirror_x_matrix4()),
             source_matrix,
         )
     else:
@@ -895,6 +924,7 @@ def _accumulate_trigger_owner_sources(
     prop_anchors: list[tuple[tuple[float, float, float], str, float, list[list[float]] | None]],
     group_transforms: dict[str, set[tuple[str, float]]],
     flexbody_meshes: list[str],
+    translation_offsets: dict[str, tuple[float, float, float]] | None = None,
 ) -> None:
     """Read one part's props and flexbodies into the shared owner channels."""
     props = transform_helpers.extract_named_array(part_body, "props")
@@ -903,7 +933,7 @@ def _accumulate_trigger_owner_sources(
         if not mesh:
             continue
         transform = _mesh_world_transform(
-            mesh, object_modes, translate_magnitudes, target_hand
+            mesh, object_modes, translate_magnitudes, target_hand, translation_offsets
         )
         if transform is None:
             continue
@@ -932,7 +962,7 @@ def _accumulate_trigger_owner_sources(
             continue
         flexbody_meshes.append(mesh)
         transform = _mesh_world_transform(
-            mesh, object_modes, translate_magnitudes, target_hand
+            mesh, object_modes, translate_magnitudes, target_hand, translation_offsets
         )
         if transform is None:
             continue
@@ -959,6 +989,7 @@ def _finalise_trigger_owners(
     group_transforms: dict[str, set[tuple[str, float]]],
     flexbody_meshes: list[str],
     prop_anchors: list[tuple[tuple[float, float, float], str, float, list[list[float]] | None]],
+    translation_offsets: dict[str, tuple[float, float, float]] | None = None,
 ) -> TriggerOwners:
     node_transforms: dict[str, tuple[str, float]] = {}
     if group_transforms:
@@ -979,7 +1010,7 @@ def _finalise_trigger_owners(
     flex_meshes = {
         mesh: transform
         for mesh in flexbody_meshes
-        if (transform := _mesh_world_transform(mesh, object_modes, translate_magnitudes, target_hand))
+        if (transform := _mesh_world_transform(mesh, object_modes, translate_magnitudes, target_hand, translation_offsets))
     }
     if flex_meshes:
         clouds = full_vertex_clouds_for_ids(context, flex_meshes)
@@ -1086,6 +1117,8 @@ def trigger_modes_for_part(
         return {}
     magnitude = delta_magnitude(context, conversion)
     offsets = trigger_offset_map(conversion)
+    offsets_y = trigger_offset_map(conversion, "Y")
+    offsets_z = trigger_offset_map(conversion, "Z")
     identity_positions = {**node_positions, **getattr(context, "node_positions", {})}
     resolved: dict[str, tuple[str, float, list[list[float]] | None] | None] = {}
     for trigger_id, centre in authored_trigger_positions(
@@ -1113,6 +1146,10 @@ def trigger_modes_for_part(
             )
         else:
             resolved[trigger_id] = None  # Skip: leave the box where it was
+        extra = (0.0, offsets_y.get(key, 0.0), offsets_z.get(key, 0.0))
+        if any(extra) and resolved[trigger_id] is not None:
+            action, delta, _ = resolved[trigger_id]
+            resolved[trigger_id] = (action, add_offset((delta, 0.0, 0.0), extra), None)
     return resolved
 
 
@@ -1124,6 +1161,7 @@ def trigger_owners_for_part(
     target_hand: str,
     node_positions: dict[str, tuple[float, float, float]],
     inherited_options: Iterable[str] = (),
+    translation_offsets: dict[str, tuple[float, float, float]] | None = None,
 ) -> TriggerOwners:
     """The exact signals for attributing a trigger to geometry in one part.
 
@@ -1147,7 +1185,7 @@ def trigger_owners_for_part(
         inherited_options,
         prop_anchors,
         group_transforms,
-        flexbody_meshes,
+        flexbody_meshes, translation_offsets,
     )
     return _finalise_trigger_owners(
         context,
@@ -1156,7 +1194,7 @@ def trigger_owners_for_part(
         target_hand,
         group_transforms,
         flexbody_meshes,
-        prop_anchors,
+        prop_anchors, translation_offsets,
     )
 
 
@@ -1167,6 +1205,7 @@ def trigger_owners_for_config(
     translate_magnitudes: dict[str, float],
     target_hand: str,
     node_positions: dict[str, tuple[float, float, float]],
+    translation_offsets: dict[str, tuple[float, float, float]] | None = None,
 ) -> TriggerOwners:
     """The precise owner signals, gathered across the whole trim.
 
@@ -1209,7 +1248,7 @@ def trigger_owners_for_config(
             inherited,
             prop_anchors,
             group_transforms,
-            flexbody_meshes,
+            flexbody_meshes, translation_offsets,
         )
     prop_anchors_out, node_transforms, _bounds = _finalise_trigger_owners(
         context,
@@ -1218,7 +1257,7 @@ def trigger_owners_for_config(
         target_hand,
         group_transforms,
         [],
-        prop_anchors,
+        prop_anchors, translation_offsets,
     )
     return prop_anchors_out, node_transforms, []
 
@@ -1836,6 +1875,7 @@ def _generated_clone_plan(
     owners: TriggerOwners | None = None,
     conversion: dict[str, object] | None = None,
     required_structure_parts: set[str] | None = None,
+    swapped_seat_parts: Iterable[str] = (),
 ) -> dict[str, str]:
     """Generated source part -> output part id for one config.
 
@@ -1886,7 +1926,9 @@ def _generated_clone_plan(
         if found is None:
             continue
         part_body, _filename = found
-        if _generated_clone_excluded(source_part_id, part_body, node_mirror_map):
+        # 2026-11-03: A validated complete seat swap needs a generated part
+        # even though ordinary seats remain handled through slot occupancy.
+        if source_part_id not in swapped_seat_parts and _generated_clone_excluded(source_part_id, part_body, node_mirror_map):
             continue
         slot_defs = part_slot_defs_for_context(context, source_part_id)
         if slot_defs:
@@ -2006,6 +2048,7 @@ def write_generated_jbeam_and_configs(
     baked_shared_specs: list[BakedMeshSpec],
     authored_groups: dict[str, dict[str, object]] | None = None,
     slot_pair_plans: dict[str, dict[str, object]] | None = None,
+    exhaust_generated_daes: list | None = None,
 ) -> list[str]:
     authored_groups = authored_groups or {}
     slot_pair_plans = slot_pair_plans or {}
@@ -2042,14 +2085,32 @@ def write_generated_jbeam_and_configs(
         main_update: str | None = None
         suffix = suffix_for_hand(target_hand)
         selected_part_ids = {str(part_id) for part_id in selected["parts"]}
+        from beamxp import hand_drive_core as core
+        from beamxp.exhaust.service import prepare as prepare_exhaust, write_report as write_exhaust_report
+        exhaust_plan = prepare_exhaust(core, context, conversion, config_name, strict=True)
+        exhaust_parts = exhaust_plan.structure.required_parts if exhaust_plan else set()
+        if exhaust_parts & authored_parts:
+            raise ValueError("Exhaust rerouting overlaps an authored or relocated part")
+        if exhaust_plan:
+            exhaust_dae = exhaust_plan.export(output_vehicle_dir)
+            if exhaust_generated_daes is not None:
+                exhaust_generated_daes.append(exhaust_dae)
+            write_exhaust_report(exhaust_plan, output_vehicle_dir, config_name)
         structure_plan = None
+        # 2026-11-03: Occupant-bearing Swap Mesh pairs carry the complete seat
+        # mechanism, independently of the optional physical-structure pass.
+        from beamxp.seat_swaps import plan as plan_seat_swaps
+        seat_bodies = plan_seat_swaps(
+            core, context, config_name, selected, object_modes, structural_sources,
+            target_hand, authored_parts | exhaust_parts,
+        )
         if conversion.get("fixJbeamStructures") is True:
             # 2026-10-20: Plan against the selected physical graph before any
             # visual rewrites. Authored/slot-relocated parts already have an
             # independent physical conversion and are excluded from this pass.
             from beamxp import hand_drive_core as core
             from beamxp.jbeam_structures import plan_jbeam_structures
-            excluded_structure_parts = set(authored_parts)
+            excluded_structure_parts = set(authored_parts) | exhaust_parts | seat_bodies.keys()
             for candidate_part in selected_part_ids:
                 candidate_body = part_body_for_context(context, candidate_part)
                 if candidate_body is None or _generated_clone_excluded(
@@ -2081,6 +2142,7 @@ def write_generated_jbeam_and_configs(
             translate_magnitudes,
             target_hand,
             prop_node_positions,
+            translation_offsets=additional_translations(conversion, object_modes),
         )
         generated_parts_for_source = _generated_clone_plan(
             context,
@@ -2093,7 +2155,8 @@ def write_generated_jbeam_and_configs(
             prop_node_positions,
             config_trigger_owners,
             conversion,
-            structure_plan.required_parts if structure_plan is not None else None,
+            (structure_plan.required_parts if structure_plan is not None else set()) | exhaust_parts | seat_bodies.keys(),
+            swapped_seat_parts=seat_bodies,
         )
         if structure_plan is not None:
             structure_reports[config_name]["generatedParts"] = generated_parts_for_source
@@ -2144,9 +2207,12 @@ def write_generated_jbeam_and_configs(
             if found is None:
                 continue
             part_body, _filename = found
-            if _generated_clone_excluded(str(source_part_id), part_body, node_mirror_map):
+            if str(source_part_id) not in seat_bodies and _generated_clone_excluded(str(source_part_id), part_body, node_mirror_map):
                 continue
             part_modes = placed_modes if placed else object_modes
+            part_exhaust = exhaust_plan if exhaust_plan and not placed and str(source_part_id) in exhaust_parts else None
+            if part_exhaust:
+                part_modes = {mesh: mode for mesh, mode in part_modes.items() if mesh != part_exhaust.mesh}
             # A placed part sits on its own nodes, not the trim part's it replaced.
             part_node_positions = plan_node_positions if placed else prop_node_positions
             # 2026-10-29: The physical plan covers this trim's selected parts.
@@ -2197,6 +2263,8 @@ def write_generated_jbeam_and_configs(
                 source_mesh = structural_sources.get(mesh, mesh)
                 source_obj = context.objects.get(source_mesh)
                 mesh_map[mesh] = f"{mesh}{suffix}" if source_obj is not None and source_obj.dae_path else mesh
+            if part_exhaust and part_exhaust.mesh in part_meshes:
+                mesh_map[part_exhaust.mesh] = part_exhaust.node
             def mesh_nudge(mesh: str) -> float:
                 """The Move X a reflecting mesh carries, as a world-space x delta.
 
@@ -2206,8 +2274,14 @@ def write_generated_jbeam_and_configs(
                 return signed_delta_for_target(target_hand, translate_magnitudes.get(mesh, 0.0))
 
             flexbody_row_transforms: dict[str, tuple[str, float]] = {}
+            # 2026-11-04: The Inactive view exposes disable-gated rows. Their
+            # section is authoritative even when no supplied trim renders them.
+            declared_props = {prop_row_mesh(row) for row in iter_active_top_level_rows(
+                part_named_array_for_context(context, str(source_part_id), "props") or "[]")}
+            declared_flex = {flexbody_row_mesh(row) for row in iter_active_top_level_rows(
+                part_named_array_for_context(context, str(source_part_id), "flexbodies") or "[]")}
             for mesh in mesh_hits:
-                if part_modes.get(mesh) == MODE_TRANSLATE and mesh in translated_flexbody_meshes:
+                if part_modes.get(mesh) == MODE_TRANSLATE and mesh in translated_flexbody_meshes | declared_flex:
                     flexbody_row_transforms[mesh] = ("translate", mesh_nudge(mesh))
                 elif part_modes.get(mesh) == MODE_MIRROR_POSITION and mesh in mirror_position_flexbody_meshes:
                     flexbody_row_transforms[mesh] = ("mirrorPosition", mesh_nudge(mesh))
@@ -2242,11 +2316,11 @@ def write_generated_jbeam_and_configs(
             )
             prop_row_transforms: dict[str, tuple[str, float]] = {}
             for mesh in mesh_hits:
-                if part_modes.get(mesh) == MODE_TRANSLATE and mesh in translated_prop_meshes:
+                if part_modes.get(mesh) == MODE_TRANSLATE and mesh in translated_prop_meshes | declared_props:
                     prop_row_transforms[mesh] = ("translate", mesh_nudge(mesh))
                 elif part_modes.get(mesh) == MODE_MIRROR_POSITION and mesh in mirror_position_prop_meshes:
                     prop_row_transforms[mesh] = ("mirrorPosition", mesh_nudge(mesh))
-                elif part_modes.get(mesh) == MODE_MIRROR and mesh in mirrored_prop_meshes:
+                elif part_modes.get(mesh) == MODE_MIRROR and mesh in mirrored_prop_meshes | declared_props:
                     prop_row_transforms[mesh] = ("mirror", mesh_nudge(mesh))
             # config_name: these positions are written into ONE trim's jbeam,
             # so they must be that trim's, not the cross-trim representative.
@@ -2287,6 +2361,7 @@ def write_generated_jbeam_and_configs(
                 structural_sources=structural_sources,
                 translate_magnitudes=translate_magnitudes,
                 baked_specs=baked_shared_specs,
+                translation_offsets=additional_translations(conversion, part_modes),
             )
             # Interaction triggers follow the geometry they label -- a
             # translated indicator stalk slides its trigger across rather than
@@ -2301,6 +2376,7 @@ def write_generated_jbeam_and_configs(
                 target_hand,
                 part_node_positions,
                 inherited_options,
+                translation_offsets=additional_translations(conversion, part_modes),
             )
             trigger_owners = (
                 trigger_owners_with_local_bounds(config_trigger_owners, part_trigger_owners)
@@ -2324,6 +2400,14 @@ def write_generated_jbeam_and_configs(
                 part_structure.rewrite(str(source_part_id), part_body)
                 if part_structure is not None else part_body
             )
+            if str(source_part_id) in seat_bodies:
+                physical_body = seat_bodies[str(source_part_id)]
+                # 2026-11-03: The replacement already contains the source's
+                # complete force laws; the mirror-only preload patch must not
+                # rewrite it using the former destination's beam endpoints.
+                part_beam_options = {}
+            if part_exhaust:
+                physical_body = part_exhaust.structure.rewrite(str(source_part_id), physical_body)
             from beamxp.component_meshes import rewrite_component_meshes
             physical_body = rewrite_component_meshes(context, str(source_part_id), physical_body, mesh_map)
             cloned_body = clone_part_for_target(
@@ -2347,7 +2431,8 @@ def write_generated_jbeam_and_configs(
                     part_light_placements,
                     light_pattern_bulb_slot_types(context),
                     part_beam_options,
-                    part_structure.positions if part_structure is not None else (),
+                    set(part_structure.positions if part_structure is not None else ()) |
+                    set(part_exhaust.structure.positions if part_exhaust else ()),
                 )
             if part_structure is not None and part_structure.positions:
                 from beamxp.jbeam_structure_visuals import preserve_structure_visuals
@@ -2358,6 +2443,9 @@ def write_generated_jbeam_and_configs(
                           for instance in selected_part_instances(selected)
                           if str(instance.get("part_id")) == str(source_part_id)), {}),
                     source_body=part_body,
+                    frame_mappings=[item for decision in part_structure.decisions if decision["status"] == "fixed"
+                                    for item in decision.get("attachments", {}).get("triggerFrames", [])
+                                    if item["part"] == str(source_part_id)],
                 )
             cloned_bodies.append(cloned_body)
 
@@ -2807,6 +2895,7 @@ def full_vehicle_preview_payload(
     run_dir: Path,
     extra_meshes: Iterable[str] = (),
     trigger_actions: dict[tuple, str] | None = None,
+    cancel_check=None,
 ) -> dict[str, object]:
     """Full-vehicle Blender preview of one config after conversion.
 
@@ -2823,6 +2912,9 @@ def full_vehicle_preview_payload(
         raise RuntimeError(f"Unknown config {config_name!r}")
     target_hand = variant_target_hand(context, conversion, config_name)
     object_modes = active_part_modes(conversion)
+    from beamxp import hand_drive_core as core
+    from beamxp.prop_origin_repair import repairs, preview_shifts
+    origin_shifts = preview_shifts(core, context, repairs(core, context, conversion))
     preview_pc, generated_plate_parts = plate_generator.preview_pc_with_plate_parts(
         context,
         conversion,
@@ -2901,12 +2993,21 @@ def full_vehicle_preview_payload(
             dae_entries.append({"zip": str(zip_path), "dae_path": obj.dae_path})
         return index
 
+    def source_matrix(mesh: str, world: list[list[float]], kind: str) -> list[list[float]]:
+        # 2026-11-04: An origin repair corrects the source placement in both
+        # views. Original layout keeps the source handedness, while the
+        # converted view then applies the chosen Move/Mirror transform.
+        if kind == "prop" and mesh in origin_shifts:
+            return multiply_matrix(world, translation_matrix(origin_shifts[mesh]))
+        return world
+
     def final_matrix(
         mesh: str,
         mode: str,
         world: list[list[float]],
         kind: str = "flex",
     ) -> list[list[float]]:
+        world = source_matrix(mesh, world, kind)
         if target_hand is None or mode not in convertible:
             return world
         # Signed against this trim's target hand, exactly as the build does it.
@@ -2916,10 +3017,11 @@ def full_vehicle_preview_payload(
             target_hand,
             part_translate_magnitude(context, conversion, mesh, mode),
         )
+        correction = additional_translation(conversion, mesh, mode)
         if mode == MODE_TRANSLATE:
-            return multiply_matrix(translation_matrix((delta, 0.0, 0.0)), world)
+            return multiply_matrix(translation_matrix(add_offset((delta, 0.0, 0.0), correction)), world)
         if mode == MODE_MIRROR_POSITION:
-            return multiply_matrix(translation_matrix((-2.0 * world[0][3] + delta, 0.0, 0.0)), world)
+            return multiply_matrix(translation_matrix(add_offset((-2.0 * world[0][3] + delta, 0.0, 0.0), correction)), world)
         if mode == MODE_REPLACE_SOURCE:
             # Replace Source renders another mesh where this row stands, and
             # the child-preview pass forces this mode onto rows that keep their
@@ -2942,7 +3044,7 @@ def full_vehicle_preview_payload(
         # swapped pair merely trades geometry across two rows that are already
         # each other's reflection, and the render does not change at all.
         return multiply_matrix(
-            multiply_matrix(translation_matrix((delta, 0.0, 0.0)), mirror), world
+            multiply_matrix(translation_matrix(add_offset((delta, 0.0, 0.0), correction)), mirror), world
         )
 
     def preview_part_array(part_id: str, array_key: str) -> str | None:
@@ -3349,7 +3451,7 @@ def full_vehicle_preview_payload(
                                 # placement still follows the export's reflection.
                                 "mode": display_mode if target_hand is not None else MODE_SKIP,
                                 "matrix": matrix4_flat(final_matrix(mesh, mode, world, kind)),
-                                "stock_matrix": matrix4_flat(world),
+                                "stock_matrix": matrix4_flat(source_matrix(mesh, world, kind)),
                                 "keep_node_translation": (
                                     kind != "flex" or flexbody_row_needs_node_translation(context, variant_mesh)
                                 ),
@@ -3488,7 +3590,7 @@ def full_vehicle_preview_payload(
                 "kind": kind,
                 "mode": mode if target_hand is not None else MODE_SKIP,
                 "matrix": matrix4_flat(final_matrix(mesh, mode, world, kind)),
-                "stock_matrix": matrix4_flat(world),
+                "stock_matrix": matrix4_flat(source_matrix(mesh, world, kind)),
                 "keep_node_translation": (
                     kind != "flex" or flexbody_row_needs_node_translation(context, geometry_mesh)
                 ),
@@ -3503,7 +3605,7 @@ def full_vehicle_preview_payload(
     output_name = config_name if target_hand is None else variant_output_name(config_name, target_hand)
     from beamxp.preview_appearance import appearance_inputs
 
-    return {
+    payload = {
         "vehicle_id": context.vehicle_id,
         "config_name": config_name,
         "output_name": output_name,
@@ -3518,6 +3620,12 @@ def full_vehicle_preview_payload(
             node_positions=selected_nodes,
         ),
     }
+
+    from beamxp import hand_drive_core as core
+    from beamxp.exhaust.service import apply_preview
+    from beamxp.steering_columns import references_for_config
+    payload["steering_columns"] = references_for_config(core, context, conversion, config_name)
+    return apply_preview(core, context, conversion, payload, cancel_check or (lambda: None))
 
 
 def trigger_part_views(
@@ -3566,9 +3674,9 @@ def converted_trigger_corners(
     with no Move X of its own passes 0.0 here and reflects exactly.
     """
     if action == "mirror":
-        return [(-x + delta, y, z) for x, y, z in corners]
+        return [add_offset((-x, y, z), delta) for x, y, z in corners]
     if action == "translate":
-        return [(x + delta, y, z) for x, y, z in corners]
+        return [add_offset((x, y, z), delta) for x, y, z in corners]
     return list(corners)
 
 
@@ -3602,15 +3710,29 @@ def preview_trigger_boxes(
     chosen = trigger_mode_map(conversion)
     actions = trigger_actions or {}
     offsets = trigger_offset_map(conversion)
+    offsets_y = trigger_offset_map(conversion, "Y")
+    offsets_z = trigger_offset_map(conversion, "Z")
     magnitude = delta_magnitude(context, conversion)
     mode_actions = {
         MODE_SKIP: "skip",
         MODE_TRANSLATE: "translate",
         MODE_MIRROR: "mirror",
     }
+    modes = active_part_modes(conversion)
+    corrections = additional_translations(conversion, modes)
+    magnitudes = part_translate_magnitudes(context, conversion, modes) if corrections else {}
+    config_owners = trigger_owners_for_config(
+        context, selected, modes, magnitudes, target_hand, node_positions, corrections,
+    ) if corrections else None
     boxes: list[dict[str, object]] = []
     seen: set[tuple] = set()
     for part_id, part_body in trigger_part_views(context, selected):
+        owners = None
+        if corrections:
+            inherited = selected.get("part_slot_options", {}).get(part_id, ())
+            local = trigger_owners_for_part(context, part_body, modes, magnitudes, target_hand,
+                                           node_positions, inherited, corrections)
+            owners = trigger_owners_with_local_bounds(config_owners, local)
         twinned = twinned_trigger_ids(
             entry[0] for entry in iter_trigger_rows(part_body)
         )
@@ -3649,6 +3771,7 @@ def preview_trigger_boxes(
                 target_hand,
                 offsets.get(key, 0.0 if action == "mirror" else magnitude),
             )
+            delta = (delta, offsets_y.get(key, 0.0), offsets_z.get(key, 0.0))
             axes = trigger_box_axes(
                 frame,
                 _trigger_row_vector(row, spans, index_of, "baseRotation"),
@@ -3660,6 +3783,12 @@ def preview_trigger_boxes(
             authored, faces = trigger_shape_mesh(
                 centre, axes, _trigger_row_size(row, spans, index_of), shape
             )
+            vertices = converted_trigger_corners(authored, action, delta)
+            if not mode and owners is not None:
+                owner = trigger_owner_for_preview(row, spans, index_of, source_ids, frame, owners)
+                if owner is not None:
+                    vertices = transformed_trigger_vertices(authored, owner)
+                    action = owner[0]
             boxes.append({
                 "id": trigger_id,
                 "at": list(key[1]),
@@ -3669,7 +3798,7 @@ def preview_trigger_boxes(
                 "faces": [list(face) for face in faces],
                 "vertices": [
                     list(vertex)
-                    for vertex in converted_trigger_corners(authored, action, delta)
+                    for vertex in vertices
                 ],
                 "vertices_stock": [list(vertex) for vertex in authored],
             })

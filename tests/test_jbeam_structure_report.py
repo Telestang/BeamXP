@@ -46,9 +46,10 @@ def test_the_text_names_trims_and_deviations(tmp_path):
     summary = write_structure_concerns(path, tmp_path / "project", vehicle="percheron", tolerance_mm=30)
     assert summary["visualOnly"] == 2 and summary["toleranceUsed"] == 1 and summary["trims"] == 2
     text = (tmp_path / "project" / "structure_fixes_concerns.txt").read_text(encoding="utf-8")
-    assert "exhaust_box  (all 2 trims)" in text
-    assert text.index("  Mirror (1):") < text.index("exhaust_box") < text.index("  Move (1):") < text.index("dashboard")
-    assert "dashboard  (1/2 trims: b)" in text
+    assert "Applies to all 2 configs [C1]" in text
+    assert text.index("Mirror: physical correction not applied") < text.index("exhaust_box") < text.index("Move: physical correction not applied") < text.index("dashboard")
+    assert "Applies to 1 of 2 configs [C2]" in text
+    assert "C2 - 1 of 2 configs\n  b" in text
     assert "c21ll: 28.0 mm from its mirror image" in text
     assert "stalk" not in text and "fender" not in text
 
@@ -56,6 +57,15 @@ def test_the_text_names_trims_and_deviations(tmp_path):
 def test_a_clean_run_says_so():
     text = format_structure_concerns({"visualOnly": [], "toleranceUsed": []}, vehicle="v", tolerance_mm=0, trim_count=1)
     assert "No concerns" in text
+
+
+def test_assembly_refusal_exposes_the_conflicting_consumer():
+    data = {"configs": {"trim": {"candidates": [{"meshes": ["differential"], "status": "visual-only",
+        "reason": "Shared binding.", "assemblyAttempt": "Assembly changes vertex support for axle (0.010903 m)."}]}}}
+    concerns = structure_concerns(data)
+    text = format_structure_concerns(concerns, vehicle="v", tolerance_mm=0, trim_count=1)
+    assert "Shared binding." in text
+    assert "Connected assembly: Assembly changes vertex support for axle" in text
 
 
 def test_a_refused_swap_reports_how_far_off_its_twin_is():
@@ -67,7 +77,8 @@ def test_a_refused_swap_reports_how_far_off_its_twin_is():
     [entry] = concerns["visualOnly"]
     assert entry["mirrorMiss"] == 0.155
     text = format_structure_concerns(concerns, vehicle="v", tolerance_mm=50, trim_count=2)
-    assert "mirror_L  (all 2 trims)  closest mirror 155.0 mm off" in text
+    assert "Applies to all 2 configs" in text
+    assert "mirror_L: closest mirror 155.0 mm off" in text
 
 
 def test_a_report_without_transforms_still_lists_its_meshes():
@@ -86,7 +97,7 @@ def test_distinct_failure_reasons_do_not_double_count_meshes(tmp_path):
     summary = write_structure_concerns(path, tmp_path, vehicle='test', tolerance_mm=0)
     assert summary['visualOnly'] == 1
     text = (tmp_path / 'structure_fixes_concerns.txt').read_text()
-    assert 'Fell back to visual only (1)' in text and 'Mirror (1)' in text
+    assert 'Mirror: physical correction not applied' in text
     assert 'first cause' in text and 'second cause' in text
 
 
@@ -118,8 +129,9 @@ def test_a_rider_rebound_within_the_tolerance_is_reported():
          "sourceGroups": ["dashboard"], "targetGroups": ["column"], "supportChange": 0.0032}]}}})
     assert len(concerns["toleranceUsed"]) == 1
     text = format_structure_concerns(concerns, vehicle="v", tolerance_mm=50, trim_count=1)
-    assert "gauges_cluster  rebound from dashboard to column  (all 1 trims)" in text
-    assert "vertices sit up to 3.2 mm nearer or further from their nearest node than before" in text
+    assert "gauges_cluster" in text and "rebound from dashboard to column" in text
+    assert "Applies to all 1 configs" in text
+    assert "Vertices sit up to 3.2 mm nearer or further from their nearest node than before" in " ".join(text.split())
 
 
 def test_changed_mount_lengths_are_reported_with_exact_anchors():
@@ -130,7 +142,7 @@ def test_changed_mount_lengths_are_reported_with_exact_anchors():
     [entry] = concerns["remounted"]
     assert entry["anchors"] == {} and entry["configs"] == ["manual"]
     text = format_structure_concerns(concerns, vehicle="v", tolerance_mm=0, trim_count=1)
-    assert "Adjusted mounting geometry (1):" in text
-    assert "shifter, boot" in text
-    assert "all 1 matched anchors are exact; the change is in mounting-beam geometry" in text
+    assert "Mount beams 35.0% shorter / 49.0% longer" in text
+    assert "boot, shifter" in text
+    assert "All 1 matched anchors are exact; the change is in mounting-beam geometry" in text
     assert "2 mount beam(s) re-lengthened to 0.650-1.490 of their rest length" in text

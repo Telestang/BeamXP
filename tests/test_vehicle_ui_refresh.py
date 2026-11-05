@@ -164,7 +164,7 @@ class RecommendationApplicationTests(unittest.TestCase):
             pass
 
         app = App()
-        app.context = object()
+        app.context = SimpleNamespace(objects={})
         app.conversion = {"parts": {"old_ref": {"steeringRef": True}}}
         rows = [
             {"kind": "single", "object_id": "dash", "mode": core.MODE_MIRROR},

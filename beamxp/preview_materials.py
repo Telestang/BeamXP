@@ -41,12 +41,9 @@ def linear_to_srgb(values):
 
 def compose_material(material, read, paints=None):
     """2026-10-27: Authored layers, palette paints and opacity masks."""
-    stages = material.get("Stages") or [material]
-    stages = [stage for stage in stages if isinstance(stage, dict)]
-    active = int(material.get("activeLayers") or len(stages))
-    stages = stages[:max(active, 1)]
-    if not stages:
-        stages = [{}]
+    from beamxp.preview_map_specs import stages as material_stages
+
+    stages = material_stages(material) or [{}]
     layers = [(stage, read(stage.get("baseColorMap") or stage.get("diffuseMap") or stage.get("colorMap")),
                read(stage.get("opacityMap")), read(stage.get("colorPaletteMap"))) for stage in stages]
     maps = [pixels for _stage, *images in layers for pixels in images if pixels is not None]

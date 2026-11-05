@@ -581,6 +581,7 @@ class PartsWorkflowMixin:
             tuple(self.resolved_part_ids),
             tuple(self._selected_variant_names()),
             self._mesh_numbering_cache_key()[1],
+            inactive_preview_selected(self),
         )
 
     @classmethod
@@ -591,8 +592,16 @@ class PartsWorkflowMixin:
         config: str | None,
         ids: tuple[str, ...],
         selected_variants: tuple[str, ...],
+        inactive: bool = False,
     ) -> dict[str, object]:
         with timed_worker("part table snapshot"):
+            if inactive:
+                from beamxp.inactive_parts import inventory
+                data = inventory(core, context)
+                rows = cls._part_table_rows_data(context, conversion, None, list(data["meshes"]), {})
+                for row in rows:
+                    row["part_id"] = data["owners"][row["mesh_id"]][0]
+                return {"rows": rows, "label_universe": list(data["meshes"]), "inactive": True}
             vehicle_numbering, instance_keys = cls._cached_vehicle_mesh_instance_index(
                 context,
                 conversion,
@@ -689,6 +698,7 @@ class PartsWorkflowMixin:
             config,
             ids,
             selected,
+            inactive_preview_selected(self),
         )
         future.add_done_callback(
             lambda completed, current_seq=seq, current_context=context, current_key=key: self.worker_queue.put(
@@ -845,6 +855,10 @@ class PartsWorkflowMixin:
                         settings.get("translateOffset"),
                         manual_delta=self.manual_delta_enabled.get(),
                     ),
+                    offset_display(core.MODE_SKIP if child_override else mode, settings.get("translateOffsetY"),
+                                   manual_delta=False, axis="Y"),
+                    offset_display(core.MODE_SKIP if child_override else mode, settings.get("translateOffsetZ"),
+                                   manual_delta=False, axis="Z"),
                     yn_label(settings.get("steeringRef")),
                 ),
             )
@@ -940,6 +954,10 @@ class PartsWorkflowMixin:
                         manual_delta=self.manual_delta_enabled.get(),
                     ),
                 )
+                for axis in ("Y", "Z"):
+                    self.part_tree.set(row_id, "offset" + axis,
+                        offset_display(core.MODE_SKIP if child_override else mode, settings.get("translateOffset" + axis),
+                                       manual_delta=False, axis=axis))
 
     def _schedule_parts_refresh(self, *, reset_view: bool = False) -> None:
         self.part_refresh_pending_reset = self.part_refresh_pending_reset or reset_view
@@ -1019,6 +1037,13 @@ class PartsWorkflowMixin:
     def _preview_base_part_ids(self) -> list[str]:
         if self.context is None:
             return []
+        if inactive_preview_selected(self):
+            snapshot = self.part_table_snapshot if self.part_table_snapshot_key == self._part_table_snapshot_key() else None
+            if isinstance(snapshot, dict) and snapshot.get("inactive"):
+                return list(snapshot["label_universe"])
+            scene = getattr(getattr(self, "viewer", None), "scene", None)
+            payload = getattr(scene, "texture_payload", None)
+            return list(payload.get("inactive_meshes", ())) if isinstance(payload, dict) else []
         seen: set[str] = set()
         out: list[str] = []
         for row_id in (self.resolved_part_ids or self.current_part_ids):
@@ -1107,6 +1132,8 @@ class PartsWorkflowMixin:
         affected by the viewer Visible/Solo toggles (those only filter what is
         drawn). Ground truth is the built scene's mesh groups (keyed by object
         id, already excluding inactive/geometry-less rows for this config)."""
+        if inactive_preview_selected(self):
+            return set()
         scene = getattr(self.viewer, "scene", None) if self.viewer is not None else None
         groups = getattr(scene, "groups", None)
         if groups:
@@ -1136,6 +1163,8 @@ class PartsWorkflowMixin:
         Active meshes are never in this list, so normal trim preview behaviour
         is unchanged.
         """
+        if inactive_preview_selected(self):
+            return []
         if self.context is None or not hasattr(self, "part_tree"):
             return []
         config = self._mesh_scene_config()

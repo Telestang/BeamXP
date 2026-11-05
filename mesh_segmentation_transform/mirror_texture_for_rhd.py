@@ -526,6 +526,9 @@ class RhdTextureConfig:
     enable_decoded_texture_cache: bool = True
     # 2026-10-29: Share completed symmetry and correction work with live preview.
     enable_correction_work_cache: bool = True
+    # 2026-11-02: Active props supply (mesh, centre, axis, radius, scene rows).
+    # Append for positional capture compatibility; empty keeps fascia-only work.
+    steering_columns: tuple = ()
 
     def __setstate__(self, state) -> None:
         # 2026-10-26: Captures made before evidence caching lack its flag.
@@ -2140,6 +2143,21 @@ def sweep_part(
     if cache is not None and part.key in cache:
         return cache[part.key]
     from mesh_segmentation_transform.correction_work_cache import sweep_record
+
+    references = tuple((centre, axis, radius, active) for mesh, centre, axis, radius, active in config.steering_columns
+                       if mesh in (part.key, part.node_id, part.node_name))
+    if references:
+        from mesh_segmentation_transform.steering_columns import augment_sweep
+
+        persistent, identity, result = sweep_record(loaded, part, config)
+        if result is None:
+            base = sweep_part(loaded, part, replace(config, steering_columns=()))
+            result = augment_sweep(loaded, base, references, config)
+            if persistent is not None:
+                persistent.store(identity, result)
+        if cache is not None:
+            cache[part.key] = result
+        return result
 
     persistent, identity, result = sweep_record(loaded, part, config)
     if result is not None:

@@ -127,20 +127,17 @@ class WorkerHandlersMixin:
         self._refresh_all()
 
     def _show_structure_concerns(self, summary: dict[str, object]) -> None:
-        """2026-10-25: After a build with JBeam structure fixes, say what needs a look.
-
-        Only the concerns -- visual-only fallbacks and corrections accepted
-        through the wider symmetry tolerance -- with the full list in a text
-        file the button opens.
-        """
+        """2026-11-04: Open the grouped build review, with text as a fallback."""
         from beamxp.jbeam_structure_report import structure_summary_text
-        path = Path(str(summary.get("path") or ""))
+        path = Path(str(summary.get("htmlPath") or summary.get("path") or ""))
+        if not path.is_file():
+            path = Path(str(summary.get("path") or ""))
         dialog = tk.Toplevel(self)
-        dialog.title("JBeam structure fixes")
+        dialog.title("Build review")
         dialog.transient(self)
         dialog.resizable(False, False)
         text = structure_summary_text(summary)
-        ttk.Label(dialog, text=text, justify="left").grid(row=0, column=0, columnspan=2, sticky="w", padx=12, pady=(12, 8))
+        ttk.Label(dialog, text=text, justify="left", wraplength=560).grid(row=0, column=0, columnspan=2, sticky="w", padx=12, pady=(12, 8))
 
         def open_report() -> None:
             try:

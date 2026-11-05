@@ -6,9 +6,9 @@ available at it, and a mesh leaves the ladder as soon as one claims it.
 1.  Handed pairs. A mesh in the wing-mirror assembly or the front door card
     that has an opposite-side twin converts by swapping the two meshes, and
     earns an Equivalent Parts row alongside so the slot selection follows.
-2.  Front seats. They convert by slot occupancy alone -- the opposite seat
-    already fits -- so they earn the Equivalent Parts row and no mesh
-    transform at all.
+2.  Front seats. Ordinary seats use slot occupancy. 2026-11-03: seats with
+    an occupant slot and suspension rails use a complete Swap Mesh pair,
+    carrying their physical mechanisms into the opposite side's slots.
 3.  Driver-bound props. A prop wired to a driver electrics channel is part of
     the driver's station and moves with it -- unless it is a column stalk
     whose opposite number is not modelled, in which case the missing one is
@@ -497,10 +497,13 @@ def build_mode_recommendations(
             if family == "door" and primary_card_surface(context, evidence, first, handed) else "",
         })
 
-    # 2. Front seats: the opposite seat already fits the slot, so the swap is
-    #    an Equivalent Parts row and the meshes themselves stay untouched.
+    # 2026-11-03: A suspended occupant-bearing seat needs its whole mechanism
+    # carried by Swap Mesh. Ordinary seats retain slot-occupancy pairing.
+    from beamxp.seat_swaps import meshes, seat_documents, suspension_pair
+    seats = seat_documents(core, context, evidence.selected_part_ids)
+    seat_meshes = {mesh for document in seats.values() for mesh in meshes(document)}
     for object_id in available:
-        if object_id in claimed or not _is_seat_mesh_id(object_id):
+        if object_id in claimed or (object_id not in seat_meshes and not _is_seat_mesh_id(object_id)):
             continue
         if is_rear_side_slot(evidence.slots(object_id), context.vehicle_id):
             continue
@@ -523,14 +526,15 @@ def build_mode_recommendations(
             and side * (center_b[0] - center_x) > side * (center_a[0] - center_x)
         ):
             first, second = twin_id, object_id
+        suspended = suspension_pair(seats, first, second)
         recommendations.append({
-            "kind": "equivalent",
+            "kind": "pair" if suspended else "equivalent",
             "object_id": first,
             "source_id": second,
-            "mode": core.MODE_SKIP,
-            "reason": "front seat pair; swaps by slot occupancy",
+            "mode": core.MODE_MIRROR_STRUCTURAL if suspended else core.MODE_SKIP,
+            "reason": "seat assembly; swap meshes and suspension together" if suspended else "front seat pair; swaps by slot occupancy",
             "confidence": "high",
-            "equivalent": True,
+            "equivalent": not suspended,
             "pair_kind": "seat",
         })
 

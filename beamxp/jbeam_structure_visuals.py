@@ -234,7 +234,8 @@ def _resolved_rows(core, table, inherited_options, variables):
         yield (name, occurrence), header, values, resolved
 
 
-def preserve_structure_visuals(core, body, before_positions, after_positions, inherited_options=(), variables=None, source_body=None):
+def preserve_structure_visuals(core, body, before_positions, after_positions, inherited_options=(), variables=None,
+                               source_body=None, frame_mappings=()):
     from beamxp.jbeam_structures import _node_links
 
     changed_nodes = {name for name, point in after_positions.items() if before_positions.get(name) != point}
@@ -254,7 +255,14 @@ def preserve_structure_visuals(core, body, before_positions, after_positions, in
                 target = resolved
                 source = source_rows.get(identity)
                 if source is not None and set(_frame_ids(source)) & changed_nodes:
-                    if not _frame_transform_supported(source, before_positions, after_positions):
+                    source_ids = _frame_ids(source)
+                    mappings = {tuple(item["targetNodes"]) for item in frame_mappings
+                                if item["section"] == section and tuple(item["sourceNodes"]) == source_ids}
+                    if len(mappings) > 1:
+                        raise ValueError("Conflicting physical trigger mappings")
+                    target_ids = next(iter(mappings), source_ids)
+                    mapped_after = {**after_positions, **{n: after_positions[t] for n, t in zip(source_ids, target_ids)}}
+                    if not _frame_transform_supported(source, before_positions, mapped_after):
                         raise ValueError("Original trigger frame is only partially transformed")
                     # 2026-10-21: Visual-only conversion may have borrowed a
                     # far-side frame or twins. Reattach to the physical source
@@ -262,7 +270,7 @@ def preserve_structure_visuals(core, body, before_positions, after_positions, in
                     target = {**resolved}
                     for key in resolved:
                         if ":" in key and key.split(":", 1)[0] in {"idRef", "idX", "idY"}:
-                            target[key] = dict(zip(("idRef", "idX", "idY"), _frame_ids(source)))[key.split(":", 1)[0]]
+                            target[key] = dict(zip(("idRef", "idX", "idY"), target_ids))[key.split(":", 1)[0]]
                 if not refs & changed_nodes and target is resolved:
                     continue
                 if section == "mirrors":

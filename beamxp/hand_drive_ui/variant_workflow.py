@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+from .prop_origin_preview import (
+    preview_identity,
+    repaired_entries,
+    repaired_meshes,
+    scene_entry,
+)
 from .shared import *
 
 
@@ -164,6 +170,8 @@ class VariantWorkflowMixin:
 
         def add_choice(config_name: str, output_name: str) -> None:
             label = self._preview_config_label(config_name)
+            if label == INACTIVE_LABEL:
+                label += " (config)"
             suffix = 2
             base = label
             while label in choices and choices.get(label) != config_name:
@@ -200,9 +208,12 @@ class VariantWorkflowMixin:
             return
         current = self.preview_output_var.get()
         choices, outputs = self._output_config_sources_for_ui()
+        # 2026-11-03: A browse view, not a generated configuration/output.
+        values = sorted(choices)
+        choices[INACTIVE_LABEL] = ""
+        values.append(INACTIVE_LABEL)
         self.preview_output_to_config = choices
         self.preview_output_to_output = outputs
-        values = sorted(choices)
         self.preview_output_combo.configure(values=values)
         if current in choices:
             selected = current
@@ -248,6 +259,8 @@ class VariantWorkflowMixin:
             return ""
         entry = cache.get(key)
         if isinstance(entry, dict):
+            if entry.get("view") == "inactive" and INACTIVE_LABEL in choices:
+                return INACTIVE_LABEL
             output = str(entry.get("output") or "")
             if output in choices:
                 return output
@@ -272,6 +285,13 @@ class VariantWorkflowMixin:
         if key is None:
             return
         display_label = (label if label is not None else self.preview_output_var.get()).strip()
+        if display_label == INACTIVE_LABEL:
+            cache = self.settings.setdefault("previewOutputByVehicle", {})
+            if not isinstance(cache, dict):
+                cache = self.settings["previewOutputByVehicle"] = {}
+            cache[key] = {"view": "inactive"}
+            core.save_app_settings(self.settings)
+            return
         config = self.preview_output_to_config.get(display_label)
         output = self.preview_output_to_output.get(display_label)
         if not display_label or not output or not config:
@@ -347,18 +367,24 @@ class VariantWorkflowMixin:
             and label in self.preview_output_to_config
             and label != (self.preview_output_hover or self.preview_output_var.get())
         ):
+            was_inactive = inactive_preview_selected(self)
             self.preview_output_hover = label
             self._schedule_mesh_scene(immediate=True)
+            if was_inactive != inactive_preview_selected(self):
+                self._refresh_parts()
         self._preview_hover_after = self.after(90, self._preview_hover_poll)
 
     def _end_preview_hover_watch(self) -> None:
         if self.preview_output_hover is None:
             return
+        was_inactive = inactive_preview_selected(self)
         self.preview_output_hover = None
         # Confirming fires <<ComboboxSelected>> with the same trim already
         # loaded (snapshot-guarded no-op); after a cancel this restores the
         # preview of the actual selection.
         self._schedule_mesh_scene(immediate=True)
+        if was_inactive != inactive_preview_selected(self):
+            self._refresh_parts()
 
     def _variant_detection_signature(self) -> tuple[str, ...]:
         return core.variant_hand_detection_signature(self.conversion)
@@ -447,6 +473,24 @@ class VariantWorkflowMixin:
         trim on screen, so it is the same number the viewer draws."""
         if self.context is None:
             return ((0.0, 0.0, 0.0), False)
+        mesh_id = self._part_row_mesh_id(object_id) if hasattr(self, "_part_row_mesh_id") else object_id
+        # 2026-11-04: A repaired prop's displayed surface can differ from the
+        # resolver's stored pivot. Keep this UI-only lookup on the live view.
+        if mesh_id in repaired_meshes(core, self.context, getattr(self, "conversion", {})):
+            viewer = getattr(self, "viewer", None)
+            scene = getattr(viewer, "scene", None)
+            if scene is not None:
+                side_ref = self._part_row_side_ref(object_id) if hasattr(self, "_part_row_side_ref") else object_id
+                names = next(([name] for name in (side_ref, object_id) if name in scene.groups), [])
+                if not names:
+                    names = [name for name, row in scene.pick_to_row.items() if row == object_id]
+                if not names:
+                    names = [mesh_id]
+                entry = scene_entry(scene, names, stock=bool(viewer.show_stock))
+            else:
+                entry = self.box_preview_by_id.get(mesh_id)
+            if entry and entry.get("center") is not None:
+                return tuple(entry["center"]), mesh_id in self.context.variant_dependent_meshes
         row_positions = getattr(self, "part_row_positions", {})
         if object_id in row_positions:
             position, varies = row_positions[object_id]
@@ -485,23 +529,29 @@ class VariantWorkflowMixin:
             self._box_preview_config = None
             return
         config = self._mesh_scene_config()
-        if not force and config == self._box_preview_config and self.box_preview_by_id:
+        key = preview_identity(core, self.context, getattr(self, "conversion", {}), config)
+        if not force and key == getattr(self, "_box_preview_key", None) and self.box_preview_by_id:
             return
         # 2026-10-27: The scene worker supplies these entries after a Config
         # change; resolving them here blocks Tk before progress can be drawn.
         if self.viewer_supports_scene and getattr(self, "_preview_geometry_pending", False):
             return
         self._box_preview_config = config
+        self._box_preview_key = key
         self.box_preview_by_id.clear()
         if config is None or config not in self.context.variants:
             self.box_preview_by_id.update(self.context.preview_by_id)
             return
         try:
-            self.box_preview_by_id.update(
-                core.preview_entries_for_config(self.context, config)
-            )
+            entries = core.preview_entries_for_config(self.context, config)
+            if not self.viewer_supports_scene:
+                entries = self._origin_repaired_preview_entries(entries, config)
+            self.box_preview_by_id.update(entries)
         except Exception:
             self.box_preview_by_id.update(self.context.preview_by_id)
+
+    def _origin_repaired_preview_entries(self, entries, config):
+        return repaired_entries(core, self.context, self.conversion, config, entries)
 
     def _variant_position_note(self, object_id: str) -> str:
         """Where else this part's geometry sits, for the marked (*) rows.

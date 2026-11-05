@@ -19,10 +19,11 @@ def _signature(node):
                  ("nodeWeight", "nodeMaterial", "collision", "selfCollision", "fixed"))
 
 
-def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equivalent_owners=None, moving_anchors=None):
+def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equivalent_owners=None, moving_anchors=None,
+                       *, equivalent_mounts=None, extra_refs=()):
     moving_anchors = moving_anchors or {}
     physical = [row for row in rows if row.section in PHYSICAL_SECTIONS and names.intersection(row.refs)]
-    external = set().union(*(set(row.refs) for row in physical)) - names
+    external = (set().union(*(set(row.refs) for row in physical)) | set(extra_refs)) - names
     if not external:
         return None, "No fixed attachment evidence.", {}
     if any(name not in nodes for name in external):
@@ -37,7 +38,8 @@ def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equival
     def exact(source, placement):
         expected = _point(placement, nodes[source].position)
         matches = [name for name, node in nodes.items() if name not in occupied
-                   and _signature(node) == _signature(nodes[source])
+                   and (_signature(node) == _signature(nodes[source])
+                        or equivalent_mounts is not None and equivalent_mounts(source, name, placement))
                    and math.dist(expected, node.position) <= EXACT_TOLERANCE]
         same_owner = [name for name in matches if nodes[name].part == nodes[source].part]
         if same_owner:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .build_and_preview import BuildAndPreviewMixin
+from .exhaust_workflow import ExhaustWorkflowMixin
 from .folder_setup import FolderSetupMixin
 from .layout import LayoutMixin
 from .part_editing import PartEditingMixin
@@ -21,6 +22,7 @@ from .worker_handlers import WorkerHandlersMixin
 class HandDriveToolApp(
     WindowingMixin,
     LayoutMixin,
+    ExhaustWorkflowMixin,
     VehicleBrowserMixin,
     FolderSetupMixin,
     VehicleWorkflowMixin,
@@ -141,6 +143,9 @@ class HandDriveToolApp(
         self.texture_quality_var = tk.StringVar(value="")
         self.rear_window_sticker_var = tk.BooleanVar(value=False)
         self.fix_jbeam_structures_var = tk.BooleanVar(value=False)
+        self.exhaust_enabled_var = tk.BooleanVar(value=False)
+        self.exhaust_mesh_var = tk.StringVar(value="")
+        self.exhaust_status_var = tk.StringVar(value="")
         self.structure_tolerance_var = tk.StringVar(value="0")
         self.texture_quality_to_tier: dict[str, str] = {}
         self.preview_output_var = tk.StringVar(value="")

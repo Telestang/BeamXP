@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -203,8 +204,11 @@ class GroupResolutionTests(unittest.TestCase):
             ),
             patch.object(rhd, "_run_texture_correction_task", side_effect=correct),
         ):
+            # 2026-11-05: Exercise the shared-evidence prepass without a cache hit;
+            # the group entry point requires the worker's configuration.
+            context = {"config": replace(rhd.DEFAULT_RHD_CONFIG, enable_correction_work_cache=False)}
             outcomes = rhd._run_texture_correction_task_group(
-                (source, correction_only), Path("."), {}
+                (source, correction_only), Path("."), context
             )
 
         self.assertEqual(evidence_members, ["colour.dds"])

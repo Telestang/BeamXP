@@ -395,6 +395,7 @@ class BuildAndPreviewMixin:
                 {
                     "config": config,
                     "output": self._selected_preview_output_name(),
+                    "inactive": inactive_preview_selected(self),
                     "conversion": conversion,
                     "plate_revision": getattr(self, "_plate_preview_revision", 0),
                     # Selected-but-inactive parts are injected into the scene, so
@@ -431,6 +432,8 @@ class BuildAndPreviewMixin:
         if not self._ensure_trigger_data():
             return
         if self.mesh_scene_running:
+            if cancelled := getattr(self, "_mesh_scene_cancel", None):
+                cancelled.set()
             self.mesh_scene_pending = True
             return
         if self.mesh_scene_after is not None:
@@ -469,12 +472,15 @@ class BuildAndPreviewMixin:
         settings = conversion_copy.get("variants", {}).get(config, {})
         if isinstance(settings, dict):
             core.set_variant_build_mode(settings, core.BUILD_CONVERTED)
-        self.viewer.set_message(f"building preview: {config}...")
+        inactive = inactive_preview_selected(self)
+        self.viewer.set_message("building preview: Inactive..." if inactive else f"building preview: {config}...")
         self.mesh_scene_running = True
         extra_meshes = tuple(self._selected_extra_preview_ids())
         # 2026-09-15: The readiness gate above guarantees attribution was
         # prepared by the worker; this only overlays current manual choices.
         trigger_actions = self._trigger_actions()
+        from threading import Event
+        self._mesh_scene_cancel = Event()
         future = self.part_resolver.submit(
             self._mesh_scene_worker,
             context,
@@ -483,6 +489,8 @@ class BuildAndPreviewMixin:
             extra_meshes,
             trigger_actions,
             lambda fraction: self.worker_queue.put(("mesh_scene_progress", (seq, snapshot, fraction))),
+            self._mesh_scene_cancel,
+            inactive,
         )
         future.add_done_callback(
             lambda completed, current_seq=seq, current_snapshot=snapshot: self.worker_queue.put(
@@ -498,17 +506,30 @@ class BuildAndPreviewMixin:
         extra_meshes: tuple[str, ...] = (),
         trigger_actions: dict[tuple, str] | None = None,
         progress=None,
+        cancelled=None,
+        inactive: bool = False,
     ):
+        def check():
+            if cancelled is not None and cancelled.is_set():
+                from concurrent.futures import CancelledError
+                raise CancelledError()
+        check()
         if progress:
             progress(.02)
-        payload = core.full_vehicle_preview_payload(
-            context,
-            conversion,
-            config_name,
-            context.project_dir / "blender_preview",
-            extra_meshes=extra_meshes,
-            trigger_actions=trigger_actions,
-        )
+        if inactive:
+            from beamxp.inactive_parts import preview_payload
+            payload = preview_payload(core, context, conversion, config_name, context.project_dir / "blender_preview", check)
+        else:
+            payload = core.full_vehicle_preview_payload(
+                context,
+                conversion,
+                config_name,
+                context.project_dir / "blender_preview",
+                extra_meshes=extra_meshes,
+                trigger_actions=trigger_actions,
+                cancel_check=check,
+            )
+        check()
         cache_dir = context.project_dir / "blender_preview" / "dae_cache" / "mesh_cache"
         if progress:
             progress(.10)
@@ -520,6 +541,10 @@ class BuildAndPreviewMixin:
             scene.preview_entries = core.preview_entries_for_config(context, config_name)
         except Exception:
             scene.preview_entries = dict(context.preview_by_id)
+        from .prop_origin_preview import repaired_entries, repaired_meshes
+        scene.preview_entries = repaired_entries(
+            core, context, conversion, config_name, scene.preview_entries, scene=scene,
+        )
         from beamxp.texture_preparation import sources_from_payload
 
         modes = {str(instance["mesh"]): str(instance.get("mode") or "skip")
@@ -531,6 +556,7 @@ class BuildAndPreviewMixin:
         from beamxp.preview_reuse import reuse_textured_scene
 
         scene = reuse_textured_scene(context, scene)
+        scene.origin_repaired_meshes = repaired_meshes(core, context, conversion)
         if progress:
             progress(.15)
         return scene
@@ -569,7 +595,18 @@ class BuildAndPreviewMixin:
                 self.box_preview_by_id.clear()
                 self.box_preview_by_id.update(scene.preview_entries)
                 self._box_preview_config = scene.preview_config_name
+                from .prop_origin_preview import preview_identity
+                self._box_preview_key = preview_identity(core, self.context, self.conversion, scene.preview_config_name)
             self.viewer.show_scene(scene, reset_view=False, apply_filters=False)
+            # 2026-11-04: Changing layout switches vertex buffers immediately;
+            # the selected repaired prop's detail position must follow it.
+            stock_var = getattr(self.viewer, "stock_var", None)
+            origin_meshes = getattr(scene, "origin_repaired_meshes", set())
+            if origin_meshes and stock_var is not None and not getattr(self.viewer, "_origin_detail_trace", None):
+                self.viewer._origin_detail_trace = stock_var.trace_add(
+                    "write", lambda *_args: self.after_idle(self._update_detail),
+                )
+            self._exhaust_scene_ready(scene)
             self.mesh_scene_reset_pending = False
             # Replacement-source children can render as meshes that belong to the
             # replacement part rather than the original child row. Once the GPU
@@ -577,6 +614,8 @@ class BuildAndPreviewMixin:
             # cells. A full parts-table rebuild here blocks Tk for large cars.
             self._refresh_preview_dependent_part_cells()
             self._refresh_viewer(reset=reset_view)
+            if origin_meshes:
+                self._update_detail()
             if schedule := getattr(self, "_schedule_texture_preparation", None):
                 schedule(scene)
             self._schedule_pending_mesh_scene()

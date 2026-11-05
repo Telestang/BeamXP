@@ -31,7 +31,11 @@ MAP_SPECS = (
 
 def stages(material):
     values = [s for s in material.get("Stages") or [material] if isinstance(s, dict)]
-    return values[:min(4, max(1, int(material.get("activeLayers") or len(values))))]
+    # 2026-11-01: materialEditor.lua/computeTotalTextureSize defaults PBR to
+    # one active layer; legacy materials use up to four. Spare saved stages
+    # are not active PBR layers (Hopper's engine retains roughness in stage 1).
+    default = 1 if float(material.get("version") or 0) >= 1.5 else len(values)
+    return values[:min(4, max(1, int(material.get("activeLayers") or default)))]
 
 
 def references(material):

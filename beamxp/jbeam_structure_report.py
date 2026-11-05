@@ -11,9 +11,15 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from datetime import UTC, datetime
 from pathlib import Path
 
+from beamxp.build_report import (
+    build_context,
+    format_structure_html,
+    format_structure_text,
+    review_status,
+    structure_findings,
+)
 from beamxp.core.constants import (
     MODE_MIRROR,
     MODE_MIRROR_POSITION,
@@ -21,7 +27,6 @@ from beamxp.core.constants import (
     MODE_REPLACE_SOURCE,
     MODE_TRANSLATE,
 )
-from beamxp.jbeam_structure_bindings import EXACT_MIRROR_TOLERANCE
 
 # 2026-10-25: "separate" parts are converted by an authored swap, Equivalent
 # Parts or a slot move rather than by this pass; they are not a concern here.
@@ -68,7 +73,13 @@ def structure_concerns(report: dict) -> dict[str, list[dict]]:
                 if any(d.get("status") == "prop-visual" for d in decisions):
                     props[mesh].add(config)
                     continue
-                key = (MODE_LABELS.get(modes.get(mesh), OTHER_LABEL), mesh, decisions[0].get("reason", ""))
+                reason = decisions[0].get("reason", "")
+                # 2026-11-02: Keep the original refusal and expose the more
+                # specific consumer found by the connected-assembly attempt.
+                attempt = next((d["assemblyAttempt"] for d in decisions if d.get("assemblyAttempt")), None)
+                if attempt:
+                    reason += f" Connected assembly: {attempt}"
+                key = (MODE_LABELS.get(modes.get(mesh), OTHER_LABEL), mesh, reason)
                 visual[key].add(config)
                 miss = decisions[0].get("mirrorMiss")
                 if miss is not None:
@@ -138,99 +149,12 @@ def _visual_order(transform: str, mesh: str, reason: str) -> tuple:
     return labels.index(transform) if transform in labels else len(labels), reason, mesh
 
 
-def _trims(configs: list[str], total: int) -> str:
-    return f"all {total} trims" if len(configs) == total else f"{len(configs)}/{total} trims: " + ", ".join(configs)
-
-
 def format_structure_concerns(concerns: dict, *, vehicle: str, tolerance_mm: float, trim_count: int) -> str:
-    lines = [
-        f"BeamXP JBeam structure fixes - concerns for {vehicle}",
-        f"Written {datetime.now(UTC).astimezone().strftime('%Y-%m-%d %H:%M')}",
-        f"Symmetry tolerance: {tolerance_mm:g} mm (exact mirror threshold {EXACT_MIRROR_TOLERANCE * 1000:g} mm)",
-        "",
-    ]
-    visual, tolerant = concerns["visualOnly"], concerns["toleranceUsed"]
-    remounted = concerns.get("remounted", [])
-    props = concerns.get("propsPreserved", [])
-    errors = concerns.get("graphErrors", [])
-    if errors:
-        lines += [f"JBeam graph errors ({len(errors)}):"]
-        for error in errors:
-            lines.append(f"  Parts: {', '.join(error['parts'])}  ({_trims(error['configs'], trim_count)})")
-            if error.get("missingNodes"):
-                lines.append("    Missing resolved nodes: " + ", ".join(error["missingNodes"]))
-        lines.append("")
-    if not visual and not tolerant and not remounted and not errors:
-        lines.append("No concerns: physical corrections passed exact checks; verified animated props retain their reference frames.")
-    if visual:
-        lines.append(f"Fell back to visual only ({len({entry['mesh'] for entry in visual})}):")
-        transform = reason = None
-        for entry in visual:
-            if entry["transform"] != transform:
-                transform, reason = entry["transform"], None
-                count = len({other["mesh"] for other in visual if other["transform"] == transform})
-                lines += ["", f"  {transform} ({count}):"]
-            if entry["reason"] != reason:
-                reason = entry["reason"]
-                lines += ["", f"    {reason}"]
-            miss = f"  closest mirror {entry['mirrorMiss'] * 1000:.1f} mm off" if "mirrorMiss" in entry else ""
-            lines.append(f"      {entry['mesh']}  ({_trims(entry['configs'], trim_count)}){miss}")
-            detail = next((d for d in concerns.get("supportDetails", [])
-                           if (d["mesh"], d["transform"], d["reason"]) ==
-                           (entry["mesh"], entry["transform"], entry["reason"])), None)
-            if detail:
-                lines.append(f"          nearest-node support distance changes by up to {detail['maxDistanceChange'] * 1000:.1f} mm; "
-                             f"allowed {detail['tolerance'] * 1000:g} mm ({detail['vertices']} vertices checked)")
-                if "surfaceOffset" in detail:
-                    lines.append(f"          verified symmetric surface correspondence; placement differs from its reflection by "
-                                 f"{detail['surfaceOffset'] * 1000:.3f} mm")
-        lines.append("")
-    if tolerant:
-        lines.append(f"Symmetry tolerance findings ({len(tolerant)}):")
-        for entry in tolerant:
-            if "supportChange" in entry:
-                placement = (f"rebound from {', '.join(entry['groups'])} to {', '.join(entry['targetGroups'])}"
-                             if entry["status"] == "rebound" else f"{entry['status']} on {', '.join(entry['groups'])}")
-                lines.append(f"  {entry['mesh']}  {placement}  ({_trims(entry['configs'], trim_count)})")
-                lines.append(f"      vertices sit up to {entry['supportChange'] * 1000:.1f} mm nearer or further "
-                             "from their nearest node than before")
-                continue
-            worst = max(entry["deviations"].values())
-            lines.append(f"  {entry['mesh']}  {entry['status']} on {', '.join(entry['groups'])}"
-                         f"  max {worst * 1000:.1f} mm  ({_trims(entry['configs'], trim_count)})")
-            lines += [f"      {node}: {error * 1000:.1f} mm from its mirror image"
-                      for node, error in sorted(entry["deviations"].items(), key=lambda item: -item[1])]
-            local = entry.get("localSupport")
-            if local:
-                lines.append(f"      worst local nearest-node distance change: {local['maxDistanceChange'] * 1000:.3f} mm "
-                             f"({local['vertices']} vertices checked); complete-group asymmetry remains recorded")
-        lines.append("")
-    if remounted:
-        lines.append(f"Adjusted mounting geometry ({len(remounted)}):")
-        for entry in remounted:
-            lines.append(f"  {len(entry['meshes'])} mesh(es)  ({_trims(entry['configs'], trim_count)}):")
-            lines.append("      " + ", ".join(entry["meshes"]))
-            lines += [f"      {pair}: {error * 1000:.1f} mm from its mirror image"
-                      for pair, error in sorted(entry["anchors"].items(), key=lambda item: -item[1])]
-            if not entry["anchors"] and entry.get("anchorCount"):
-                lines.append(f"      all {entry['anchorCount']} matched anchors are exact; the change is in mounting-beam geometry")
-            if entry["beamRatios"]:
-                lines.append(f"      {len(entry['beamRatios'])} mount beam(s) re-lengthened to "
-                             f"{min(entry['beamRatios']):.3f}-{max(entry['beamRatios']):.3f} of their rest length")
-            if entry.get('passiveRemountImprovement'):
-                lines.append(f"      {entry['passiveRemountImprovement']['changedBeams']} passive beam(s) use individual supports; "
-                             "length, linear spring and damping estimates improved (not an in-game physics test)")
-        lines.append("")
-    if props:
-        lines.append(f"Animated props retained on verified reference frames ({len(props)}):")
-        lines.extend(f"  {entry['mesh']}  ({_trims(entry['configs'], trim_count)})" for entry in props)
-        lines.append("  Visual placement and animation are preserved; no independent physical structure was claimed.")
-        lines.append("")
-    return "\n".join(lines) + "\n"
+    return format_structure_text(concerns, vehicle=vehicle, tolerance_mm=tolerance_mm, trim_count=trim_count)
 
 
 def write_structure_concerns(report_path: Path, project_dir: Path, *, vehicle: str, tolerance_mm: float) -> dict:
-    """Write the concerns text next to the project; return the build summary."""
+    """2026-11-04: Write the text and interactive review; return the dialog summary."""
     report = json.loads(report_path.read_text(encoding="utf-8"))
     concerns = structure_concerns(report)
     trim_count = len(report.get("configs") or {})
@@ -238,7 +162,15 @@ def write_structure_concerns(report_path: Path, project_dir: Path, *, vehicle: s
     project_dir.mkdir(parents=True, exist_ok=True)
     path.write_text(format_structure_concerns(concerns, vehicle=vehicle, tolerance_mm=tolerance_mm,
                                               trim_count=trim_count), encoding="utf-8")
-    return {"path": str(path), "visualOnly": len({entry['mesh'] for entry in concerns["visualOnly"]}),
+    html_path = project_dir / "build_review.html"
+    context = build_context(report_path.resolve(), project_dir.resolve(), set(report.get("configs") or {}))
+    html_path.write_text(format_structure_html(
+        concerns, vehicle=vehicle, tolerance_mm=tolerance_mm, trim_count=trim_count,
+        context=context, report_path=report_path, text_path=path), encoding="utf-8")
+    return {"path": str(path), "htmlPath": str(html_path),
+            "status": review_status(concerns, trim_count, context),
+            "findingGroups": sum(f["level"] != "info" for f in structure_findings(concerns)),
+            "visualOnly": len({entry['mesh'] for entry in concerns["visualOnly"]}),
             "graphErrors": len(concerns.get("graphErrors", [])),
             "toleranceUsed": len(concerns["toleranceUsed"]), "remounted": len(concerns["remounted"]),
             "propsPreserved": len(concerns["propsPreserved"]),
@@ -246,17 +178,22 @@ def write_structure_concerns(report_path: Path, project_dir: Path, *, vehicle: s
 
 
 def structure_summary_text(summary):
-    """2026-10-29: Mount changes include beam lengths, even with exact anchors."""
-    visual, tolerant, remounted = (int(summary.get(key) or 0) for key in ("visualOnly", "toleranceUsed", "remounted"))
-    props = int(summary.get("propsPreserved") or 0)
-    lines = [f"{visual} mesh(es) remain visual-only.",
-             f"{tolerant} correction(s) have symmetry tolerance findings.",
-             f"{remounted} correction(s) changed mounting geometry (anchors or beam lengths)."]
-    if props:
-        lines.append(f"{props} animated prop(s) retain verified reference frames.")
+    """2026-11-04: Explain outcomes before the counts, with errors first."""
+    visual = int(summary.get("visualOnly") or 0)
     errors = int(summary.get("graphErrors") or 0)
+    lines = [str(summary.get("status") or "Structure review")]
     if errors:
-        lines.append(f"{errors} JBeam graph error(s); see the affected parts and nodes in the report.")
-    if not (visual or tolerant or remounted or errors):
-        lines = ["No physical structure concerns.", *lines[3:]]
+        lines.append(f"{errors} JBeam graph error(s) need attention.")
+    if visual:
+        subject = "1 mesh was" if visual == 1 else f"{visual} meshes were"
+        lines.append(f"{subject} converted visually, but the physical correction could not be verified.")
+    if summary.get("remounted"):
+        lines.append("Some physical corrections changed attachment positions or mount-beam lengths.")
+    if summary.get("toleranceUsed"):
+        lines.append("Some accepted corrections have measured symmetry or support differences.")
+    props = int(summary.get("propsPreserved") or 0)
+    if props:
+        subject = "1 animated prop retains" if props == 1 else f"{props} animated props retain"
+        lines.append(f"{subject} verified reference frames.")
+    lines.append("Open the report for affected configs, explanations and checks to make in game.")
     return "\n".join(lines)

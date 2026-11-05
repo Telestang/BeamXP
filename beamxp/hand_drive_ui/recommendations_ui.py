@@ -206,7 +206,7 @@ class RecommendationsUIMixin:
             "part": "Mesh",
             "source": "Swap Source",
             "equivalent": "Equivalent Parts",
-            "offset": "Move X",
+            "offset": "ΔX",
             "current": "Current",
             "reason": "Reason",
         }
@@ -445,6 +445,9 @@ class RecommendationsUIMixin:
         textures = 0
         triggers = 0
         steering = 0
+        refused_origins = 0
+        from beamxp import prop_origin_repair
+        automatic_origins = prop_origin_repair.automatic_repairs(core, self.context) if getattr(self, "context", None) is not None else {}
         # 2026-09-09: Texture rows follow their transforms so a mesh changed
         # to Mirror in this pass is editable when its texture row is reached.
         for recommendation in selected_rows:
@@ -487,6 +490,15 @@ class RecommendationsUIMixin:
                 steering += 1
                 continue
 
+            # 2026-11-04: Recommendations must preserve an explicit origin
+            # repair; pairing it with another mesh is not a supported bake.
+            if mode not in {core.MODE_SKIP, core.MODE_TRANSLATE, core.MODE_MIRROR} and any(
+                self._get_part_setting(mesh, "propOriginRepair", False) or mesh in automatic_origins
+                for mesh in (object_id, source_id) if mesh
+            ):
+                refused_origins += 1
+                continue
+
             if recommendation.get("equivalent") and source_id:
                 core.set_side_pair(
                     self.conversion,
@@ -517,12 +529,20 @@ class RecommendationsUIMixin:
             parts_summary.append(f"{triggers} trigger box(es)")
         if steering:
             parts_summary.append("the steering reference")
-        return (
-            f"Applied {len(selected_rows)} recommendation(s) to "
+        summary = (
+            f"Applied {len(selected_rows) - refused_origins} recommendation(s) to "
             + ", ".join(parts_summary)
         )
+        if refused_origins:
+            summary += (
+                f"; skipped {refused_origins} recommendation(s): "
+                "the requested transform is unavailable for these meshes"
+            )
+        return summary
 
     def _apply_single_part_mode(self, object_id: str, mode: str) -> None:
+        if self._prop_origin_repair_blocks_mode(object_id, mode):
+            return
         settings = self._part_settings(object_id)
         if settings.get("mode") == core.MODE_MIRROR_STRUCTURAL:
             self._clear_structural_pair(object_id)
@@ -531,6 +551,8 @@ class RecommendationsUIMixin:
         settings["mirrorSource"] = None
 
     def _apply_structural_pair(self, object_id: str, source_id: str) -> None:
+        if self._prop_origin_repair_blocks_pair(object_id, source_id):
+            return
         self._clear_structural_pair(object_id)
         self._clear_structural_pair(source_id)
         settings = self._part_settings(object_id)

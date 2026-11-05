@@ -373,6 +373,11 @@ def gate_surgery_candidates(loaded, tasks, evidence, sweep_cache, config, log):
                     keep.add(candidate.candidate_id)
     for part_key, sweep in list(sweep_cache.items()):
         keep = accepted.get(part_key, set())
+        # 2026-11-02: A steering-guided column preserves control sockets and
+        # embedded stalk placement even without a printed label. It has passed
+        # host symmetry and assembly clearance; fasciae still require glyphs.
+        keep = keep | {c.candidate_id for c in sweep.candidates
+                       if getattr(c, "qualification", "perimeter") == "steering_reference"}
         candidates = [c for c in sweep.candidates if c.candidate_id in keep]
         rigid_faces = {face for c in candidates for face in c.faces}
         sweep_cache[part_key] = replace(

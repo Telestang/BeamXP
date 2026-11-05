@@ -343,6 +343,7 @@ def compare(baseline, current):
         current_rows.setdefault(key, []).append(row)
     length_violations = []
     remounted = []
+    rephased = []
     superseded_constraints = 0
     for old in before["constraints"]:
         if removed.intersection(old["nodes"]):
@@ -366,6 +367,23 @@ def compare(baseline, current):
                 length_violations.append({"before": old, "after": new})
             else:
                 remounted.append(mount)
+        elif change and change.get("referenceArmReversed"):
+            # 2026-11-02: Independently check the exported moved lever and
+            # opposite stationary reference; cross-arm diagonals legitimately
+            # change while the live axis, lever lengths and relative angle do not.
+            p = [old_nodes[n] for n in old["nodes"]]
+            q = [new_nodes[n] for n in new["nodes"]]
+            delta = [q[1][i] - p[1][i] for i in range(3)]
+            axis = [p[2][i] - p[1][i] for i in range(3)]
+            reference = [p[3][i] - p[2][i] for i in range(3)]
+            valid = (old["section"] == "torsionHydros" and old["options"] == new["options"]
+                     and all(math.dist([p[j][i] + delta[i] for i in range(3)], q[j]) < 1e-8 for j in range(3))
+                     and math.dist([q[3][i] - q[2][i] for i in range(3)], [-v for v in reference]) < 1e-8
+                     and abs(sum(a*b for a, b in zip(axis, reference))) < 1e-10)
+            if not valid:
+                length_violations.append({"before": old, "after": new})
+            else:
+                rephased.append(change)
         elif old["section"] in {"triangles", "quads"}:
             # 2026-10-25: stage2.lua/processTriangles hands obj:setTriangle node
             # ids with aero, pressure and collision settings; a triangle has no
@@ -381,8 +399,18 @@ def compare(baseline, current):
             return False
         # 2026-10-21: The visual converter writes local offsets to six
         # decimals; changing frames can differ below one micrometre at rest.
-        return all(len(a) == len(b) and all(math.dist(p, q) <= 1e-6 for p, q in zip(a, b))
-                   for a, b in zip(old, new))
+        for a, b in zip(old, new):
+            if len(a) != len(b):
+                return False
+            # 2026-11-02: Signed trigger extents can permute corner labels
+            # after a frame change. Compare the complete corner multiset;
+            # each exported corner still needs its own matching source point.
+            remaining = list(b)
+            for p in a:
+                index = min(range(len(remaining)), key=lambda i: math.dist(p, remaining[i]))
+                if math.dist(p, remaining.pop(index)) > 1e-6:
+                    return False
+        return True
 
     changed_triggers = [key for key in before["triggers"].keys() | after["triggers"].keys()
                         if not same_trigger_shape(before["triggers"].get(key), after["triggers"].get(key))]
@@ -397,6 +425,7 @@ def compare(baseline, current):
         "constraintRowViolations": constraint_violations,
         "changedTriggerShapes": sorted(changed_triggers),
         "verifiedRemountedBeams": remounted,
+        "verifiedRephasedTorsionFrames": rephased,
         "supersededTriggerConstraints": superseded_constraints,
         "changedGeneratedFiles": sorted(key for key in baseline["files"].keys() | current["files"].keys()
                                         if baseline["files"].get(key) != current["files"].get(key)),

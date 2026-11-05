@@ -17,6 +17,7 @@ from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 from beamxp import hand_drive_core as core
+from beamxp.inactive_parts import INACTIVE_LABEL
 from beamxp.model_preview import ModelPreview
 from beamxp.plates import generator as plate_generator
 from beamxp.plates.editor import PlateEditorDialog
@@ -49,6 +50,14 @@ BLENDER_CANDIDATES = (
 )
 
 UI_STALL_LOG_MS = float(os.environ.get("BEAMXP_UI_STALL_LOG_MS", "100"))
+
+
+def inactive_preview_selected(app) -> bool:
+    """2026-11-03: The browse view follows dropdown hover as well as selection."""
+    hovered = getattr(app, "preview_output_hover", None)
+    variable = getattr(app, "preview_output_var", None)
+    label = hovered if isinstance(hovered, str) and hovered else variable.get() if variable is not None else ""
+    return isinstance(label, str) and label.strip() == INACTIVE_LABEL
 
 # Shown where the loaded zip's path goes, so the empty window says what to do
 # next rather than only what is missing. Both routes are named: the dropdown
@@ -189,7 +198,7 @@ def offset_label(value: object) -> str:
 OFFSET_MODES = frozenset({core.MODE_TRANSLATE}) | set(core.NUDGE_MODES)
 
 
-def offset_display(mode: str, value: object, *, manual_delta: bool) -> str:
+def offset_display(mode: str, value: object, *, manual_delta: bool, axis: str = "X") -> str:
     if mode not in OFFSET_MODES:
         return "N/A"
     explicit = offset_label(value)
@@ -198,7 +207,7 @@ def offset_display(mode: str, value: object, *, manual_delta: bool) -> str:
     # A reflection with nothing typed is exact, not inherited: there is no
     # shared delta behind it to fall back to, so say so rather than claiming
     # the global "Auto"/"Manual" that only a Move answers to.
-    if mode != core.MODE_TRANSLATE:
+    if axis != "X" or mode != core.MODE_TRANSLATE:
         return "None"
     return "Manual" if manual_delta else "Auto"
 
@@ -229,6 +238,7 @@ __all__ = [
     "BLENDER_CANDIDATES",
     "BLENDER_PREVIEW_SCRIPT",
     "BUILD_LABELS",
+    "INACTIVE_LABEL",
     "MODE_CYCLE_VALUES",
     "MODE_HOTKEYS",
     "MODE_VALUES_BY_LABEL",
@@ -249,6 +259,7 @@ __all__ = [
     "existing_initial_dir",
     "filedialog",
     "fmt_float",
+    "inactive_preview_selected",
     "json",
     "log_ui_timing",
     "log_worker_timing",

@@ -420,14 +420,14 @@ class LayoutMixin:
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(0, weight=1)
 
-        columns = ("trigger", "mode", "offset")
+        columns = ("trigger", "mode", "offset", "offsetY", "offsetZ")
         # extended, like the parts table: a shifter's boxes and the meshes they
         # label are one edit, so a Ctrl-click has to be able to gather them.
         self.trigger_tree = ttk.Treeview(
             frame, columns=columns, show="headings", height=8, selectmode="extended"
         )
-        headings = {"trigger": "Trigger", "mode": "Transform", "offset": "Move X"}
-        widths = {"trigger": 330, "mode": 130, "offset": 82}
+        headings = {"trigger": "Trigger", "mode": "Transform", "offset": "ΔX", "offsetY": "ΔY", "offsetZ": "ΔZ"}
+        widths = {"trigger": 330, "mode": 130, "offset": 82, "offsetY": 82, "offsetZ": 82}
         for col in columns:
             self.trigger_tree.heading(col, text=headings[col], anchor="w")
             self.trigger_tree.column(
@@ -501,7 +501,7 @@ class LayoutMixin:
 
         columns = (
             "visible", "solo", "active", "mode", "textureCorrection",
-            "source", "children", "offset", "steering",
+            "source", "children", "offset", "offsetY", "offsetZ", "steering",
         )
         self.part_tree = ttk.Treeview(frame, columns=columns, show=("tree", "headings"), selectmode="extended")
         self.part_tree.heading("#0", text="Mesh", anchor="w")
@@ -510,7 +510,9 @@ class LayoutMixin:
             "mode": "Transform",
             "source": "Source",
             "children": "Children",
-            "offset": "Move X",
+            "offset": "ΔX",
+            "offsetY": "ΔY",
+            "offsetZ": "ΔZ",
             "steering": "Steering Ref",
             "visible": "Visible",
             "solo": "Solo",
@@ -523,6 +525,8 @@ class LayoutMixin:
             "source": 170,
             "children": 76,
             "offset": 82,
+            "offsetY": 82,
+            "offsetZ": 82,
             "steering": 96,
             "visible": 70,
             "solo": 60,
@@ -685,6 +689,7 @@ class LayoutMixin:
             state="disabled",
         )
         self.fix_jbeam_structures_check.grid(row=0, column=2, sticky="w")
+        self._build_exhaust_controls(controls)
 
         buttons = ttk.Frame(parent)
         buttons.grid(row=2, column=0, sticky="ew", pady=(8, 0))

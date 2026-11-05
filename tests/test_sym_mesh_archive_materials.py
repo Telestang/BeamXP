@@ -17,6 +17,7 @@ from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (
     LoadedDae,
     VehicleArchive,
     _blend_archive_preview_texture,
+    _material_alias_groups_for_part,
     archive_texture_choices_for_part,
     extract_archive_member,
     resolve_archive_texture_member,
@@ -24,7 +25,59 @@ from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (
 )
 
 
+def _bound_surface_fixture(**kwargs) -> LoadedDae:
+    """2026-11-01: Give material-lookup fixtures surfaces using their slots."""
+    loaded = LoadedDae(**kwargs)
+    root = loaded.tree.getroot()
+    library = root.find('library_geometries')
+    if library is None:
+        library = ET.SubElement(root, 'library_geometries')
+    for instance in root.iter("instance_geometry"):
+        geometry_id = instance.get("url", "").lstrip("#")
+        geometry = library.find(f"geometry[@id='{geometry_id}']")
+        if geometry is None:
+            geometry = ET.SubElement(library, 'geometry', id=geometry_id)
+        loaded.geometries[geometry_id] = geometry
+        mesh = ET.SubElement(geometry, "mesh")
+        for binding in instance.iter("instance_material"):
+            triangles = ET.SubElement(mesh, "triangles", material=binding.get("symbol", ""), count="1")
+            ET.SubElement(triangles, "p").text = "0 1 2"
+    return loaded
+
+
 class SymMeshArchiveMaterialTests(unittest.TestCase):
+    def test_material_usage_is_scoped_to_each_geometry_instance(self) -> None:
+        tree = ET.ElementTree(ET.fromstring('''<COLLADA>
+          <library_materials>
+            <material id="a" name="lamp_switch"/><material id="b" name="panel"/>
+            <material id="unused" name="unrelated_colour"/>
+          </library_materials>
+          <library_visual_scenes><visual_scene><node id="part">
+            <instance_geometry url="#first"><bind_material><technique_common>
+              <instance_material symbol="shared" target="#a"/>
+              <instance_material symbol="other" target="#unused"/>
+            </technique_common></bind_material></instance_geometry>
+            <instance_geometry url="#second"><bind_material><technique_common>
+              <instance_material symbol="shared" target="#b"/>
+              <instance_material symbol="other" target="#b"/>
+              <instance_material symbol="empty" target="#unused"/>
+            </technique_common></bind_material></instance_geometry>
+          </node></visual_scene></library_visual_scenes>
+        </COLLADA>'''))
+        loaded = LoadedDae(path=Path('test.dae'), tree=tree, namespace='', unit_scale=1,
+                           parts=[], geometries={
+                               'first': ET.fromstring('<geometry><mesh><triangles material="shared" count="1"/></mesh></geometry>'),
+                               'second': ET.fromstring('<geometry><mesh><polylist material="shared" count="1"/>'
+                                                      '<polygons material="other" count="1"/>'
+                                                      '<triangles material="empty" count="0"/></mesh></geometry>'),
+                           })
+        part = DaePart(key='part', label='part', node_id='part', node_name='part', matrix=np.eye(4),
+                       instances=(GeometryInstance('first'), GeometryInstance('second')))
+        before = ET.tostring(tree.getroot())
+        self.assertEqual(_material_alias_groups_for_part(loaded, part),
+                         (('lamp_switch', 'a', 'shared'), ('panel', 'b', 'shared'), ('panel', 'b', 'other')))
+        self.assertEqual(before, ET.tostring(loaded.tree.getroot()))
+
     def test_runtime_only_material_aliases_are_indexed(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -214,7 +267,7 @@ class SymMeshArchiveMaterialTests(unittest.TestCase):
                     zipfile.ZipFile(source_zip).read("vehicles/mod/mod.dae")
                 )
             )
-            loaded = LoadedDae(
+            loaded = _bound_surface_fixture(
                 path=Path("vehicles/mod/mod.dae"),
                 tree=tree,
                 namespace="",
@@ -275,7 +328,7 @@ class SymMeshArchiveMaterialTests(unittest.TestCase):
                 </COLLADA>"""
             )
         )
-        loaded = LoadedDae(
+        loaded = _bound_surface_fixture(
             path=Path("vehicles/etk800/etk800.dae"),
             tree=tree,
             namespace="",
@@ -372,7 +425,7 @@ class SymMeshArchiveMaterialTests(unittest.TestCase):
                 </COLLADA>"""
             )
         )
-        loaded = LoadedDae(
+        loaded = _bound_surface_fixture(
             path=Path("vehicles/lc500/lc500.dae"),
             tree=tree,
             namespace="",
@@ -437,7 +490,7 @@ class SymMeshArchiveMaterialTests(unittest.TestCase):
                 </COLLADA>"""
             )
         )
-        loaded = LoadedDae(
+        loaded = _bound_surface_fixture(
             path=Path("vehicles/lc500/lc500.dae"),
             tree=tree,
             namespace="",
@@ -509,7 +562,7 @@ class SymMeshArchiveMaterialTests(unittest.TestCase):
                 </COLLADA>"""
             )
         )
-        loaded = LoadedDae(
+        loaded = _bound_surface_fixture(
             path=Path("vehicles/lc500/lc500.dae"),
             tree=tree,
             namespace="",
@@ -654,7 +707,7 @@ class SymMeshArchiveMaterialTests(unittest.TestCase):
                 </COLLADA>"""
             )
         )
-        loaded = LoadedDae(
+        loaded = _bound_surface_fixture(
             path=Path("vehicles/lc500/lc500.dae"),
             tree=tree,
             namespace="",
@@ -772,7 +825,7 @@ class SymMeshArchiveMaterialTests(unittest.TestCase):
                 </COLLADA>"""
             )
         )
-        loaded = LoadedDae(
+        loaded = _bound_surface_fixture(
             path=Path("vehicles/bolide/bolide.dae"),
             tree=tree,
             namespace="",
@@ -904,7 +957,7 @@ class OpacityFallbackChoiceTests(unittest.TestCase):
               </visual_scene></library_visual_scenes>
             </COLLADA>"""
         ))
-        loaded = LoadedDae(
+        loaded = _bound_surface_fixture(
             path=Path("vehicles/truck/truck.dae"), tree=tree, namespace="",
             unit_scale=1.0, parts=[], geometries={},
         )
@@ -950,6 +1003,14 @@ class OpacityFallbackChoiceTests(unittest.TestCase):
         loaded, part = self._part("truck_paint", "truck_chrome")
         choices = archive_texture_choices_for_part(self._archive(), loaded, part)
         self.assertEqual([choice.material_key for choice in choices], ["truck_paint"])
+
+    def test_unused_colour_slot_does_not_suppress_used_opacity_material(self) -> None:
+        loaded, part = self._part("truck_paint", "truck_chrome")
+        mesh = loaded.geometries['Mesh_1-mesh'].find('mesh')
+        mesh.remove(mesh.find("triangles[@material='truck_paint-material']"))
+        choices = archive_texture_choices_for_part(self._archive(), loaded, part)
+        self.assertEqual([(choice.material_key, choice.texture_member) for choice in choices],
+                         [('truck_chrome', 'vehicles/truck/truck_logo_op.data.dds')])
 
     def test_a_fallback_record_is_never_another_states_detection_map(self) -> None:
         from mesh_segmentation_transform.mirror_texture_for_rhd import (

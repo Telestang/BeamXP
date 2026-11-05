@@ -412,7 +412,7 @@ def vertex_support_bindings(core, nodes, rows, after, transform_for, meshes, rid
     return edits, decisions
 
 
-def moved_bindings(core, nodes, rows, meshes, targets, mapping, edits):
+def moved_bindings(core, nodes, rows, meshes, targets, mapping, edits, *, map_stationary_groups=False):
     """Carry an assembly's external group anchors to its verified mounts."""
     groups = groups_for(nodes)
     new_groups = defaultdict(set)
@@ -421,10 +421,12 @@ def moved_bindings(core, nodes, rows, meshes, targets, mapping, edits):
         if row.section != "flexbodies" or row.effective.get("mesh") not in meshes:
             continue
         source = core.jbeam_group_names(row.effective.get("[group]:"))
+        if any(group not in groups for group in source) or "[group]:" not in row.header:
+            return None
         result = list(source)
         for index, group in enumerate(source):
             names = groups[group]
-            if not names.intersection(targets) or not names <= mapping.keys():
+            if (not map_stationary_groups and not names.intersection(targets)) or not names <= mapping.keys():
                 continue
             destination = {name if name in targets else mapping[name] for name in names}
             if names == destination:

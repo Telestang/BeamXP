@@ -60,6 +60,7 @@ MODE_COLORS = {
     "mirrorStructural": (0.85, 0.45, 0.75),
     "replaceSource": (0.46, 0.75, 0.58),
     "equivalent": (0.54, 0.84, 0.40),
+    "exhaustReroute": (0.64, 0.34, 0.90),
     "output": (0.95, 0.60, 0.25),
 }
 # A trigger nothing is moving. Deliberately NOT the meshes' grey: a box
@@ -441,6 +442,7 @@ MODE_PALETTE_ORDER = [
     "replaceSource",
     "equivalent",
     "output",
+    "exhaustReroute",
 ]
 
 # A trigger box is coloured by the transform it will receive, using the same
@@ -589,7 +591,7 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
         if inst.get("extra"):
             extra.add(mesh_name)
         try:
-            palette_index = MODE_PALETTE_ORDER.index(mode)
+            palette_index = MODE_PALETTE_ORDER.index(str(inst.get("preview_mode") or mode))
         except ValueError:
             palette_index = 0
 
@@ -648,7 +650,7 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
                     uv[indices] = authored_uvs[indices]
                 source = dae_files[dae_index]
                 surfaces.append(Surface(str(source.get("zip") or ""), str(source.get("dae_path") or ""),
-                                        source_node, symbol, material, tri_base + first, tri_base + end, instance_name,
+                                        str(inst.get("material_source_node") or source_node), symbol, material, tri_base + first, tri_base + end, instance_name,
                                         inst.get("plate_side", "")))
             uv_chunks.append(uv)
             uv1_chunks.append(uv1)
@@ -787,7 +789,7 @@ void main() {
 
 FRAGMENT_SHADER = """
 #version 330
-uniform vec3 palette[10];
+uniform vec3 palette[PALETTE_SIZE];
 uniform vec3 background;
 uniform float dimmed_opacity;
 uniform float alpha_scale;
@@ -808,7 +810,7 @@ void main() {
     vec3 normal = normalize(cross(dFdx(v_viewpos), dFdy(v_viewpos)));
     float diffuse = abs(normal.z);                       // headlight
     float rim = pow(1.0 - abs(normal.z), 2.0) * 0.10;
-    int index = clamp(int(v_color + 0.5), 0, 8);
+    int index = clamp(int(v_color + 0.5), 0, PALETTE_LAST);
     float selected = clamp(v_selected, 0.0, 1.0);
     float dimmed = clamp(v_dimmed, 0.0, 1.0) * (1.0 - selected);
     // Selection does not repaint the object: it keeps its mode colour and
@@ -834,6 +836,11 @@ void main() {
     frag = vec4(color, alpha_scale * texel.a);
 }
 """
+
+# 2026-11-01: Keep shader bounds aligned with the transform palette as new
+# preview-only colours are added; the last entry is the selection colour.
+FRAGMENT_SHADER = FRAGMENT_SHADER.replace("PALETTE_SIZE", str(SELECTED_INDEX + 1)).replace(
+    "PALETTE_LAST", str(TRIGGER_UNMOVED_INDEX))
 
 LINE_VERTEX_SHADER = """
 #version 330

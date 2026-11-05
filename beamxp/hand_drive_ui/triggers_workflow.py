@@ -154,6 +154,8 @@ class TriggersWorkflowMixin:
             return []
         chosen = core.trigger_mode_map(self.conversion)
         offsets = core.trigger_offset_map(self.conversion)
+        offsets_y = core.trigger_offset_map(self.conversion, "Y")
+        offsets_z = core.trigger_offset_map(self.conversion, "Z")
         owners = self._trigger_auto_owners()
         node_transforms = owners[1] if owners else {}
         rows: list[dict[str, object]] = []
@@ -162,6 +164,8 @@ class TriggersWorkflowMixin:
                 **box,
                 "mode": chosen.get(box["key"]),
                 "offset": offsets.get(box["key"]),
+                "offsetY": offsets_y.get(box["key"]),
+                "offsetZ": offsets_z.get(box["key"]),
                 "auto_action": self._auto_action(box, node_transforms),
             })
         return rows
@@ -220,7 +224,7 @@ class TriggersWorkflowMixin:
         """
         return mode_label(self._effective_trigger_mode(row))
 
-    def _trigger_offset_display(self, row: dict[str, object]) -> str:
+    def _trigger_offset_display(self, row: dict[str, object], axis: str = "X") -> str:
         """The box's Move X cell.
 
         Open on the transforms that move the box -- the whole distance for a
@@ -235,8 +239,8 @@ class TriggersWorkflowMixin:
         mode = str(row.get("mode") or "")
         return offset_display(
             mode if mode in core.TRIGGER_OFFSET_MODES else core.MODE_SKIP,
-            row.get("offset"),
-            manual_delta=self.manual_delta_enabled.get(),
+            row.get("offset" if axis == "X" else "offset" + axis),
+            manual_delta=self.manual_delta_enabled.get(), axis=axis,
         )
 
     def _trigger_auto_owners(self):
@@ -342,7 +346,8 @@ class TriggersWorkflowMixin:
                     "end",
                     iid=row_id,
                     tags=self._row_tags(index),
-                    values=(label, mode, self._trigger_offset_display(row)),
+                    values=(label, mode, self._trigger_offset_display(row),
+                            self._trigger_offset_display(row, "Y"), self._trigger_offset_display(row, "Z")),
                 )
             visible_keep = [item for item in keep if self.trigger_tree.exists(item)]
             if visible_keep:
@@ -474,7 +479,7 @@ class TriggersWorkflowMixin:
         self._claim_selection("triggers", item)
         column = self.trigger_tree.identify_column(event.x)
         name = self._tree_column_name(self.trigger_tree, column)
-        if name not in {"mode", "offset"}:
+        if name not in {"mode", "offset", "offsetY", "offsetZ"}:
             # The Trigger column is the one you gather rows by, so the click has
             # to reach the Treeview's own class binding -- that binding is what
             # gives Ctrl- and Shift-click their meaning. Returning "break" here
@@ -493,21 +498,22 @@ class TriggersWorkflowMixin:
             self._edit_tree_combo(
                 self.trigger_tree, item, column, TRIGGER_MODE_OPTIONS, current, commit
             )
-        elif name == "offset":
+        elif name in {"offset", "offsetY", "offsetZ"}:
+            axis = {"offset": "X", "offsetY": "Y", "offsetZ": "Z"}[name]
             if str(row.get("mode") or "") not in core.TRIGGER_OFFSET_MODES:
                 self.status_var.set(
                     "This box travels with the mesh it was matched to. Pick its transform "
-                    "yourself to give it a Move X of its own."
+                    f"yourself to give it a Δ{axis} of its own."
                     if row.get("mode") is None
-                    else "Move X only applies to a box set to Move or Mirror"
+                    else f"Δ{axis} only applies to a box set to Move or Mirror"
                 )
                 return "break"
             self._edit_tree_entry(
                 self.trigger_tree,
                 item,
                 column,
-                offset_label(row.get("offset")),
-                lambda value: self._set_trigger_offset(row, value),
+                offset_label(row.get("offset" if axis == "X" else "offset" + axis)),
+                lambda value: self._set_trigger_offset(row, value) if axis == "X" else self._apply_offset_to_selection(value, axis),
             )
         return "break"
 
@@ -519,8 +525,8 @@ class TriggersWorkflowMixin:
     def _set_trigger_offset(self, row: dict[str, object], value: str) -> None:
         self._apply_offset_to_selection(value)
 
-    def _apply_offset_to_selection(self, value: str) -> None:
-        """Set one Move X on everything selected, in both tables at once.
+    def _apply_offset_to_selection(self, value: str, axis: str = "X") -> None:
+        """2026-11-04: Set one axis on everything selected in both tables.
 
         Rows whose transform has no distance to take -- a Skip, or a box left
         on the prediction, which travels with the mesh it was matched to --
@@ -537,17 +543,16 @@ class TriggersWorkflowMixin:
             if parsed is None or parsed != parsed or parsed in (float("inf"), float("-inf")):
                 self._show_error(
                     "Invalid offset",
-                    "Move X must be blank or a number. Positive moves the way this trim converts; "
-                    "negative moves it the opposite way.",
+                    f"Δ{axis} must be blank or a finite number in metres.",
                 )
                 return
-            if parsed == 0:
+            if parsed == 0 and axis == "X":
                 # Stored on a mesh this fails the build later with "Delta X
                 # magnitude is zero"; on a box it is silently no override. Say
                 # so now instead, and point at the two things that mean it.
                 self._show_error(
                     "Invalid offset",
-                    "Move X cannot be zero. Leave it blank to use the conversion delta, or set "
+                    "ΔX cannot be zero. Leave it blank to use the conversion delta, or set "
                     "the transform to Skip to leave the part exactly where it is.",
                 )
                 return
@@ -565,13 +570,13 @@ class TriggersWorkflowMixin:
             if str(row.get("mode") or "") in core.TRIGGER_OFFSET_MODES
         ]
         if not meshes and not boxes:
-            self.status_var.set("Move X applies only to rows set to Move or Mirror")
+            self.status_var.set(f"Δ{axis} applies only to rows set to Move or Mirror")
             return
 
         for object_id in meshes:
-            self._part_settings(object_id)["translateOffset"] = stored
+            self._part_settings(object_id)["translateOffset" + (axis if axis != "X" else "")] = stored
         for row in boxes:
-            core.set_trigger_offset(self.conversion, str(row["trigger"]), row["at"], stored)
+            core.set_trigger_offset(self.conversion, str(row["trigger"]), row["at"], stored, axis)
         if boxes:
             self._refresh_triggers()
             self._reselect_trigger_rows(boxes)
@@ -579,7 +584,7 @@ class TriggersWorkflowMixin:
             self._refresh_parts()
             self._refresh_delta_label()
         self._update_detail()
-        what = f"Move X {offset_label(cleaned)}" if cleaned else "Move X cleared"
+        what = f"Δ{axis} {offset_label(cleaned)}" if cleaned else f"Δ{axis} cleared"
         self.status_var.set(
             self._selection_change_message(
                 what, len(meshes), len(boxes), len(trigger_rows) - len(boxes)

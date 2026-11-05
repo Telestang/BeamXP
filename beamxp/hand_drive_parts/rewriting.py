@@ -7,6 +7,7 @@ Original source lines 4256-4884. Import the public orchestration module
 from __future__ import annotations
 
 import json
+from beamxp.translation_offsets import add_offset
 import re
 from pathlib import Path
 from collections.abc import Iterable
@@ -378,6 +379,14 @@ def rewrite_flexbody_meshes_with_transforms(
         if row_transform is not None and (baked_mesh is None or not bake_transform_into_dae):
             action, delta_x = row_transform
             new_row = transform_flexbody_row(new_row, action, delta_x, inherited_options)
+            correction = shared_bake.translation_offsets.get(mesh) if shared_bake is not None else None
+            if correction and any(correction):
+                # 2026-11-04: meshs.lua/processFlexbodies applies node transforms
+                # to pos. Add the correction in vehicle space, then invert them.
+                pos = vector_from_row(new_row, "pos") or (0.0, 0.0, 0.0)
+                target = add_offset(pos_after_node_transforms(new_row, pos, inherited_options), correction)
+                new_row = replace_or_append_inline_vector(
+                    new_row, "pos", pos_before_node_transforms(new_row, target, inherited_options))
         if baked_mesh is not None:
             new_row = re.sub(
                 rf'(\[\s*)"{re.escape(mesh)}"(?=\s*(?:,|\[|\{{))',
@@ -498,6 +507,8 @@ def rewrite_prop_meshes_with_globals(
             else:
                 target_position = None
             if target_position is not None:
+                if shared_bake is not None:
+                    target_position = add_offset(target_position, shared_bake.translation_offsets.get(matched_old_mesh, 0.0))
                 jbeam_position = pos_before_node_transforms(content, target_position, inherited_options)
                 content = replace_or_append_prop_translation_global(content, jbeam_position, options_index)
                 if action == "mirror":
@@ -1436,11 +1447,12 @@ Vec3 = tuple[float, float, float]
 # pivots, anchor node -> transform via flexbody node groups, and flexbody
 # world bounds for the panels a box is set into.
 TriggerMatrix = list[list[float]]
-TriggerOwnerTransform = tuple[str, float, TriggerMatrix | None]
+# 2026-11-04: X-only owners retain their scalar; Y/Z corrections carry XYZ.
+TriggerOwnerTransform = tuple[str, float | Vec3, TriggerMatrix | None]
 TriggerOwners = tuple[
-    list[tuple[Vec3, str, float, TriggerMatrix | None]],
-    dict[str, tuple[str, float]],
-    list[tuple[Vec3, Vec3, str, float]],
+    list[tuple[Vec3, str, float | Vec3, TriggerMatrix | None]],
+    dict[str, tuple[str, float | Vec3]],
+    list[tuple[Vec3, Vec3, str, float | Vec3]],
 ]
 
 
@@ -1593,9 +1605,9 @@ def _owner_transform_point(
     if action in _REFLECTING_ACTIONS:
         # The reflection lands the point on the far side; the delta is the
         # Move X nudge laid on top of it, and is zero unless one was typed.
-        return (-point[0] + delta, point[1], point[2])
+        return add_offset((-point[0], point[1], point[2]), delta)
     if action == "translate":
-        return (point[0] + delta, point[1], point[2])
+        return add_offset(point, delta)
     return point
 
 
@@ -3974,3 +3986,15 @@ def clone_part_for_target(
     return out
 
 __all__ = ['twinned_trigger_ids', 'trigger_placement_frame', 'trigger_sphere_mesh', 'trigger_shape_mesh', 'trigger_box_centre', 'trigger_box_extents', 'trigger_box_size_vector', '_trigger_row_shape', '_trigger_row_vector', '_trigger_row_size', 'trigger_box_axes', 'trigger_box_corners', 'TRIGGER_BOX_TRIANGLES', '_trigger_row_centre', 'trigger_sections_as_instance', 'iter_trigger_rows', 'target_hand_for', 'suffix_for_hand', 'signed_delta_for_target', 'generated_mesh_name', 'generated_part_name', 'generated_variant_part_name', 'generated_dae_output_path', 'source_object_position', 'target_object_position', 'mirrored_object_position', 'format_inline_vector', 'vector_pattern', 'replace_inline_vector', 'insert_inline_vector_near_key', 'replace_or_append_inline_vector', 'transform_flexbody_row', 'flexbody_row_can_carry_transform', 'rewrite_flexbody_meshes_with_transforms', 'replace_or_append_prop_translation_global', 'replace_or_append_prop_rotation_global', 'rewrite_flexbody_meshes', 'rewrite_prop_meshes_with_globals', 'mirror_row_mesh', 'mirror_row_node_ids', 'rewrite_mirror_rows', 'swap_token_pair', 'mirror_lateral_node_id', 'build_node_mirror_map', 'mirror_camera_reference', 'rewrite_internal_camera_line', 'CAMERA_HAND_FLAG_RE', 'CAMERA_DRIVER_ROW_RE', 'rewrite_internal_cameras', 'part_has_transformable_internal_camera', 'rewrite_child_slot_defaults', 'rewrite_light_pattern_for_target', 'slot_row_part_candidates', 'part_needs_light_pattern', 'apply_light_pattern_to_bulb_slots', '_is_occupant_slot_row', 'part_has_handed_driver_slot', 'rewrite_driver_seat_slots', 'LIGHT_PLACEMENT_KEYS', 'light_slot_placements', 'mirrored_light_placement', 'deform_group_flexbody_meshes', 'rewrite_light_slot_placements', 'rewrite_random_mesh_expressions', 'clone_part_for_target', 'TRIGGER_SECTIONS', 'trigger_frame', 'mirror_trigger_offset', 'mirror_trigger_vector', 'local_to_world', 'world_to_local', 'trigger_column_names', 'rewrite_triggers', 'rewrite_trigger_meshes', 'triggers_needing_manual_review', 'part_has_relocatable_trigger', 'hydro_driven_nodes', 'frame_axis_anchors', 'generate_trigger_frame_twins', 'note_trigger_frames_in_part', 'build_lateral_name_map', 'relocated_reference', 'mirror_quoted_references', 'mirror_node_rows', 'mirror_flexbody_group_lists', 'relocate_slot_rows', 'relocate_part_for_slot']
+
+
+def trigger_owner_for_preview(row, spans, index_of, source_ids, frame, owners):
+    """2026-11-04: Share export attribution for previews of XYZ-corrected controls."""
+    return _trigger_row_owner(row, spans, index_of, source_ids, frame, owners)
+
+
+def transformed_trigger_vertices(vertices, owner):
+    return [_owner_transform_point(point, *owner) for point in vertices]
+
+
+__all__ += ["trigger_owner_for_preview", "transformed_trigger_vertices"]

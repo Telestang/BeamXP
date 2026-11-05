@@ -19,7 +19,7 @@ from beamxp.core.texture_cache import decoded_texture_cache
 from beamxp.preview_materials import prepare_materials
 from beamxp.texture_preparation import TextureSource, prepare_preview_textures
 
-PREVIEW_VERSION = 3  # 2026-10-28: Keep corrected lighting maps as well as colour.
+PREVIEW_VERSION = 5  # 2026-11-01: Used bindings and engine-default PBR layer count.
 CACHE_BYTES = 8 * 1024**3  # 2026-10-29: Retain completed config corrections.
 _SOURCE_RESULT = None
 
@@ -61,6 +61,7 @@ def request_jobs(scene):
                 (props if instance.get("kind") == "prop" else flex).update(names)
         forced.update(props - flex)
         jobs.append({"source": asdict(source), "forced": sorted(forced), "dependencies": sorted(dependencies),
+                     **({"steering_columns": payload["steering_columns"]} if payload.get("steering_columns") else {}),
                      "uv_flipped": {key: sorted(value) for key, value in scene.texture_uv_scope.items()}})
     return jobs
 
@@ -126,7 +127,8 @@ def build_bundle(job, assets, destination, progress=lambda _event: None):
 
         lines = []
         config = replace(rhd.DEFAULT_RHD_CONFIG, detect_on_normal_map=True, texture_job_workers=1,
-                         write_preview_png=False, write_debug_overlays=False)
+                         write_preview_png=False, write_debug_overlays=False,
+                         steering_columns=tuple(job.get("steering_columns", ())))
         result = rhd.export_parts_preview(
             archive, loaded, parts, workspace / "export", config, bake=False,
             texture_part_scope=texture_parts, force_mirrored_part_keys=forced,
@@ -220,7 +222,10 @@ def correction_bundle(job, assets, cancelled, progress=lambda _message: None):
     from mesh_segmentation_transform.correction_work_cache import WORK_VERSION
     from mesh_segmentation_transform.glyph_evidence_cache import CACHE_VERSION
 
-    recipe = [PREVIEW_VERSION, WORK_VERSION, CACHE_VERSION, job, asdict(rhd.DEFAULT_RHD_CONFIG),
+    defaults = asdict(rhd.DEFAULT_RHD_CONFIG)
+    # 2026-11-02: Jobs without column guidance retain their existing bundles.
+    defaults.pop("steering_columns", None)
+    recipe = [PREVIEW_VERSION, WORK_VERSION, CACHE_VERSION, job, defaults,
               asdict(rhd.DEFAULT_CONFIG), asdict(rhd.DEFAULT_RELIEF_DETECTION_CONFIG),
               [archive_identity(path, cancelled) for path in [job["source"]["source_zip"], *assets]]]
     key = hashlib.sha256(json.dumps(recipe, sort_keys=True, default=str).encode()).hexdigest()
