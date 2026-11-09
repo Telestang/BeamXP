@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 from .shared import *
 
 # Steps across the determinate bar. Finer than the bar is ever wide, so the
@@ -67,16 +69,25 @@ class BuildAndPreviewMixin:
             self.settings["lastModsFolder"] = mods_folder
         if blender_exe:
             self.settings["lastBlenderFolder"] = str(Path(blender_exe).parent)
-        core.save_app_settings(self.settings)
+        self._persist_app_settings()
+
+    def _persist_app_settings(self):
+        from .file_tasks import save_settings
+
+        return save_settings(self)
 
     def _save_config(self) -> None:
         if self.context is None:
             return
         try:
             self._commit_delta_from_ui()
-            path = core.save_conversion(self.context, self.conversion)
+            from .file_tasks import submit
+
+            context = self.context
+            conversion = json.loads(json.dumps(self.conversion, default=str))
+            submit(self, core.save_conversion, context, conversion, kind="config_saved", metadata=context)
             self._save_app_settings_from_ui()
-            self.status_var.set(f"Saved config: {path}")
+            self.status_var.set("Saving config...")
         except Exception as exc:
             self._show_error("Save failed", str(exc))
 
@@ -90,13 +101,78 @@ class BuildAndPreviewMixin:
         )
         if not path:
             return
+        context = self.context
+        snapshot = json.dumps(self.conversion, sort_keys=True, default=str)
+        self._set_busy(True)
+        self.status_var.set("Importing config...")
+        self._submit_config_import(context, snapshot, snapshot, Path(path))
+
+    def _submit_config_import(self, context, snapshot, baseline, path, imported=None):
+        from .workflow_tasks import submit
+
+        key = (id(context), getattr(self, "vehicle_load_seq", 0), time.monotonic_ns(), snapshot)
+        submit(self, "config_import_done", key, self._import_config_worker,
+               context, snapshot, baseline, path, imported)
+
+    @staticmethod
+    def _import_config_worker(check, context, snapshot, baseline, path, imported=None):
+        check()
+        if imported is None:
+            imported = json.loads(path.read_text(encoding="utf-8"))
+        conversion = json.loads(snapshot)
+        result, counts = core.import_matching_conversion(context, json.loads(snapshot), imported)
+        if snapshot != baseline:
+            # 2026-11-07: Import may overlap table edits. Replay only changes
+            # made since its initial snapshot, so newer user edits win even
+            # when the imported document changes the same setting.
+            original = json.loads(baseline)
+            result = BuildAndPreviewMixin._replay_import_edits(result, original, conversion)
+            old_refs = {mesh for mesh, settings in original.get("parts", {}).items()
+                        if isinstance(settings, dict) and settings.get("steeringRef")}
+            current_refs = {mesh for mesh, settings in conversion.get("parts", {}).items()
+                            if isinstance(settings, dict) and settings.get("steeringRef")}
+            if current_refs != old_refs:
+                # 2026-11-07: Choosing a steering reference is one selection,
+                # so a different imported reference must be cleared as well.
+                for mesh, settings in result.get("parts", {}).items():
+                    if isinstance(settings, dict):
+                        settings["steeringRef"] = mesh in current_refs
+        check()
+        plate_generator.migrate_custom_plate_sets(result, getattr(context, "vehicle_id", "Imported"))
+        check()
+        return context, baseline, path, imported, (result, counts)
+
+    @staticmethod
+    def _replay_import_edits(merged, original, current):
+        result = dict(merged)
+        for key in original.keys() - current.keys():
+            result.pop(key, None)
+        for key, value in current.items():
+            if key not in original or value != original[key]:
+                if (isinstance(value, dict) and isinstance(original.get(key), dict)
+                        and isinstance(result.get(key), dict)):
+                    result[key] = BuildAndPreviewMixin._replay_import_edits(result[key], original[key], value)
+                else:
+                    result[key] = value
+        return result
+
+    def _handle_config_import_done(self, payload):
+        from .workflow_tasks import current
+
+        request, future = payload
+        if (not current(self, "config_import_done", request)
+                or request.key[:2] != (id(self.context), getattr(self, "vehicle_load_seq", 0))):
+            return
         try:
-            imported = json.loads(Path(path).read_text(encoding="utf-8"))
-            self.conversion, counts = core.import_matching_conversion(
-                self.context,
-                self.conversion,
-                imported,
-            )
+            context, baseline, path, imported, (conversion, counts) = future.result()
+            if context is not self.context:
+                return
+            snapshot = json.dumps(self.conversion, sort_keys=True, default=str)
+            if snapshot != request.key[3]:
+                self._submit_config_import(context, snapshot, baseline, path, imported)
+                return
+            self._set_busy(False)
+            self.conversion = conversion
             self._sync_delta_to_ui()
             self._sync_plate_to_ui()
             self._sync_fix_jbeam_structures_to_ui()
@@ -109,11 +185,32 @@ class BuildAndPreviewMixin:
                 f"dropped {counts['variantSkipped']} variant(s), {counts['partSkipped']} part(s)"
             )
         except Exception as exc:
+            self._set_busy(False)
+            # 2026-11-07: Import cancels preview/preparation on entry; a bad
+            # file must resume those jobs for the unchanged current settings.
+            self._schedule_mesh_scene(immediate=True)
             self._show_error("Import failed", str(exc))
 
-    def _set_busy(self, busy: bool, *, determinate: bool = False, complete: bool = False) -> None:
-        if busy and (cancel := getattr(self, "_cancel_texture_preparation", None)):
+    def _handle_file_task_done(self, kind, payload):
+        context, future = payload
+        try:
+            path = future.result()
+        except Exception as exc:
+            self._show_error("Save failed", str(exc))
+        else:
+            if kind == "config_saved" and context is self.context:
+                self.status_var.set(f"Saved config: {path}")
+
+    def _set_busy(self, busy: bool, *, determinate: bool = False, complete: bool = False,
+                  preserve_preparation: bool = False) -> None:
+        if (busy and not preserve_preparation
+                and (cancel := getattr(self, "_cancel_conversion_preparation", None))):
             cancel()
+        if busy and (cancel := getattr(self, "_cancel_texture_preparation", None)):
+            if preserve_preparation:
+                cancel(cancel_work=False)
+            else:
+                cancel()
         self.worker_running = busy
         # Build + Install and Blender Preview are vehicle-scoped like the rest,
         # so finishing a build must not re-enable them over an empty window.
@@ -176,6 +273,10 @@ class BuildAndPreviewMixin:
 
     def _hide_progress(self) -> None:
         self._progress_hide_after = None
+        # 2026-11-08: Only foreground work owns this bar. Silent preview work
+        # must not keep a completed vehicle-load/build indicator visible.
+        if self.worker_running:
+            return
         self.busy_progress.grid_remove()
 
     def _cancel_progress_ease(self) -> None:
@@ -304,26 +405,38 @@ class BuildAndPreviewMixin:
             return
         self._commit_delta_from_ui()
         self._save_app_settings_from_ui()
-        self._set_busy(True, determinate=True)
-        self.status_var.set("Building XP conversion zip...")
-        worker = threading.Thread(target=self._build_worker, args=(install,), daemon=True)
+        # 2026-11-07: Capture Tk values and the exact revision before launching.
+        # Build never reads mutable UI state or Tk variables from its worker.
+        context = self.context
+        conversion = json.loads(json.dumps(self.conversion, default=str))
+        mods_folder = Path(self.mods_folder_var.get()) if install else None
+        prepare = getattr(self, "_adopt_conversion_preparation", None)
+        preparation = prepare(context, conversion) if prepare is not None else None
+        from .foreground_jobs import begin
+
+        job = begin(self, context)
+        self._set_busy(True, determinate=True, preserve_preparation=True)
+        self.status_var.set("Completing prepared corrections...")
+        worker = threading.Thread(target=self._build_worker,
+                                  args=(context, conversion, install, mods_folder, preparation, job), daemon=True)
         worker.start()
 
-    def _build_worker(self, install: bool) -> None:
-        assert self.context is not None
+    def _build_worker(self, context, conversion, install, mods_folder, preparation, job) -> None:
         try:
+            if preparation is not None:
+                preparation.result()
             result = core.build_batch(
-                self.context,
-                self.conversion,
+                context,
+                conversion,
                 write_zip=True,
                 install=install,
-                mods_folder=Path(self.mods_folder_var.get()) if install else None,
-                progress=lambda message: self.worker_queue.put(("status", message)),
-                progress_events=lambda event: self.worker_queue.put(("build_progress", event)),
+                mods_folder=mods_folder,
+                progress=lambda message: job.publish(self.worker_queue, "status", message),
+                progress_events=lambda event: job.publish(self.worker_queue, "build_progress", event),
             )
-            self.worker_queue.put(("build_success", result))
+            job.publish(self.worker_queue, "build_success", result)
         except Exception as exc:
-            self.worker_queue.put(("error", exc))
+            job.publish(self.worker_queue, "error", exc)
 
     def _start_blender_preview(self) -> None:
         if self.context is None:
@@ -343,11 +456,18 @@ class BuildAndPreviewMixin:
             return
         self._commit_delta_from_ui()
         self._save_app_settings_from_ui()
-        self._set_busy(True)
+        context = self.context
+        conversion = json.loads(json.dumps(self.conversion, default=str))
+        prepare = getattr(self, "_adopt_conversion_preparation", None)
+        preparation = prepare(context, conversion) if prepare is not None else None
+        from .foreground_jobs import begin
+
+        job = begin(self, context)
+        self._set_busy(True, preserve_preparation=True)
         self.status_var.set(f"Preparing Blender preview for {config_label}...")
         worker = threading.Thread(
             target=self._blender_preview_worker,
-            args=(blender, output_name),
+            args=(context, conversion, blender, output_name, preparation, job),
             daemon=True,
         )
         worker.start()
@@ -387,10 +507,15 @@ class BuildAndPreviewMixin:
             conversion = json.loads(json.dumps(self.conversion, default=str))
             parts = conversion.get("parts")
             if isinstance(parts, dict):
-                for settings in parts.values():
+                for mesh, settings in tuple(parts.items()):
                     if isinstance(settings, dict):
                         settings.pop("viewerVisible", None)
                         settings.pop("viewerSolo", None)
+                        # 2026-11-08: Display-only/default settings have the
+                        # same geometry as an absent entry. Table population
+                        # must not invalidate an already-running scene.
+                        if not settings:
+                            del parts[mesh]
             return json.dumps(
                 {
                     "config": config,
@@ -407,6 +532,8 @@ class BuildAndPreviewMixin:
             )
 
     def _schedule_mesh_scene(self, *, immediate: bool = False) -> None:
+        if schedule := getattr(self, "_schedule_conversion_preparation", None):
+            schedule()
         if self.context is None or not self.viewer_supports_scene:
             return
         # 2026-09-14: Handedness completion populates the output selector and
@@ -473,7 +600,8 @@ class BuildAndPreviewMixin:
         if isinstance(settings, dict):
             core.set_variant_build_mode(settings, core.BUILD_CONVERTED)
         inactive = inactive_preview_selected(self)
-        self.viewer.set_message("building preview: Inactive..." if inactive else f"building preview: {config}...")
+        action = "updating" if getattr(self.viewer, "scene", None) is not None else "building"
+        self.viewer.set_message(f"{action} preview: {'Inactive' if inactive else config}...")
         self.mesh_scene_running = True
         extra_meshes = tuple(self._selected_extra_preview_ids())
         # 2026-09-15: The readiness gate above guarantees attribution was
@@ -481,6 +609,11 @@ class BuildAndPreviewMixin:
         trigger_actions = self._trigger_actions()
         from threading import Event
         self._mesh_scene_cancel = Event()
+        if getattr(self, "_scene_assembler_context", None) is not context:
+            from beamxp.preview_scene_cache import SceneAssemblyCache
+
+            self._scene_assembler = SceneAssemblyCache()
+            self._scene_assembler_context = context
         future = self.part_resolver.submit(
             self._mesh_scene_worker,
             context,
@@ -488,9 +621,10 @@ class BuildAndPreviewMixin:
             config,
             extra_meshes,
             trigger_actions,
-            lambda fraction: self.worker_queue.put(("mesh_scene_progress", (seq, snapshot, fraction))),
+            None,
             self._mesh_scene_cancel,
             inactive,
+            self._scene_assembler,
         )
         future.add_done_callback(
             lambda completed, current_seq=seq, current_snapshot=snapshot: self.worker_queue.put(
@@ -508,6 +642,7 @@ class BuildAndPreviewMixin:
         progress=None,
         cancelled=None,
         inactive: bool = False,
+        assembler=None,
     ):
         def check():
             if cancelled is not None and cancelled.is_set():
@@ -533,7 +668,17 @@ class BuildAndPreviewMixin:
         cache_dir = context.project_dir / "blender_preview" / "dae_cache" / "mesh_cache"
         if progress:
             progress(.10)
-        scene = mesh_preview.build_scene(payload, cache_dir)
+        from beamxp.preview_reuse import build_preview_scene
+        from beamxp.texture_preparation import sources_from_payload
+
+        modes = {str(instance["mesh"]): str(instance.get("mode") or "skip")
+                 for instance in payload.get("instances", []) if instance.get("view") != "stock"}
+        corrections = core.active_texture_correction_mesh_ids(conversion, object_modes=modes)
+        scene = build_preview_scene(
+            context, payload, sources_from_payload(payload, corrections), core.display_texture_flip_scope(context),
+            assembler=assembler, cache_dir=cache_dir,
+        )
+        check()
         # 2026-10-27: Config selection used to resolve every box synchronously
         # on Tk before it could paint the progress bar. Reuse this worker.
         scene.preview_config_name = config_name
@@ -545,27 +690,12 @@ class BuildAndPreviewMixin:
         scene.preview_entries = repaired_entries(
             core, context, conversion, config_name, scene.preview_entries, scene=scene,
         )
-        from beamxp.texture_preparation import sources_from_payload
-
-        modes = {str(instance["mesh"]): str(instance.get("mode") or "skip")
-                 for instance in payload.get("instances", []) if instance.get("view") != "stock"}
-        corrections = core.active_texture_correction_mesh_ids(conversion, object_modes=modes)
-        scene.texture_sources = sources_from_payload(payload, corrections)
-        scene.texture_payload = payload
-        scene.texture_uv_scope = core.display_texture_flip_scope(context)
-        from beamxp.preview_reuse import reuse_textured_scene
-
-        scene = reuse_textured_scene(context, scene)
+        from .prop_origin_preview import preview_identity
+        scene.preview_identity = preview_identity(core, context, conversion, config_name)
         scene.origin_repaired_meshes = repaired_meshes(core, context, conversion)
         if progress:
             progress(.15)
         return scene
-
-    def _handle_mesh_scene_progress(self, payload):
-        seq, snapshot, fraction = payload
-        if (seq == self.mesh_scene_seq and snapshot == self._mesh_scene_snapshot()
-                and not self.worker_running and getattr(self, "_texture_progress_running", False)):
-            self._advance_progress(fraction)
 
     def _handle_mesh_scene_done(self, payload: object) -> None:
         with timed_ui("_handle_mesh_scene_done"):
@@ -588,23 +718,26 @@ class BuildAndPreviewMixin:
                 self._discard_mesh_scene_build()
                 return
             assert self.viewer is not None
-            if getattr(self, "_texture_progress_running", False) and not self.worker_running:
-                self._advance_progress(.15)
             reset_view = self.mesh_scene_reset_pending
             if hasattr(scene, "preview_entries"):
                 self.box_preview_by_id.clear()
                 self.box_preview_by_id.update(scene.preview_entries)
                 self._box_preview_config = scene.preview_config_name
-                from .prop_origin_preview import preview_identity
-                self._box_preview_key = preview_identity(core, self.context, self.conversion, scene.preview_config_name)
-            self.viewer.show_scene(scene, reset_view=False, apply_filters=False)
+                self._box_preview_key = getattr(scene, "preview_identity", None)
+            ready = getattr(scene, "prepared_texture_result", None)
+            if ready is None and (grey := getattr(self.viewer, "set_texture_correction_pending", None)):
+                grey(None)
+            # 2026-11-08: An uncached scene stays grey; binding old materials
+            # here only uploads maps that the final correction may replace.
+            self.viewer.show_scene(scene, reset_view=False, apply_filters=False,
+                                   apply_materials=False)
             # 2026-11-04: Changing layout switches vertex buffers immediately;
             # the selected repaired prop's detail position must follow it.
             stock_var = getattr(self.viewer, "stock_var", None)
             origin_meshes = getattr(scene, "origin_repaired_meshes", set())
             if origin_meshes and stock_var is not None and not getattr(self.viewer, "_origin_detail_trace", None):
                 self.viewer._origin_detail_trace = stock_var.trace_add(
-                    "write", lambda *_args: self.after_idle(self._update_detail),
+                    "write", lambda *_args: self.after_idle(self._refresh_detail),
                 )
             self._exhaust_scene_ready(scene)
             self.mesh_scene_reset_pending = False
@@ -615,7 +748,7 @@ class BuildAndPreviewMixin:
             self._refresh_preview_dependent_part_cells()
             self._refresh_viewer(reset=reset_view)
             if origin_meshes:
-                self._update_detail()
+                self._refresh_detail()
             if schedule := getattr(self, "_schedule_texture_preparation", None):
                 schedule(scene)
             self._schedule_pending_mesh_scene()
@@ -663,19 +796,20 @@ class BuildAndPreviewMixin:
         _flex, _props, all_meshes = core.selected_mesh_roles(context, [config_name])
         return any(mesh in all_meshes for mesh in object_modes)
 
-    def _blender_preview_worker(self, blender: Path, output_name: str) -> None:
-        assert self.context is not None
+    def _blender_preview_worker(self, context, conversion, blender, output_name, preparation, job) -> None:
         try:
-            run_dir = self.context.project_dir / "blender_preview" / datetime.now().strftime("run_%Y%m%d_%H%M%S")
+            run_dir = context.project_dir / "blender_preview" / datetime.now().strftime("run_%Y%m%d_%H%M%S")
             run_dir.mkdir(parents=True, exist_ok=True)
-            output_sources = core.output_config_sources(self.context, self.conversion)
+            output_sources = core.output_config_sources(context, conversion)
             config_name = output_sources.get(output_name)
             if config_name is None:
                 raise RuntimeError(f"Unknown generated config {output_name!r}")
-            if self._preview_needs_generated_output(self.context, self.conversion, config_name, output_name):
+            if self._preview_needs_generated_output(context, conversion, config_name, output_name):
+                if preparation is not None:
+                    preparation.result()
                 result = core.build_batch(
-                    self.context,
-                    self.conversion,
+                    context,
+                    conversion,
                     write_zip=False,
                     install=False,
                     mods_folder=None,
@@ -683,8 +817,8 @@ class BuildAndPreviewMixin:
                 if output_name not in result.generated_configs:
                     raise RuntimeError(f"Output {output_name!r} was not generated by the current settings")
                 payload = core.output_vehicle_preview_payload(
-                    self.context,
-                    self.conversion,
+                    context,
+                    conversion,
                     output_name,
                     result.unpacked_dir,
                     result.generated_daes,
@@ -692,8 +826,8 @@ class BuildAndPreviewMixin:
                 )
             else:
                 payload = core.full_vehicle_preview_payload(
-                    self.context,
-                    self.conversion,
+                    context,
+                    conversion,
                     config_name,
                     run_dir,
                 )
@@ -711,17 +845,23 @@ class BuildAndPreviewMixin:
                 ],
                 cwd=str(THIS_DIR),
             )
-            self.worker_queue.put(("preview_success", payload_path))
+            job.publish(self.worker_queue, "preview_success", payload_path)
         except Exception as exc:
-            self.worker_queue.put(("error", exc))
+            job.publish(self.worker_queue, "error", exc)
 
     def _poll_worker_queue(self) -> None:
+        # 2026-11-07: Worker progress can arrive faster than Tk can paint it.
+        # Yield between bounded batches so input and redraws still run.
         handled = False
-        while True:
+        deadline = time.perf_counter() + .012
+        count = 0
+        while count < 64 and time.perf_counter() < deadline:
             try:
                 kind, payload = self.worker_queue.get_nowait()
             except queue.Empty:
                 break
             handled = True
+            count += 1
             self._handle_worker_message(kind, payload)
-        self.after(40 if handled else 80, self._poll_worker_queue)
+        delay = 1 if not self.worker_queue.empty() else 40 if handled else 80
+        self.after(delay, self._poll_worker_queue)

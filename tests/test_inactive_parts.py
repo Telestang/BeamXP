@@ -46,6 +46,7 @@ def context(tmp_path):
         'optional': part('optional', 'option', '''
             "slots": [["type", "default", "description"], ["child", "", "Child"]],
             "flexbodies": [["mesh", "[group]:"], ["optional_mesh", []]],'''),
+        'pump': part('pump', 'option', '"components": {"pump": true},'),
         'child': part('child', 'child', '"flexbodies": [["mesh", "[group]:"], ["nested_mesh", []]],'),
         'denied': part('denied', ['option', 'banned'], '"flexbodies": [["mesh", "[group]:"], ["denied_mesh", []]],'),
         'orphan': part('orphan', 'unreachable', '"flexbodies": [["mesh", "[group]:"], ["orphan_mesh", []]],'),
@@ -74,6 +75,56 @@ EXPECTED = {'hidden_panel', 'hidden_lever', 'optional_mesh', 'nested_mesh'}
 
 def test_inactive_uses_all_configs_and_recurses_compatible_optional_slots(context):
     assert set(inventory(core, context)['meshes']) == EXPECTED
+
+
+def test_missing_component_filters_both_inline_and_inherited_disabled_rows(context):
+    context.part_body_index.pop('pump')
+    data = inventory(core, context)
+    assert set(data['meshes']) == {'optional_mesh', 'nested_mesh'}
+    assert set(data['unavailable']) == {'hidden_panel', 'hidden_lever'}
+    table = PartsWorkflowMixin._build_part_table_snapshot_worker(context, {}, 'base', (), ('base',), True)
+    assert set(table['label_universe']) == set(data['meshes'])
+    payload = preview_payload(core, context, {'parts': {}, 'variants': {}}, 'base', context.project_dir / 'inactive')
+    assert {item['mesh'] for item in payload['instances']} == set(data['meshes'])
+
+
+def test_unreachable_component_provider_does_not_enable_mesh(context):
+    context.part_body_index['pump'] = part('pump', 'unreachable', '"components": {"pump": true},')
+    assert set(inventory(core, context)['unavailable']) == {'hidden_panel', 'hidden_lever'}
+
+
+def test_another_equippable_declaration_retains_mesh_without_component(context):
+    context.part_body_index.pop('pump')
+    context.part_body_index['reuse'] = part('reuse', 'option',
+        '"flexbodies": [["mesh", "[group]:"], ["hidden_panel", []]],')
+    data = inventory(core, context)
+    assert 'hidden_panel' in data['meshes']
+    assert data['owners']['hidden_panel'] == ['reuse']
+    assert data['unavailable'] == ('hidden_lever',)
+
+
+@pytest.mark.parametrize('components', [
+    '{"pump": "$=someFunction()"}', '{"$componentName": true}',
+])
+def test_uncertain_component_providers_remain_inspectable(context, components):
+    context.part_body_index['pump'] = part('pump', 'option', '"components": ' + components + ',')
+    assert set(inventory(core, context)['meshes']) == EXPECTED
+
+
+@pytest.mark.parametrize(('options', 'excluded'), [
+    ({'disable': True}, True),
+    ({'variables': {'disable': True}}, True),
+    ({'disable': '$=$unknown ~= true'}, False),
+    ({'disable': '$=$components.pump ~= true or $unknown'}, False),
+    ({'disable': '$=$components.pump ~= true', '$optionName': False}, False),
+])
+def test_only_provably_disabled_declarations_are_removed(context, options, excluded):
+    context.part_body_index.pop('pump')
+    context.part_body_index['child'] = part('child', 'child', '"flexbodies": ' + json.dumps([
+        ['mesh', '[group]:'], ['nested_mesh', [], options]]) + ',')
+    data = inventory(core, context)
+    assert ('nested_mesh' in data['unavailable']) == excluded
+    assert ('nested_mesh' in data['meshes']) != excluded
 
 
 def test_inactive_is_cached_and_config_scope_invalidates_it(context):

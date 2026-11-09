@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import pickle
 from collections import OrderedDict
+from threading import Event
 
 import numpy as np
-from PIL import Image
 
 from beamxp.core.texture_cache import decoded_texture_cache
 from beamxp.preview_layers import bind_layers, gpu_keys
@@ -15,6 +16,11 @@ from beamxp.preview_texture_budget import (
     TextureAllocation,
     allocate_textures,
     texture_requirements,
+)
+from beamxp.preview_texture_uploads import (
+    TextureUploadPreparation,
+    UploadRequest,
+    prepare_chunks,
 )
 from beamxp.preview_vehicle_state import RENDER_STATES
 
@@ -43,8 +49,19 @@ class TextureRenderer:
         self.reduced_maps = 0
         self.arrays = {}
         self.state = "Ignition off"
+        self._bindings = {}
+        self._planned_materials = None
+        self._bound_scene = None
+        self._bound_state = None
+        self._batch_points = []
+        self._batch_meshes = []
+        self._pending_uploads = {}
+        self._draw_plan_signatures = {}
+        self.pending_meshes = frozenset()
+        self.pending_count = self.draw_count = 0
 
     def clear_scene(self):
+        self.cancel_uploads()
         for resource in (*self.vaos, *self.pick_vaos, self.ibo):
             if resource is not None:
                 resource.release()
@@ -52,6 +69,20 @@ class TextureRenderer:
         self.pick_vaos = ()
         self.materials, self.batches, self.visible = (), [], None
         self.matches = []
+        self._bound_scene = None
+        self._batch_points, self._batch_meshes = [], []
+        self.pending_count = self.draw_count = 0
+
+    def set_pending_meshes(self, meshes):
+        pending = None if meshes is None else frozenset(meshes)
+        if pending == self.pending_meshes:
+            return False
+        previous, self.pending_meshes = self.pending_meshes, pending
+        # 2026-11-08: Whole-scene waiting is a draw-state change: retain
+        # geometry, batch indices and every resident texture untouched.
+        if previous or pending:
+            self.rebuild()
+        return True
 
     def create_scene(self, scene, converted, stock):
         self.scene = scene
@@ -59,16 +90,44 @@ class TextureRenderer:
         self.vaos = tuple(self.ctx.vertex_array(self.owner.prog, layout, index_buffer=self.ibo) for layout in (converted, stock))
         self.rebuild()
 
+    def reposition(self, scene, changed_meshes):
+        # 2026-11-07: The geometry updater verified identical topology and
+        # addressing. Keep draw indices/bindings; refresh sorting centres only
+        # for material batches containing a mesh that actually moved.
+        previous = self.scene
+        self.scene = scene
+        if previous.surfaces == scene.surfaces and self._bound_scene is previous:
+            self._bound_scene = scene
+            for index, (points, meshes) in enumerate(zip(self._batch_points, self._batch_meshes)):
+                if meshes & changed_meshes:
+                    centers = tuple(vertices[points].mean(axis=0) for vertices in (scene.verts_converted, scene.verts_stock))
+                    batch = self.batches[index]
+                    self.batches[index] = (*batch[:5], centers, batch[6])
+
     def set_materials(self, materials):
         self.materials = materials
+        self._draw_plan_signatures = {}
         material_index = {}
+        signatures, plans = {}, {}
         for material in materials:
+            # 2026-11-07: Recipes drive preparation, not GPU binding. Shared
+            # layer plans are fingerprinted once per update; inspect their
+            # contents so even an in-place descriptor edit invalidates reuse.
+            layers = []
+            for field in ("layers", "stock_layers", "uncorrected_layers"):
+                plan = material.get(field)
+                if id(plan) not in plans:
+                    plans[id(plan)] = pickle.dumps(plan, protocol=5)
+                layers.append(plans[id(plan)])
+            signatures[id(material)] = (pickle.dumps({field: material.get(field) for field in (
+                "key", "stock_key", "uncorrected_key", "size", "stock_size", "cutoff", "translucent")},
+                protocol=5), *layers)
             for node in material["nodes"]:
                 for state in material.get("states", RENDER_STATES[1:]):
                     identity = (material["source_zip"], material["dae_member"], node, material["material"],
                                 material.get("plate_side", ""), state)
                     material_index.setdefault(identity, material)
-        uncorrected = {}
+        bindings, bound_signatures = {}, {}
         # 2026-10-27: A source reused by an unreflected placement keeps its
         # original material even if another placement has a corrected variant.
         def matches(state):
@@ -78,15 +137,25 @@ class TextureRenderer:
                 material = material_index.get((*identity, getattr(surface, "plate_side", ""), state)) or material_index.get((*identity, "", state))
                 if material is None:
                     continue
-                if "uncorrected_key" in material and self.scene.modes.get(surface.mesh) not in {"mirror", "mirrorStructural"}:
-                    if id(material) not in uncorrected:
-                        uncorrected[id(material)] = {**material, "key": material["uncorrected_key"], "layers": material.get("uncorrected_layers")}
-                    material = uncorrected[id(material)]
+                original = "uncorrected_key" in material and self.scene.modes.get(surface.mesh) not in {"mirror", "mirrorStructural"}
+                key = (*identity, getattr(surface, "plate_side", ""), state, original)
+                signature = signatures[id(material)]
+                cached = bindings.get(key) or self._bindings.get(key)
+                if cached is None or cached[0] != signature:
+                    chosen = ({**material, "key": material["uncorrected_key"], "layers": material.get("uncorrected_layers")}
+                              if original else material)
+                    cached = (signature, chosen)
+                bindings[key] = cached
+                material = cached[1]
+                bound_signatures[id(material)] = (signature, original)
                 result.append((surface, material))
             return result
 
         by_state = {state: matches(state) for state in RENDER_STATES[1:]}
-        self.matches = by_state.get(self.state, [])
+        matched = by_state.get(self.state, [])
+        unchanged = (self._bound_scene is self.scene and self._bound_state == self.state and self.matches == matched)
+        self.matches = matched
+        self._bindings = bindings
         used = [material for _surface, material in self.matches]
         needed = {key for material in used for stock in (False, True) for key in gpu_keys(material, stock)}
         planned = list({id(material): material for state in by_state.values() for _surface, material in state}.values())
@@ -95,9 +164,17 @@ class TextureRenderer:
         # 2026-10-28: Count actual bindings in every inspection state, excluding
         # shadowed source descriptors. Native dimensions fit before any scaling;
         # state switches retain the same allocation for shared maps.
-        requirements = texture_requirements(planned, self.ctx.info["GL_MAX_TEXTURE_SIZE"])
-        self.allocations = allocate_textures(requirements, GPU_BYTES)
-        self.reduced_maps = sum(self.allocations[key].size != requirements[key].size for key in needed)
+        planned_key = (tuple(sorted({bound_signatures[id(material)] for material in planned})),
+                       self.ctx.info["GL_MAX_TEXTURE_SIZE"], GPU_BYTES, texture_requirements, allocate_textures)
+        # 2026-11-07: Placement-only edits retain the same material bindings and
+        # GPU allocations. A correction transition replaces only its bindings;
+        # unchanged surfaces retain their prepared descriptors and resident maps.
+        if planned_key != self._planned_materials:
+            self._requirements = texture_requirements(planned, self.ctx.info["GL_MAX_TEXTURE_SIZE"])
+            self.allocations = allocate_textures(self._requirements, GPU_BYTES)
+            self._planned_materials = planned_key
+            unchanged = False
+        self.reduced_maps = sum(self.allocations[key].size != self._requirements[key].size for key in needed)
         # 2026-10-26: Reuse textures across scene edits; evict old vehicle maps
         # before uploads. Mip levels count toward the resident GPU budget.
         for key in list(self.resident):
@@ -106,7 +183,9 @@ class TextureRenderer:
                 self.resident_allocations.pop(key, None)
                 texture.release()
                 self.bytes -= size
-        self.rebuild()
+        if not unchanged:
+            self.rebuild()
+        self._bound_scene, self._bound_state = self.scene, self.state
         return list(dict.fromkeys(key for material in used
                                   for stock in (False, True) for key in gpu_keys(material, stock)
                                   if key not in self.resident))
@@ -120,52 +199,60 @@ class TextureRenderer:
         ], index_buffer=self.ibo) for positions in (renderer._vbo_conv, renderer._vbo_stock))
 
     def upload(self, key):
+        """2026-11-07: Synchronous convenience for headless callers; Tk streams chunks."""
         if key in self.resident:
             return True
-        if key in self.arrays:
-            return self.upload_array(key)
-        linear = key.startswith("linear:")
-        pixels = decoded_texture_cache().cached_pixels(key.removeprefix("linear:"))
-        if pixels is None:
+        try:
+            for chunk in prepare_chunks(self.upload_request(key), decoded_texture_cache(), Event()):
+                self.upload_chunk(chunk)
+        except ValueError:
+            self.cancel_uploads(key)
             return False
-        allocation = self.allocations[key]
-        if pixels.shape[1] > allocation.width or pixels.shape[0] > allocation.height:
-            image = Image.fromarray(pixels)
-            image.thumbnail(allocation.size, Image.Resampling.LANCZOS)
-            pixels = np.asarray(image)
-        pixels = np.ascontiguousarray(pixels[:, :, :allocation.components])
-        size = TextureAllocation(pixels.shape[1], pixels.shape[0], components=allocation.components).bytes
-        if self.bytes + size > GPU_BYTES:
-            return False
-        # 2026-10-26: SRGB8_ALPHA8 decodes RGB for linear lighting/filtering;
-        # the mask remains linear. The shader encodes RGB for the Tk image.
-        texture = self.ctx.texture((pixels.shape[1], pixels.shape[0]), allocation.components, pixels.tobytes(), alignment=1,
-                                   internal_format={1: 0x8229, 2: 0x822B}.get(allocation.components, 0x8058 if linear else 0x8C43))
-        texture.build_mipmaps()
-        texture.filter = (self.owner._moderngl.LINEAR_MIPMAP_LINEAR, self.owner._moderngl.LINEAR)
-        if self.ctx.max_anisotropy > 1:
-            texture.anisotropy = min(8., self.ctx.max_anisotropy)
-        texture.repeat_x = texture.repeat_y = True
-        self.resident[key] = (texture, size)
-        self.resident_allocations[key] = allocation
-        self.bytes += size
-        return True
+        return key in self.resident
 
     def upload_array(self, key):
-        plan = self.arrays[key]
-        allocation = self.allocations[key]
-        width, height = allocation.size
-        size = allocation.bytes
-        if self.bytes + size > GPU_BYTES:
+        return self.upload(key)
+
+    def upload_request(self, key):
+        array = key in self.arrays
+        return UploadRequest(key, self.allocations[key], tuple(self.arrays[key]["keys"]) if array else (key,), array)
+
+    def create_upload_preparer(self):
+        return TextureUploadPreparation(cache_factory=decoded_texture_cache)
+
+    def cancel_uploads(self, key=None):
+        for pending in list(self._pending_uploads):
+            if key is None or pending == key:
+                self._pending_uploads.pop(pending)[0].release()
+
+    def upload_chunk(self, chunk):
+        """2026-11-07: Only GL allocation/transfers run here, on the owning thread."""
+        request = chunk.request
+        key, allocation = request.key, request.allocation
+        if key in self.resident:
+            return True
+        if self.allocations.get(key) != allocation:
+            self.cancel_uploads(key)
             return False
-        texture = self.ctx.texture_array((width, height, allocation.depth), 4, alignment=1)
-        for index, source in enumerate(plan["keys"]):
-            pixels = decoded_texture_cache().cached_pixels(source.removeprefix("linear:"))
-            if pixels is None:
-                texture.release()
+        if key not in self._pending_uploads:
+            if chunk.layer or chunk.y:
                 return False
-            image = Image.fromarray(pixels).resize((width, height), Image.Resampling.LANCZOS)
-            texture.write(image.tobytes(), viewport=(0, 0, index, width, height, 1), alignment=1)
+            size = TextureAllocation(chunk.width, chunk.height, allocation.depth, allocation.components).bytes
+            if self.bytes + size > GPU_BYTES:
+                return False
+            if request.array:
+                texture = self.ctx.texture_array((chunk.width, chunk.height, allocation.depth), 4, alignment=1)
+            else:
+                texture = self.ctx.texture((chunk.width, chunk.height), allocation.components, alignment=1,
+                    internal_format={1: 0x8229, 2: 0x822B}.get(
+                        allocation.components, 0x8058 if key.startswith("linear:") else 0x8C43))
+            self._pending_uploads[key] = texture, size
+        texture, size = self._pending_uploads[key]
+        viewport = ((0, chunk.y, chunk.layer, chunk.width, chunk.rows, 1) if request.array else
+                    (0, chunk.y, chunk.width, chunk.rows))
+        texture.write(chunk.pixels, viewport=viewport, alignment=1)
+        if not chunk.final:
+            return False
         texture.build_mipmaps()
         texture.filter = (self.owner._moderngl.LINEAR_MIPMAP_LINEAR, self.owner._moderngl.LINEAR)
         if self.ctx.max_anisotropy > 1:
@@ -174,6 +261,7 @@ class TextureRenderer:
         self.resident[key] = (texture, size)
         self.resident_allocations[key] = allocation
         self.bytes += size
+        self._pending_uploads.pop(key)
         return True
 
     def set_visible(self, names):
@@ -189,32 +277,53 @@ class TextureRenderer:
         for name in names:
             for t0, t1, _v0, _v1 in scene.groups.get(name, ()):
                 visible[t0:t1] = True
+        pending = None
+        if self.pending_meshes:
+            pending = np.zeros_like(visible)
+            for name in self.pending_meshes:
+                for t0, t1, _v0, _v1 in scene.groups.get(name, ()):
+                    pending[t0:t1] = True
         covered = np.zeros_like(visible)
-        groups, plans_by_group = {}, {}
+        groups, plans_by_group, meshes_by_group = {}, {}, {}
         for surface, material in self.matches:
             keys = (material["key"], material.get("stock_key", material["key"]))
             if any(key not in self.resident for stock in (False, True) for key in gpu_keys(material, stock)):
                 continue
             indices = np.arange(surface.first, surface.end)[visible[surface.first:surface.end]]
+            if pending is not None:
+                indices = indices[~pending[indices]]
             if not len(indices):
                 continue
             plans = (material.get("layers"), material.get("stock_layers"))
-            identity = (keys, material["cutoff"], material["translucent"], json.dumps(plans, sort_keys=True))
+            signature = self._draw_plan_signatures.get(id(material))
+            if signature is None:
+                signature = self._draw_plan_signatures[id(material)] = json.dumps(plans, sort_keys=True)
+            identity = (keys, material["cutoff"], material["translucent"], signature)
             plans_by_group[identity] = plans
             groups.setdefault(identity, []).append(indices)
+            meshes_by_group.setdefault(identity, set()).add(surface.mesh)
             covered[indices] = True
-        chunks = [scene.triangles[visible & ~covered].reshape(-1)]
-        self.fallback_count = offset = chunks[0].size
+        uncovered = visible & ~covered
+        chunks = [scene.triangles[uncovered if pending is None else uncovered & ~pending].reshape(-1)]
+        self.fallback_count, self.pending_count = chunks[0].size, 0
+        if pending is not None:
+            chunks.append(scene.triangles[visible & pending].reshape(-1))
+            self.pending_count = chunks[1].size
+        offset = self.fallback_count + self.pending_count
         self.batches = []
+        self._batch_points, self._batch_meshes = [], []
         for identity, indices in groups.items():
             key, cutoff, translucent, _signature = identity
             triangles = scene.triangles[np.concatenate(indices)]
             points = triangles.reshape(-1)
             centers = tuple(vertices[points].mean(axis=0) for vertices in (scene.verts_converted, scene.verts_stock))
             self.batches.append((key, cutoff, translucent, offset, points.size, centers, plans_by_group[identity]))
+            self._batch_points.append(points)
+            self._batch_meshes.append(meshes_by_group[identity])
             chunks.append(points)
             offset += points.size
         data = np.concatenate(chunks).astype(np.int32)
+        self.draw_count = data.size
         self.ibo.orphan(max(data.nbytes, 4))
         if data.nbytes:
             self.ibo.write(data.tobytes())
@@ -225,8 +334,22 @@ class TextureRenderer:
         vao = (self.pick_vaos if picking else self.vaos)[int(stock)]
         program = self.owner.pick_prog if picking else self.owner.prog
         program["use_texture"].value = False
+        if self.pending_meshes is None:
+            if not picking:
+                program["pending_texture"].value = True
+            if self.draw_count:
+                vao.render(vertices=self.draw_count)
+            if not picking:
+                program["pending_texture"].value = False
+            return
         if self.fallback_count:
             vao.render(vertices=self.fallback_count)
+        if self.pending_count:
+            if not picking:
+                program["pending_texture"].value = True
+            vao.render(vertices=self.pending_count, first=self.fallback_count)
+            if not picking:
+                program["pending_texture"].value = False
         program["albedo"].value = 0
         program["use_texture"].value = True
         # 2026-10-26: Blend transparent material batches back to front after

@@ -1252,6 +1252,11 @@ class TextureCorrectionIntegrationTests(unittest.TestCase):
             build_pipeline._short_digest("a.zip"),
             build_pipeline._short_digest("b.zip"),
         )
+        preparation = build_pipeline.texture_correction_workspace_root(context, project / "prepared_conversion/textures")
+        build = build_pipeline.texture_correction_workspace_root(context, project / "build/texture_correction")
+        self.assertNotEqual(preparation, build)
+        self.assertEqual(build, build_pipeline.texture_correction_workspace_root(context, project / "build/texture_correction"))
+        self.assertLess(len(str(preparation / build_pipeline._short_digest("a.zip") / member)), 260)
 
     def test_non_power_of_two_dds_falls_back_to_generated_png(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -1432,7 +1437,7 @@ class TextureCorrectionIntegrationTests(unittest.TestCase):
                 patch("mesh_segmentation_transform.beamxp_transform_sym_mesh_POC.scan_vehicle_archive", return_value=object()) as scan,
                 patch("mesh_segmentation_transform.beamxp_transform_sym_mesh_POC.extract_archive_member", return_value=tmp / "source.dae"),
                 patch("mesh_segmentation_transform.beamxp_transform_sym_mesh_POC.load_dae", return_value=loaded) as load,
-                patch("mesh_segmentation_transform.mirror_texture_for_rhd.export_parts_preview", side_effect=previews) as export,
+                patch("mesh_segmentation_transform.prepared_correction.export_prepared_parts", side_effect=previews) as export,
             ):
                 report = core.export_texture_correction_artifacts(
                     context,
@@ -1525,7 +1530,7 @@ class TextureCorrectionIntegrationTests(unittest.TestCase):
                     side_effect=texture_bindings,
                 ),
                 patch(
-                    "mesh_segmentation_transform.mirror_texture_for_rhd.export_parts_preview",
+                    "mesh_segmentation_transform.prepared_correction.export_prepared_parts",
                     return_value=preview,
                 ) as export,
             ):
@@ -1618,7 +1623,7 @@ class TextureCorrectionIntegrationTests(unittest.TestCase):
                 patch("mesh_segmentation_transform.beamxp_transform_sym_mesh_POC.scan_vehicle_archive", return_value=object()),
                 patch("mesh_segmentation_transform.beamxp_transform_sym_mesh_POC.extract_archive_member", return_value=tmp / "source.dae"),
                 patch("mesh_segmentation_transform.beamxp_transform_sym_mesh_POC.load_dae", return_value=loaded),
-                patch("mesh_segmentation_transform.mirror_texture_for_rhd.export_parts_preview", return_value=preview),
+                patch("mesh_segmentation_transform.prepared_correction.export_prepared_parts", return_value=preview),
             ):
                 report = core.export_texture_correction_artifacts(
                     context,

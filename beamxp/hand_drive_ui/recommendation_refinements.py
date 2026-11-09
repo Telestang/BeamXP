@@ -142,7 +142,7 @@ def refine_shapes(context, recommendations, center_x, text_by_id, evidence=None)
     recommendations[:] = [row for row in recommendations if row["object_id"] not in unknown_cages]
 
 
-def skip_trim_with_selector(context, evidence, recommendations):
+def skip_trim_with_selector(context, evidence, recommendations, *, target_ids=None):
     """2026-09-12: Only trim whose declaring assemblies all have skipped selectors follows Skip."""
     rows = {str(row["object_id"]): row for row in recommendations if row.get("kind") == "single"}
     selectors = {}
@@ -156,6 +156,8 @@ def skip_trim_with_selector(context, evidence, recommendations):
         if controls:
             selectors[part] = all(mesh in rows and rows[mesh]["mode"] == core.MODE_SKIP for mesh in controls)
     for mesh, row in rows.items():
+        if target_ids is not None and mesh not in target_ids:
+            continue
         text = recommendation_text(context, mesh)
         if not recommendation_matches(text, TRIM_PATTERNS) or recommendation_matches(text, KNOB_PATTERNS + STAND_PATTERNS):
             continue

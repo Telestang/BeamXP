@@ -25,6 +25,33 @@ def test_sources_follow_resolved_node_names_and_material_scope():
                       ("replacement", "replacement_alias")),)
 
 
+def test_binding_diagnostics_preserve_frozen_layer_sharing_without_aliasing_bindings():
+    from dataclasses import asdict, replace
+
+    from beamxp.texture_preparation import _binding_snapshot
+    from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+    from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (
+        ArchiveMaterialPreviewLayer,
+    )
+
+    layers = (ArchiveMaterialPreviewLayer("colour", (1., .5, .25, 1.), "opacity"),)
+    first = rhd.MaterialTextureLayerBinding("dash", "interior", "materials", "colour", "colour", layers)
+    second = replace(first, texture_reference="normal", texture_member="normal", kind="normal")
+    distinct = replace(first, preview_layers=(replace(layers[0]),))
+    snapshots = {}
+    a, b, c = (_binding_snapshot(binding, snapshots) for binding in (first, second, distinct))
+    assert (a, b, c) == (asdict(first), asdict(second), asdict(distinct))
+    assert a is not b and a is not c
+    assert a["preview_layers"] is b["preview_layers"]
+    assert a["preview_layers"] is not c["preview_layers"]
+    assert a["preview_layers"][0] is not c["preview_layers"][0]
+    a["texture_member"] = "changed diagnostic"
+    a["preview_layers"][0]["base_colour_reference"] = "changed snapshot"
+    assert first.texture_member == "colour" and second.texture_member == "normal"
+    assert layers[0].base_colour_reference == "colour"
+    assert c == asdict(distinct)
+
+
 def test_only_latest_request_runs_and_stale_result_is_not_published():
     started, release = Event(), Event()
     completed = Queue()
@@ -73,6 +100,64 @@ def test_close_cancels_running_work_without_publishing():
     completed.assert_not_called()
 
 
+def test_equivalent_pending_texture_work_finishes_then_uses_latest_placement():
+    started, release = Event(), Event()
+    completed = Queue()
+    calls, corrections = [], []
+    context = object()
+
+    def prepare(_context, scene, cancelled, *, on_materials):
+        calls.append(scene)
+        if scene == "old placement":
+            started.set()
+            assert release.wait(3)
+            assert not cancelled.is_set()
+            corrections.append("shared pixels")
+            on_materials({"progress_only": True, "progress_fraction": .6})
+        assert corrections == ["shared pixels"]
+        return scene
+
+    worker = LatestTexturePreparation(lambda *args: completed.put(args), prepare, progressive=True)
+    try:
+        worker.submit("A", context, "old placement", reuse_key="same inputs")
+        assert started.wait(3)
+        worker.submit("B", context, "intermediate placement", reuse_key="same inputs")
+        worker.submit("C", context, "latest placement", reuse_key="same inputs")
+        release.set()
+        assert completed.get(timeout=3) == ("C", {"progress_only": True, "progress_fraction": .6}, None)
+        assert completed.get(timeout=3) == ("C", "latest placement", None)
+        assert calls == ["old placement", "latest placement"]
+        assert completed.empty()
+    finally:
+        release.set()
+        worker.close()
+
+
+def test_changed_texture_inputs_cancel_work_even_with_same_context():
+    started, release = Event(), Event()
+    completed = Queue()
+    context = object()
+
+    def prepare(_context, scene, cancelled):
+        if scene == "old":
+            started.set()
+            assert release.wait(3)
+            assert cancelled.is_set()
+        return scene
+
+    worker = LatestTexturePreparation(lambda *args: completed.put(args), prepare)
+    try:
+        worker.submit("A", context, "old", reuse_key="old correction")
+        assert started.wait(3)
+        worker.submit("B", context, "new", reuse_key="changed correction")
+        release.set()
+        assert completed.get(timeout=3) == ("B", "new", None)
+        assert completed.empty()
+    finally:
+        release.set()
+        worker.close()
+
+
 def test_materials_can_publish_before_detection_finishes_and_cancel_drops_final():
     completed = Queue()
     release = Event()
@@ -117,6 +202,64 @@ class Harness(TexturePreparationMixin):
         self.context = object()
         self.worker_running = False
         self._texture_preparer = Mock()
+
+
+def test_ui_worker_publishes_only_finished_textures(monkeypatch):
+    started, release = Event(), Event()
+    final = {"render_materials": ["finished"], "errors": (), "pending": False}
+
+    def prepare(_context, _scene, _cancelled, *, on_materials=None):
+        if on_materials is not None:
+            on_materials({"render_materials": ["partial"], "pending": True})
+        started.set()
+        assert release.wait(3)
+        return final
+
+    monkeypatch.setattr("beamxp.hand_drive_ui.texture_preparation.prepare_textured_scene", prepare)
+    app = Harness()
+    app._texture_preparer = None
+    app.worker_queue, app.viewer, app.busy_progress = Queue(), Mock(), Mock()
+    scene = SimpleNamespace(texture_sources=(TextureSource("source.zip", "car.dae", ("dash",)),))
+    try:
+        app._schedule_texture_preparation(scene)
+        assert started.wait(3)
+        assert app.worker_queue.empty()
+        app.viewer.set_texture_correction_pending.assert_called_once_with(None)
+        app.viewer.set_texture_materials.assert_not_called()
+        assert not app.busy_progress.mock_calls
+        release.set()
+        kind, payload = app.worker_queue.get(timeout=3)
+        assert kind == "texture_preparation_done"
+        app._handle_texture_preparation_done(payload)
+        app.viewer.set_texture_materials.assert_called_once_with(["finished"], pending=False)
+        assert app.worker_queue.empty()
+    finally:
+        release.set()
+        app._texture_preparer.close()
+        app._texture_preparer._thread.join(timeout=3)
+
+
+def test_geometry_request_detaches_stale_results_without_cancelling_textures_or_touching_progress():
+    app = Harness()
+    app.viewer = Mock()
+    app._set_texture_activity = Mock()
+    app._reset_progress = Mock()
+    app._advance_progress = Mock()
+    app._texture_progress_running = True
+    app._texture_preparation_key = old_key = (id(app.context), "old source", 1)
+    app.texture_preparation_result = {"old": True}
+    app._begin_preview_update("new placement")
+    app._texture_preparer.cancel.assert_not_called()
+    app._set_texture_activity.assert_called_once_with(True)
+    app.viewer.set_texture_pending.assert_called_once_with(True)
+    app._reset_progress.assert_not_called()
+    app._advance_progress.assert_not_called()
+    assert app._preview_geometry_pending
+    assert app._texture_preparation_key is None
+    app._handle_texture_preparation_done((old_key, {"scene": object(), "errors": ()}, None))
+    app.viewer.show_scene.assert_not_called()
+    app._begin_preview_update("new placement")
+    app._reset_progress.assert_not_called()
 
 
 def test_ui_rejects_stale_results_and_deduplicates_sources():

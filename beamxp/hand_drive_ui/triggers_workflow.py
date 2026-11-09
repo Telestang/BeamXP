@@ -224,7 +224,9 @@ class TriggersWorkflowMixin:
         """
         return mode_label(self._effective_trigger_mode(row))
 
-    def _trigger_offset_display(self, row: dict[str, object], axis: str = "X") -> str:
+    def _trigger_offset_display(
+        self, row: dict[str, object], axis: str = "X", *, manual_delta: bool | None = None,
+    ) -> str:
         """The box's Move X cell.
 
         Open on the transforms that move the box -- the whole distance for a
@@ -240,7 +242,7 @@ class TriggersWorkflowMixin:
         return offset_display(
             mode if mode in core.TRIGGER_OFFSET_MODES else core.MODE_SKIP,
             row.get("offset" if axis == "X" else "offset" + axis),
-            manual_delta=self.manual_delta_enabled.get(), axis=axis,
+            manual_delta=self.manual_delta_enabled.get() if manual_delta is None else manual_delta, axis=axis,
         )
 
     def _trigger_auto_owners(self):
@@ -249,7 +251,17 @@ class TriggersWorkflowMixin:
             return None
         if not self._ensure_trigger_data():
             return None
-        return self.trigger_owner_cache[1] if self.trigger_owner_cache else None
+        cached = self.trigger_owner_cache
+        return cached[1] if cached is not None and cached[0] == self._trigger_data_key() else None
+
+    def _trigger_answers_complete(self, scope) -> bool:
+        # 2026-11-08: Explicit answers (including Skip) and twinned boxes do
+        # not use mesh attribution. Only a completed source scan proves this.
+        cached = self._trigger_box_cache
+        if cached is None or cached[0] != scope:
+            return False
+        chosen = core.trigger_mode_map(self.conversion)
+        return all(box.get("twinned") or box["key"] in chosen for box in cached[1])
 
     def _trigger_data_key(self):
         if self.context is None:
@@ -258,6 +270,9 @@ class TriggersWorkflowMixin:
         if not configs:
             return None
         modes = core.active_part_modes(self.conversion)
+        dependencies = getattr(self, "_trigger_mesh_dependencies", None)
+        if dependencies is not None and dependencies[0] == (id(self.context), configs):
+            modes = {mesh: mode for mesh, mode in modes.items() if mesh in dependencies[1]}
         return (id(self.context), configs, frozenset(modes.items()))
 
     def _ensure_trigger_data(self) -> bool:
@@ -267,6 +282,8 @@ class TriggersWorkflowMixin:
             return True
         owners = self.trigger_owner_cache
         boxes = self._trigger_box_cache
+        if self._trigger_answers_complete(key[:2]):
+            return True
         if owners is not None and owners[0] == key and boxes is not None and boxes[0] == key[:2]:
             return True
         if self.trigger_data_running:
@@ -285,6 +302,7 @@ class TriggersWorkflowMixin:
     def _prepare_trigger_data(cls, context, configs, modes, boxes=None):
         if boxes is None:
             boxes = cls._collect_trigger_boxes(context, configs)
+        dependencies = None
         try:
             selected = core.selected_parts_for_config(context, configs[0])
             owners = core.trigger_owners_for_config(
@@ -297,7 +315,15 @@ class TriggersWorkflowMixin:
             )
         except Exception:
             owners = ([], {}, [])
-        return boxes, owners
+        else:
+            try:
+                from .trigger_dependencies import owner_mesh_dependencies
+                dependencies = owner_mesh_dependencies(context, selected)
+            except Exception:
+                # 2026-11-08: Failed dependency discovery retains the broad
+                # modes key; it must not discard valid ownership predictions.
+                pass
+        return boxes, owners, dependencies
 
     def _handle_trigger_data_done(self, payload):
         seq, key, completed = payload
@@ -306,13 +332,15 @@ class TriggersWorkflowMixin:
             self._ensure_trigger_data()
             return
         try:
-            boxes, owners = completed.result()
+            boxes, owners, dependencies = completed.result()
         except Exception as exc:
-            boxes, owners = [], ([], {}, [])
+            boxes, owners, dependencies = [], ([], {}, []), None
             self.status_var.set(f"Trigger preparation failed: {exc}")
         self._trigger_box_cache = (key[:2], boxes)
-        self.trigger_owner_cache = (key, owners)
-        self._refresh_triggers()
+        if dependencies is not None:
+            self._trigger_mesh_dependencies = (key[:2], dependencies)
+        self.trigger_owner_cache = (self._trigger_data_key(), owners)
+        self._refresh_triggers_if_needed()
         self._refresh_viewer()
         self._schedule_mesh_scene(immediate=True)
 
@@ -322,36 +350,85 @@ class TriggersWorkflowMixin:
         self.trigger_data_seq += 1
         self.trigger_owner_cache = None
         self._trigger_box_cache = None
+        self._trigger_mesh_dependencies = None
+        self._trigger_refresh_key = None
+        self._trigger_table_presentation = None
+
+    def _trigger_presentation_key(self):
+        data_key = self._trigger_data_key()
+        if data_key is not None and self._trigger_answers_complete(data_key[:2]):
+            data_key = data_key[:2]
+        return (
+            data_key,
+            frozenset(core.trigger_mode_map(self.conversion).items()),
+            *(frozenset(core.trigger_offset_map(self.conversion, axis).items()) for axis in "XYZ"),
+            self.manual_delta_enabled.get(), self.trigger_filter_var.get().strip().lower(),
+        )
+
+    def _refresh_triggers_if_needed(self) -> None:
+        """2026-11-08: Mesh-only edits leave unrelated trigger rows untouched."""
+        if not hasattr(self, "trigger_tree"):
+            return
+        if self._trigger_presentation_key() != getattr(self, "_trigger_refresh_key", None):
+            self._refresh_triggers()
 
     def _refresh_triggers(self) -> None:
         with timed_ui("_refresh_triggers"):
             if not hasattr(self, "trigger_tree"):
                 return
-            keep = set(self.trigger_tree.selection())
-            for item in self.trigger_tree.get_children():
-                self.trigger_tree.delete(item)
-            self.trigger_rows_by_iid = {}
+            writer = getattr(self, "_trigger_rows_writer", None)
             if self.context is None:
+                self.trigger_rows_by_iid = {}
+                self._trigger_refresh_key = None
+                self._trigger_table_scope = None
+                self._trigger_table_presentation = None
+                if writer is not None:
+                    writer.cancel()
+                self.trigger_tree.delete(*self.trigger_tree.get_children())
                 return
+            scope = (id(self.context), tuple(self._selected_variant_names()))
+            if not self._ensure_trigger_data():
+                # 2026-11-08: A pending prediction is not an empty inventory.
+                # Keep rows/selection while a mesh owner's new mode resolves;
+                # rows from a different vehicle/config must not remain editable.
+                if scope != getattr(self, "_trigger_table_scope", None):
+                    if writer is not None:
+                        writer.cancel()
+                    self.trigger_tree.delete(*self.trigger_tree.get_children())
+                    self.trigger_rows_by_iid = {}
+                    self._trigger_table_scope = scope
+                    self._trigger_table_presentation = None
+                    self._trigger_refresh_key = None
+                return
+            from .table_updates import TreeRowsWriter
+
+            if writer is None:
+                writer = self._trigger_rows_writer = TreeRowsWriter(self, self.trigger_tree, self._row_tags)
+            context = self.context
             query = self.trigger_filter_var.get().strip().lower()
-            for index, row in enumerate(self._trigger_rows()):
+            manual_delta = self.manual_delta_enabled.get()
+            rows_by_iid = {}
+            presentation = []
+            for row in self._trigger_rows():
                 label = self._trigger_label(row)
                 mode = self._trigger_mode_label(row)
                 if query and query not in label.lower() and query not in mode.lower():
                     continue
                 row_id = str(row["id"])
-                self.trigger_rows_by_iid[row_id] = row
-                self.trigger_tree.insert(
-                    "",
-                    "end",
-                    iid=row_id,
-                    tags=self._row_tags(index),
-                    values=(label, mode, self._trigger_offset_display(row),
-                            self._trigger_offset_display(row, "Y"), self._trigger_offset_display(row, "Z")),
-                )
-            visible_keep = [item for item in keep if self.trigger_tree.exists(item)]
-            if visible_keep:
-                self.trigger_tree.selection_set(visible_keep)
+                rows_by_iid[row_id] = row
+                presentation.append((row_id, "", (
+                    label, mode,
+                    *(self._trigger_offset_display(row, axis, manual_delta=manual_delta) for axis in "XYZ"),
+                )))
+            self.trigger_rows_by_iid = rows_by_iid
+            self._trigger_refresh_key = self._trigger_presentation_key()
+            identity = (scope, presentation)
+            if identity == getattr(self, "_trigger_table_presentation", None):
+                return
+            self._trigger_table_scope = scope
+            self._trigger_table_presentation = identity
+            writer.submit(presentation, valid=lambda: self.context is context
+                          and tuple(self._selected_variant_names()) == scope[1])
 
     @staticmethod
     def _toggle_tree_selection(tree, item: str) -> None:
@@ -581,7 +658,7 @@ class TriggersWorkflowMixin:
             self._refresh_triggers()
             self._reselect_trigger_rows(boxes)
         if meshes:
-            self._refresh_parts()
+            self._refresh_part_transform_cells(meshes)
             self._refresh_delta_label()
         self._update_detail()
         what = f"Δ{axis} {offset_label(cleaned)}" if cleaned else f"Δ{axis} cleared"
@@ -661,7 +738,7 @@ class TriggersWorkflowMixin:
             self._refresh_triggers()
             self._reselect_trigger_rows(takeable)
         if targets:
-            self._refresh_parts()
+            self._refresh_part_transform_cells(targets)
             self._refresh_delta_label()
         self._update_detail()
         self.status_var.set(

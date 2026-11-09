@@ -288,6 +288,7 @@ class BuildFillLifecycleTests(unittest.TestCase):
     def test_build_starts_empty_without_starting_the_moving_indicator(self) -> None:
         app = FakeApp()
         app.context = object()
+        app.conversion = {}
         app._commit_delta_from_ui = lambda: None
         app._save_app_settings_from_ui = lambda: None
         with patch("beamxp.hand_drive_ui.build_and_preview.threading.Thread"):
@@ -345,6 +346,12 @@ class BuildFillLifecycleTests(unittest.TestCase):
         self.assertFalse(app.busy_progress.shown)
         self.assertLess(app.busy_progress.fraction, 1.0)
         self.assertFalse(app.timers)
+
+    def test_foreground_completion_hides_while_silent_preview_is_active(self) -> None:
+        app = FakeApp()
+        app._texture_progress_running = True
+        app._hide_progress()
+        self.assertFalse(app.busy_progress.shown)
 
     def test_real_widget_fill_keeps_its_left_edge_and_reaches_the_right_edge(self) -> None:
         # 2026-10-22: inspect Tk's drawn element bounds, since numeric values

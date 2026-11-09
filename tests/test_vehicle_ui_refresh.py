@@ -122,13 +122,16 @@ class VehicleLoadDefaultsTests(unittest.TestCase):
             patch("beamxp.hand_drive_ui.vehicle_workflow.plate_generator.prepare_native_plate_designs") as designs,
             patch("beamxp.hand_drive_ui.vehicle_workflow.core.load_or_create_conversion",
                   return_value=(conversion, loaded)),
+            patch("beamxp.hand_drive_ui.vehicle_workflow.core.load_cached_variant_hands", return_value={}),
+            patch("beamxp.hand_drive_ui.variant_metadata.prepare_plate_choices"),
             patch("beamxp.hand_drive_ui.vehicle_workflow.core.clear_parts_cache"),
             patch("beamxp.hand_drive_ui.vehicle_workflow.core.clear_variant_hands_cache"),
             patch("beamxp.hand_drive_ui.vehicle_workflow.core.clear_part_table_caches"),
             patch("beamxp.hand_drive_ui.vehicle_workflow.build_mode_recommendations", return_value=rows) as recommend,
         ):
-            VehicleWorkflowMixin._vehicle_load_worker(app, Path("vehicle.zip"), "vehicle", force_reload, 1)
-        designs.assert_called_once_with(context, app._mods_folder.return_value)
+            VehicleWorkflowMixin._vehicle_load_worker(app, Path("vehicle.zip"), "vehicle", force_reload, 1, Path("mods"))
+        designs.assert_called_once_with(context, Path("mods"))
+        app._mods_folder.assert_not_called()
         message, payload = app.worker_queue.put.call_args.args[0]
         self.assertEqual(message, "vehicle_load_success")
         return app, context, conversion, rows, recommend, payload
@@ -290,7 +293,22 @@ class PartTableCompletionTests(unittest.TestCase):
         WorkerHandlersMixin._handle_part_table_success(app, (2, app.context, "new_table", future))
         self.assertIs(app.part_table_snapshot, snapshot)
         app._refresh_parts.assert_called_once_with(reset_view=True)
+        app._refresh_detail.assert_called_once_with()
+        app._update_detail.assert_not_called()
         app._schedule_part_table_snapshot.assert_not_called()
+
+    def test_parts_completion_refreshes_detail_without_rescheduling_the_preview(self):
+        app = Mock()
+        app.part_refresh_seq = 2
+        app.part_table_snapshot_key = "current"
+        app._part_table_snapshot_key.return_value = "current"
+        app.current_part_ids = ["new_mesh"]
+        future = Future()
+        future.set_result(["new_mesh"])
+        WorkerHandlersMixin._handle_parts_success(app, (2, app.context, False, (), future))
+        self.assertEqual(app.resolved_part_ids, ["new_mesh"])
+        app._refresh_detail.assert_called_once_with()
+        app._update_detail.assert_not_called()
 
     def test_current_worker_failure_is_reported_without_a_retry_loop(self):
         app = self.make_app()

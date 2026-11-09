@@ -101,7 +101,9 @@ class FolderSetupMixin:
 
         def close() -> None:
             self.settings[DISMISSED_SETTING] = bool(dismiss_var.get())
-            core.save_app_settings(self.settings)
+            from .file_tasks import save_settings
+
+            save_settings(self)
             self._folder_setup_rows = {}
             self._folder_setup_modal = None
             modal.destroy()
@@ -162,7 +164,9 @@ class FolderSetupMixin:
             self.mods_folder_var.set(path)
             self.settings["modsFolder"] = path
             self.settings["lastModsFolder"] = path
-        core.save_app_settings(self.settings)
+        from .file_tasks import save_settings
+
+        save_settings(self)
         self._refresh_folder_setup_rows()
         self._refresh_folder_buttons()
         self._start_inventory_scan()

@@ -294,13 +294,15 @@ def trigger_position_key(
     return name, rounded
 
 
-def trigger_offset_value(value: object) -> float | None:
+def trigger_offset_value(value: object, *, allow_zero: bool = False) -> float | None:
     """A per-box Move X override, or None for "use the global delta".
 
     Signed, exactly like a part's ``translateOffset``: positive travels the way
-    the trim converts, negative walks the box back the other way. Zero is not
-    an override -- a box that moves nowhere is what Skip is for -- so it reads
-    as absent rather than pinning the box at the origin of its own frame.
+    the trim converts, negative walks the box back the other way.
+
+    2026-11-05: Zero retains its legacy meaning of absent unless the caller
+    explicitly permits it for X on a record with a Y/Z correction. That vector
+    moves the box without moving it laterally, so Skip cannot represent it.
     """
     if value in (None, ""):
         return None
@@ -308,7 +310,7 @@ def trigger_offset_value(value: object) -> float | None:
         offset = float(value)
     except (TypeError, ValueError):
         return None
-    if offset != offset or offset in (float("inf"), float("-inf")) or offset == 0:
+    if not math.isfinite(offset) or (offset == 0 and not allow_zero):
         return None
     return offset
 
@@ -333,13 +335,16 @@ def normalized_trigger_modes(value: object) -> list[dict[str, object]]:
         # without it, and back, must not silently cost the distance that was
         # dialled in. Only TRIGGER_OFFSET_MODES ever read the number, so one
         # parked on a Skip row does nothing until that row can use it again.
-        offset = trigger_offset_value(entry.get("offset"))
-        if offset is not None:
-            record["offset"] = offset
         for axis in ("Y", "Z"):
             extra = trigger_offset_value(entry.get("offset" + axis))
             if extra is not None:
                 record["offset" + axis] = extra
+        # 2026-11-05: generation.trigger_modes_for_part and preview_trigger_boxes
+        # use the global delta only when X is absent. Preserve an explicit zero
+        # when the other axes move; removing both extras restores legacy cleanup.
+        offset = trigger_offset_value(entry.get("offset"), allow_zero=any(field in record for field in ("offsetY", "offsetZ")))
+        if offset is not None:
+            record["offset"] = offset
         by_key[key] = record
     return [by_key[key] for key in sorted(by_key)]
 
@@ -372,7 +377,10 @@ def trigger_offset_map(
     """
     offsets: dict[tuple[str, tuple[float, float, float]], float] = {}
     for entry in normalized_trigger_modes(conversion.get("triggers")):
-        offset = trigger_offset_value(entry.get("offset" if axis == "X" else "offset" + axis))
+        offset = trigger_offset_value(
+            entry.get("offset" if axis == "X" else "offset" + axis),
+            allow_zero=axis == "X" and any(field in entry for field in ("offsetY", "offsetZ")),
+        )
         key = trigger_position_key(entry["id"], entry["at"])
         if offset is not None and key is not None:
             offsets[key] = offset
@@ -428,7 +436,7 @@ def set_trigger_offset(
     for entry in records:
         if trigger_position_key(entry["id"], entry["at"]) != key:
             continue
-        cleaned = trigger_offset_value(offset)
+        cleaned = trigger_offset_value(offset, allow_zero=axis == "X" and any(field in entry for field in ("offsetY", "offsetZ")))
         field = "offset" if axis == "X" else "offset" + axis
         if cleaned is None:
             entry.pop(field, None)

@@ -171,6 +171,51 @@ def test_gpu_alpha_holes_are_transparent_to_render_and_pick(textured_renderer):
     assert renderer.pick(60, 100, width=200, height=200, **CAMERA, show_textures=True) == "panel"
 
 
+def test_pending_correction_is_grey_without_rebinding_or_releasing_maps(textured_renderer, monkeypatch):
+    from unittest.mock import Mock
+
+    renderer, upload = textured_renderer
+    upload(np.full((16, 16, 4), (255, 0, 0, 255), np.uint8))
+    original = np.asarray(renderer.render(200, 200, **CAMERA, show_textures=True))
+    resident, buffers = dict(renderer.textures.resident), renderer.textures.ibo.read()
+    rebuild = Mock(wraps=renderer.textures.rebuild)
+    monkeypatch.setattr(renderer.textures, "rebuild", rebuild)
+    renderer.textures.set_pending_meshes(None)
+    grey = np.asarray(renderer.render(200, 200, **CAMERA, show_textures=True))
+    assert np.ptp(grey[100, 100, :3]) <= 1
+    assert grey[100, 100, 0] > 100
+    assert original[100, 100, 0] > original[100, 100, 1] + 150
+    assert renderer.pick(100, 100, width=200, height=200, **CAMERA, show_textures=True) == "panel"
+    renderer.textures.set_pending_meshes(())
+    np.testing.assert_array_equal(original, np.asarray(renderer.render(200, 200, **CAMERA, show_textures=True)))
+    assert renderer.textures.resident == resident
+    assert renderer.textures.ibo.read() == buffers
+    rebuild.assert_not_called()
+
+
+def test_pending_mesh_does_not_grey_other_meshes_sharing_its_texture(textured_renderer):
+    from dataclasses import replace
+
+    renderer, upload = textured_renderer
+    scene = replace(renderer.scene,
+                    groups={"panel": [(0, 1, 0, 4)], "other": [(1, 2, 0, 4)]},
+                    surfaces=(Surface("car.zip", "car.dae", "panel", "paint", "paint", 0, 1, "panel"),
+                              Surface("car.zip", "car.dae", "panel", "paint", "paint", 1, 2, "other")))
+    renderer.upload_scene(scene)
+    renderer.set_visible(None)
+    upload(np.full((16, 16, 4), (255, 0, 0, 255), np.uint8))
+    resident = dict(renderer.textures.resident)
+    renderer.textures.set_pending_meshes({"panel"})
+    image = np.asarray(renderer.render(200, 200, **CAMERA, show_stock=True, show_textures=True))
+    assert np.ptp(image[125, 125, :3]) <= 1
+    assert image[75, 75, 0] > image[75, 75, 1] + 150
+    assert renderer.textures.resident == resident
+    renderer.textures.set_pending_meshes(None)
+    renderer.textures.set_pending_meshes(())
+    assert renderer.textures.pending_count == 0
+    assert renderer.textures.resident == resident
+
+
 def test_corrected_pixels_switch_live_and_original_and_skip_keep_source(textured_renderer):
     from beamxp.preview_texture_renderer import decoded_texture_cache
 

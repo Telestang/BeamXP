@@ -188,7 +188,7 @@ class SlotsWorkflowMixin:
                 return self._mesh_instance_label_for_ref(object_id, peers)
             object_id = part_id
         if object_id in peers and self.context is not None and object_id in self.context.objects:
-            return self._part_option_label(object_id, peers)
+            return self._part_display_label(object_id, peers)
         if self.context is not None:
             found = core.part_body_for_context(self.context, object_id)
             if found is not None:
@@ -203,11 +203,11 @@ class SlotsWorkflowMixin:
         config_name = self._focused_slot_config()
         if config_name is None:
             return []
-        try:
-            selected = core.selected_parts_for_config(self.context, config_name)
-        except Exception:
-            return []
-        return [dict(instance) for instance in core.selected_part_instances(selected)]
+        snapshot = self._current_part_table_snapshot()
+        if snapshot is not None:
+            return list(snapshot.get("part_instances", {}).get(config_name, ()))
+        self._schedule_part_table_snapshot()
+        return []
 
     def _side_pair_rows(self) -> list[dict[str, object]]:
         instances = self._part_instances_for_focused_config()
@@ -302,22 +302,28 @@ class SlotsWorkflowMixin:
 
     def _refresh_slots(self) -> None:
         with timed_ui("_refresh_slots"):
-            if hasattr(self, "slot_tree"):
-                keep = set(self.slot_tree.selection())
-                previous_order = list(self.slot_tree.get_children(""))
-                for item in self.slot_tree.get_children():
-                    self.slot_tree.delete(item)
-            else:
-                keep = set()
-                previous_order = []
-            self.side_pair_rows_by_iid = {}
-            if self.context is None:
+            if not hasattr(self, "slot_tree"):
                 return
+            self.side_pair_rows_by_iid = {}
+            writer = getattr(self, "_slot_rows_writer", None)
+            if self.context is None:
+                if writer is not None:
+                    writer.cancel()
+                children = self.slot_tree.get_children()
+                if children:
+                    self.slot_tree.delete(*children)
+                self.current_slot_ids = []
+                self._slot_pending_selection = None
+                return
+            from .table_updates import TreeRowsWriter
+
+            if writer is None:
+                writer = self._slot_rows_writer = TreeRowsWriter(self, self.slot_tree, self._row_tags)
+            source = self.context
             query = self.slot_filter_var.get().strip().lower()
             context = self._side_pair_table_context()
             rows = self._side_pair_table_rows(context)
-            displayed: list[str] = []
-            row_index = 0
+            presentation = []
             for row in rows:
                 values = (
                     row["left"],
@@ -329,25 +335,32 @@ class SlotsWorkflowMixin:
                 ):
                     continue
                 row_id = str(row["id"])
-                displayed.append(row_id)
                 self.side_pair_rows_by_iid[row_id] = row["pair"]
-                self.slot_tree.insert(
-                    "",
-                    "end",
-                    iid=row_id,
-                    tags=self._row_tags(row_index),
-                    values=values,
-                )
-                row_index += 1
-            self.current_slot_ids = displayed
-            self._restore_tree_order(self.slot_tree, previous_order)
-            # 2026-09-07: a pick used to be a half-filled row waiting on a cell,
-            # so a rebuild had to re-stamp its prompt or drop the pick when the
-            # row went. New holds the prompt in the status bar and no row until
-            # both sides are chosen, so a rebuild has nothing to say to it.
-            visible_keep = [item for item in keep if self.slot_tree.exists(item)]
-            if visible_keep:
-                self.slot_tree.selection_set(visible_keep)
+                presentation.append((row_id, "", values))
+            self.current_slot_ids = writer.submit(
+                presentation, valid=lambda: self.context is source,
+                completed=self._finish_slot_selection,
+            )
+
+    def _select_slot_row_when_ready(self, row_id):
+        self._slot_pending_selection = None
+        if self.slot_tree.exists(row_id):
+            self.slot_tree.selection_set([row_id])
+            self.slot_tree.focus(row_id)
+            self.slot_tree.see(row_id)
+        else:
+            self._slot_pending_selection = row_id, self.context, tuple(self.slot_tree.selection())
+
+    def _finish_slot_selection(self):
+        pending = getattr(self, "_slot_pending_selection", None)
+        self._slot_pending_selection = None
+        if pending is None:
+            return
+        row_id, context, previous = pending
+        remaining = tuple(iid for iid in previous if self.slot_tree.exists(iid))
+        if (context is self.context and row_id in self.current_slot_ids
+                and tuple(self.slot_tree.selection()) == remaining and self.slot_tree.exists(row_id)):
+            self._select_slot_row_when_ready(row_id)
 
     def _side_pair_pair_key(self, left: object, right: object) -> tuple[str, str]:
         return tuple(sorted((str(left or ""), str(right or ""))))
@@ -394,11 +407,14 @@ class SlotsWorkflowMixin:
     def _side_pair_table_rows(self, context: dict[str, object]) -> list[dict[str, object]]:
         table_pairs = core.normalized_side_pairs(self.conversion.get("sidePairs"))
         rows: list[dict[str, object]] = []
-        for index, pair in enumerate(table_pairs):
+        for pair in table_pairs:
             if not isinstance(pair, dict):
                 continue
             rows.append({
-                "id": f"pair_{index}",
+                # 2026-11-07: Positional IDs retarget a still-visible row when
+                # another pair is removed while bounded updates are pending.
+                "id": "pair:" + json.dumps([pair.get("kind"), *self._side_pair_pair_key(
+                    pair.get("left"), pair.get("right"))], separators=(",", ":")),
                 "pair": pair,
                 "kind": self._side_pair_kind_label(pair.get("kind")),
                 "left": self._side_pair_label_for(pair.get("left"), context),
@@ -423,6 +439,7 @@ class SlotsWorkflowMixin:
         Remove; the table itself only ever reports.
         """
         self._close_tree_combo_editor()
+        self._slot_pending_selection = None
         if not self._tree_body_click(self.slot_tree, event):
             return None
         item = self.slot_tree.identify_row(event.y)
@@ -617,9 +634,7 @@ class SlotsWorkflowMixin:
             return
         for row_iid, row in rows_by_iid.items():
             if self._side_pair_pair_key(row.get("left"), row.get("right")) == key:
-                self.slot_tree.selection_set([row_iid])
-                self.slot_tree.focus(row_iid)
-                self.slot_tree.see(row_iid)
+                self._select_slot_row_when_ready(row_iid)
                 return
 
     def _commit_side_pair(
@@ -673,7 +688,9 @@ class SlotsWorkflowMixin:
             return
         left = str(pair.get("left") or "")
         right = str(pair.get("right") or "")
-        old_children = list(self.slot_tree.get_children())
+        # 2026-11-07: A previous removal may still await its Tk deletion.
+        # Only currently configured pairs count toward the next-row position.
+        old_children = [row_id for row_id in self.slot_tree.get_children() if row_id in rows_by_iid]
         old_index = old_children.index(iid) if iid in old_children else 0
         self.conversion["sidePairs"] = [
             existing
@@ -684,14 +701,14 @@ class SlotsWorkflowMixin:
         self._refresh_parts()
         self._refresh_slots()
         self._update_detail()
-        next_children = list(self.slot_tree.get_children())
+        next_children = list(self.current_slot_ids)
         if next_children:
             next_iid = next_children[min(old_index, len(next_children) - 1)]
-            self.slot_tree.selection_set([next_iid])
-            self.slot_tree.focus(next_iid)
-            self.slot_tree.see(next_iid)
+            self._select_slot_row_when_ready(next_iid)
         else:
+            self._slot_pending_selection = None
             self.slot_tree.selection_set([])
+            self.slot_tree.focus("")
         context = self._side_pair_table_context()
         self.status_var.set(
             f"Removed equivalent parts: {self._side_pair_label_for(left, context)} <-> "
@@ -746,16 +763,20 @@ class SlotsWorkflowMixin:
     def _focused_mesh_instance_candidates(self) -> list[dict[str, object]]:
         if self.context is None or not hasattr(self, "part_tree"):
             return []
-        label_universe = self._side_pair_mesh_candidates()
+        # 2026-11-07: All labels are already a single batch in the table;
+        # scanning the complete mesh list once for every candidate stalls Tk.
+        rows = getattr(self, "part_instance_rows", {})
+        cached_labels = getattr(self, "part_row_labels", {})
+        labels = (self._part_display_label_map(self._side_pair_mesh_candidates())
+                  if any(row_id not in cached_labels for row_id in rows) else {})
         candidates: list[dict[str, object]] = []
         # 2026-09-07: every row the table holds, not just the ones its filter is
         # showing. The Equivalent Parts modal offers this list, and the filter
         # typed to find the first part would otherwise hide its counterpart.
-        for row_id in getattr(self, "part_instance_rows", {}):
+        for row_id, row in rows.items():
             mesh_id = self._part_row_mesh_id(row_id)
             if mesh_id not in self.context.objects:
                 continue
-            row = getattr(self, "part_instance_rows", {}).get(row_id, {})
             candidates.append({
                 "ref": self._part_row_side_ref(row_id),
                 "part_id": mesh_id,
@@ -764,56 +785,23 @@ class SlotsWorkflowMixin:
                 "slot_id": str(row.get("slot_id") or ""),
                 "owner_part_id": str(row.get("part_id") or ""),
                 "kind": self._default_side_pair_kind(mesh_id, ""),
-                "label": self._part_row_label(str(row_id), mesh_id, label_universe),
+                "label": cached_labels.get(str(row_id))
+                    or self._part_row_label_from_cache(row, labels),
                 "position": row.get("position"),
             })
         if candidates:
             return candidates
-        if self.context is None:
-            return []
-        config_name = self._focused_slot_config()
-        if config_name is None:
-            return []
-        try:
-            instances = core.selected_mesh_transform_instances_for_config(self.context, config_name)
-        except Exception:
-            return []
-        vehicle_numbering = self._vehicle_mesh_instance_numbering()
-        candidates: list[dict[str, object]] = []
-        for instance in instances:
-            mesh_id = instance.mesh_id
-            base_label = self._part_display_label(mesh_id, self._side_pair_mesh_candidates())
-            label = base_label
-            number_key = self._mesh_instance_number_key(instance)
-            mesh_numbering = vehicle_numbering.get(mesh_id, {})
-            display_count = len(mesh_numbering) if mesh_numbering else instance.count_for_mesh
-            display_ordinal = mesh_numbering.get(number_key, instance.ordinal_for_mesh)
-            if display_count > 1:
-                label = f"{label} #{display_ordinal}"
-            candidates.append({
-                "ref": instance.instance_id,
-                "part_id": mesh_id,
-                "mesh_id": mesh_id,
-                "slot_path": instance.slot_path,
-                "slot_id": instance.slot_id,
-                "owner_part_id": instance.part_id,
-                "kind": self._default_side_pair_kind(mesh_id, ""),
-                "label": label,
-                "position": instance.position,
-            })
-        candidates.sort(
-            key=lambda item: (
-                str(item.get("kind") or ""),
-                str(item.get("label") or "").lower(),
-                str(item.get("slot_path") or ""),
-            )
-        )
-        return candidates
+        # 2026-11-07: The initial table request owns instance resolution.
+        # Its completion refreshes this list; never walk JBeam from a modal.
+        self._schedule_part_table_snapshot()
+        return []
 
     def _side_pair_source_candidates(self) -> list[dict[str, object]]:
         candidates = self._focused_mesh_instance_candidates()
         if candidates:
             return candidates
+        mesh_ids = self._side_pair_mesh_candidates()
+        labels = self._part_display_label_map(mesh_ids)
         return [
             {
                 "ref": object_id,
@@ -821,9 +809,9 @@ class SlotsWorkflowMixin:
                 "mesh_id": object_id,
                 "slot_path": "",
                 "kind": self._default_side_pair_kind(object_id, ""),
-                "label": self._part_display_label(object_id, self._side_pair_mesh_candidates()),
+                "label": labels[object_id],
             }
-            for object_id in self._side_pair_mesh_candidates()
+            for object_id in mesh_ids
         ]
 
     def _side_pair_source_option_maps(

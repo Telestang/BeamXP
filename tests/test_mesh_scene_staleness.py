@@ -12,11 +12,26 @@ of the preview until the app was restarted.
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from beamxp.hand_drive_ui.build_and_preview import BuildAndPreviewMixin
 from beamxp.hand_drive_ui.texture_preparation import TexturePreparationMixin
 from beamxp.hand_drive_ui.variant_workflow import VariantWorkflowMixin
+
+
+def test_viewer_only_part_entries_do_not_invalidate_geometry_snapshot():
+    app = SimpleNamespace(
+        conversion={"parts": {"dash": {"mode": "mirror"}}},
+        _mesh_scene_config=lambda: "trim", _selected_preview_output_name=lambda: "trim_rhd",
+        _selected_extra_preview_ids=list,
+    )
+    before = BuildAndPreviewMixin._mesh_scene_snapshot(app)
+    app.conversion["parts"].update(empty={}, hidden={"viewerVisible": False}, solo={"viewerSolo": True})
+    assert BuildAndPreviewMixin._mesh_scene_snapshot(app) == before
+    assert app.conversion["parts"]["hidden"] == {"viewerVisible": False}
+    app.conversion["parts"]["hidden"]["mode"] = "mirror"
+    assert BuildAndPreviewMixin._mesh_scene_snapshot(app) != before
 
 
 class FakeFuture:
@@ -109,7 +124,7 @@ class MeshSceneStalenessTests(unittest.TestCase):
         app._schedule_texture_preparation.assert_called_once_with("existing geometry")
         self.assertEqual(app.dispatched, [])
 
-    def test_config_selection_starts_progress_and_invalidates_textures_while_a_scene_is_running(self):
+    def test_config_selection_invalidates_textures_without_progress_while_a_scene_is_running(self):
         class ProgressHarness(TexturePreparationMixin, Harness):
             pass
 
@@ -122,9 +137,13 @@ class MeshSceneStalenessTests(unittest.TestCase):
         app._texture_preparer = Mock()
         old = app._texture_preparation_key = (id(app.context), "old texture request")
         app._remember_preview_output = Mock()
+        app.preview_output_var = Mock(get=lambda: "trim")
         app._refresh_box_preview, app._invalidate_slot_usage, app._refresh_parts = Mock(), Mock(), Mock()
         VariantWorkflowMixin._preview_output_selected(app)
         self.assertTrue(app._texture_progress_running)
+        self.assertFalse(app.busy_progress.mock_calls)
+        app._reset_progress.assert_not_called()
+        app._advance_progress.assert_not_called()
         self.assertTrue(app._preview_geometry_pending)
         self.assertTrue(app.mesh_scene_pending)
         self.assertIsNone(app._texture_preparation_key)

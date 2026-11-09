@@ -309,6 +309,11 @@ def selected_variant_targets(
     return targets, skipped
 
 
+def selected_variant_targets_and_source_hands(context, conversion):
+    """2026-11-07: Expose export's full target resolution to background preparation."""
+    return _selected_variant_targets_and_source_hands(context, conversion)
+
+
 def _selected_variant_targets_and_source_hands(
     context: VehicleContext,
     conversion: dict[str, object],
@@ -385,22 +390,9 @@ def split_authored_hand_drive_targets(
     still needs the generated mirroring pass, so the two run together on the
     same variant instead of one displacing the other.
     """
-    generated: dict[str, str] = dict(variant_targets)
-    authored: dict[str, dict[str, object]] = {}
-    source_hands = source_hands or {}
-    for config_name, target_hand in sorted(variant_targets.items()):
-        source_hand = source_hands.get(config_name)
-        if source_hand is None:
-            source_hand = effective_source_hand(context, conversion, config_name)
-        group = find_hand_authored_opposite_group(
-            context,
-            config_name,
-            source_hand,
-            target_hand,
-        )
-        if group is not None:
-            authored[config_name] = group
-    return generated, authored
+    from beamxp import hand_drive_core as core
+    from beamxp.build_preparation import prepared_authored_groups
+    return dict(variant_targets), prepared_authored_groups(core, context, conversion, variant_targets, source_hands)
 
 
 def generated_mesh_scope(
@@ -588,7 +580,7 @@ def _short_digest(value: str, length: int = 8) -> str:
     return hashlib.blake2b(value.lower().encode("utf-8"), digest_size=8).hexdigest()[:length]
 
 
-def texture_correction_workspace_root(context: VehicleContext) -> Path:
+def texture_correction_workspace_root(context: VehicleContext, artifact_root: Path | None = None) -> Path:
     """Where the exporter unpacks the textures it is about to read.
 
     Deliberately not under the project directory. Every texture is opened by
@@ -606,7 +598,13 @@ def texture_correction_workspace_root(context: VehicleContext) -> Path:
     archive its own directory. It is scratch: ``clean_dir`` empties it at the
     start of every export and nothing reads from it afterwards.
     """
-    root = Path(tempfile.gettempdir()) / "bxw" / _short_digest(str(context.project_dir))
+    # 2026-11-07: Background preparation and Build can overlap while a cancelled
+    # worker exits. Their separate destinations must also own separate source
+    # extractions; cleaning one must never delete another worker's open maps.
+    identity = str(context.project_dir)
+    if artifact_root is not None:
+        identity += "\0" + str(artifact_root.resolve())
+    root = Path(tempfile.gettempdir()) / "bxw" / _short_digest(identity)
     return root
 
 
@@ -623,6 +621,8 @@ def export_texture_correction_artifacts(
     bc7_quality: str | None = None,
     uv_flipped_materials: Mapping[str, frozenset[str]] | None = None,
     steering_columns: tuple = (),
+    prepare_only: bool = False,
+    check: Callable[[], None] = lambda: None,
 ) -> dict[str, object]:
     """Run the standalone atlas-correction exporter for marked meshes.
 
@@ -633,7 +633,14 @@ def export_texture_correction_artifacts(
     into the vehicle folder by _prepare_texture_correction_materials, so the
     rest has no business in the package: on the Ardente it was 1.01 GB of a
     1.20 GB zip, 842 MB of that in PNGs nothing loads.
+
+    2026-11-07: ``prepare_only`` completes the same geometry/pixel work without
+    encoding game textures. Preview, background preparation and Build consume
+    the shared prepared result; each caller keeps its own output directory.
     """
+    from concurrent.futures import CancelledError
+    from multiprocessing import current_process
+
     selected = sorted({str(mesh_id) for mesh_id in mesh_ids if str(mesh_id) in context.objects})
     report: dict[str, object] = {
         "enabled": bool(selected),
@@ -655,9 +662,9 @@ def export_texture_correction_artifacts(
             DEFAULT_CONFIG as DEFAULT_MSER_CONFIG,
             DEFAULT_RELIEF_DETECTION_CONFIG,
             DEFAULT_RHD_CONFIG,
-            export_parts_preview,
             texture_bindings_for_parts,
         )
+        from mesh_segmentation_transform.prepared_correction import export_prepared_parts
         from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (
             extract_archive_member,
             load_dae,
@@ -677,7 +684,10 @@ def export_texture_correction_artifacts(
         # because a pool puts the work beyond reach of anything that patched
         # build_rhd_texture, which the tuning harness and much of the suite do;
         # a build patches nothing, so it opts in and lets the count be chosen.
-        texture_job_workers=0,
+        # 2026-11-08: Live preparation already runs in a daemonic process,
+        # which cannot create the detector's child pool on a cold cache.
+        # Keep its exact material groups serial; normal exports still fan out.
+        texture_job_workers=1 if prepare_only and current_process().daemon else 0,
         # The encoder tier is the user's speed/quality choice for this build.
         bc7_profile=bc7_quality or DEFAULT_RHD_CONFIG.bc7_profile,
         # Nothing in a build reads the inspection PNG: materials are wired from
@@ -715,12 +725,13 @@ def export_texture_correction_artifacts(
     deferred_forced_scope: dict[tuple[Path, str], set[str]] = {}
 
     output_dir = artifact_root
-    workspace_root = texture_correction_workspace_root(context)
+    workspace_root = texture_correction_workspace_root(context, artifact_root)
     clean_dir(workspace_root)
     output_dir.mkdir(parents=True, exist_ok=True)
     archive_cache: dict[Path, object] = {}
 
     for (source_zip, dae_member), source_meshes in sorted(by_source.items(), key=lambda item: (str(item[0][0]).lower(), item[0][1].lower())):
+        check()
         try:
             archive = archive_cache.get(source_zip)
             if archive is None:
@@ -737,6 +748,8 @@ def export_texture_correction_artifacts(
                 )
                 archive_cache[source_zip] = archive
             loaded = load_dae(extract_archive_member(archive, dae_member))
+        except CancelledError:
+            raise
         except Exception as exc:
             report["failures"].append(
                 {
@@ -831,7 +844,7 @@ def export_texture_correction_artifacts(
             )
 
         try:
-            preview = export_parts_preview(
+            preview = export_prepared_parts(
                 archive,
                 loaded,
                 parts,
@@ -846,6 +859,8 @@ def export_texture_correction_artifacts(
                 texture_part_scope=texture_parts,
                 uv_flipped_materials=uv_flipped_materials,
                 progress=progress_events,
+                prepare_only=prepare_only,
+                check=check,
             )
             (job_dir / "texture_correction.log").write_text(
                 "\n".join(log_lines) + ("\n" if log_lines else ""),
@@ -933,6 +948,8 @@ def export_texture_correction_artifacts(
                         else ""
                     )
                 )
+        except CancelledError:
+            raise
         except Exception as exc:
             if log_lines:
                 (job_dir / "texture_correction.log").write_text(
@@ -970,6 +987,9 @@ def export_texture_correction_artifacts(
             texture_member_scope_by_source=deferred_forced_scope,
             bc7_quality=bc7_quality,
             uv_flipped_materials=uv_flipped_materials,
+            steering_columns=steering_columns,
+            prepare_only=prepare_only,
+            check=check,
         )
         for key in ("jobs", "missing", "failures"):
             values = forced_report.get(key, [])
@@ -5445,164 +5465,34 @@ def build_batch(
             + ". Choose a plate design, enter a registration, or change a physical plate."
         )
 
-    object_modes: dict[str, str] = {}
-    structural_sources: dict[str, str] = {}
-    node_mirror_map: dict[str, str] = {}
-    translated_prop_meshes: set[str] = set()
-    mirrored_prop_meshes: set[str] = set()
-    structural_prop_meshes: set[str] = set()
-    mirror_position_prop_meshes: set[str] = set()
-    mirror_position_flexbody_meshes: set[str] = set()
-    translated_flexbody_meshes: set[str] = set()
-    translate_magnitudes: dict[str, float] = {}
-    texture_flip_ids: set[str] = set()
-    texture_correction_ids: set[str] = set()
-    texture_correction_targets: dict[str, set[str]] = {}
-    texture_correction_source_ids: set[str] = set()
-    shared_atlas_dependency_targets: dict[str, set[str]] = {}
-    force_mirrored_dependency_ids: set[str] = set()
-    whole_mesh_mirror_ids: set[str] = set()
-    flexbody_meshes: set[str] = set()
-    prop_meshes: set[str] = set()
-    origin_repairs: dict[str, tuple[float, float, float]] = {}
-    if generated_variant_targets:
-        object_modes = active_part_modes(conversion)
-        from beamxp import hand_drive_core as core
-        from beamxp.prop_origin_repair import repairs, preview_shifts
-        origin_repairs = repairs(core, context, conversion)
-        # 2026-11-04: Origin repair is independent of movement. A skipped prop
-        # still needs a generated mesh and owning part to carry the repair.
-        for mesh in origin_repairs:
-            object_modes.setdefault(mesh, MODE_SKIP)
-        # 2026-11-01: A splice replaces the selected mesh's whole-object
-        # transform; its mixed retained/mirrored faces cannot use a whole
-        # mirrored-atlas correction either. Saved choices remain intact.
-        from beamxp.exhaust.settings import normalized as normalized_exhaust_reroute
-        exhaust_setting = normalized_exhaust_reroute(conversion.get("exhaustReroute"))
-        if exhaust_setting["enabled"]:
-            object_modes.pop(exhaust_setting["mesh"], None)
-        # A vehicle whose every converted trim is fully covered by an authored
-        # swap needs no transformed parts at all, so an empty mode set is only
-        # an error when nothing authored is carrying the conversion.
-        swap_driven = bool(authored_groups or slot_pair_plans or exhaust_setting["enabled"])
-        if not object_modes and not swap_driven:
-            raise RuntimeError(
-                "Converted outputs require at least one mesh or slot change"
-            )
-        selected_configs = sorted(generated_variant_targets)
-        flexbody_meshes, prop_meshes, _all_meshes = selected_mesh_roles(context, selected_configs)
-        mesh_scope = generated_mesh_scope(
-            context, selected_configs, authored_groups, slot_pair_plans
-        )
-        # Empty means unfiltered, so decide that before anything is added to it.
-        filter_by_scope = bool(mesh_scope)
-        # 2026-10-21: a part an Equivalent Parts plan fits keeps its Swap Mesh
-        # (see slot_plan_placed_parts), so its swapped meshes stay in scope even
-        # where the plan covers the parts that used to render them.
-        placed_modes = placed_swap_mesh_modes(object_modes)
-        for config_name in selected_configs:
-            for part_id in slot_plan_placed_parts(
-                context, config_name, slot_pair_plans.get(config_name)
-            ):
-                mesh_scope.update(
-                    part_mesh_names_for_context(context, part_id) & placed_modes.keys()
-                )
-        # 2026-10-22: a relocated flexbody whose twin is swapped from it renders
-        # the twin's output (see _relocation_clone_body), so the twin is baked
-        # and the mesh keeps its own mode -- forcing Mirror on it would replace
-        # its Swap Mesh output with its own reflection under the same name.
-        swap_reflections = swap_mesh_reflections(
-            object_modes, structural_mirror_sources(context, conversion, object_modes)
-        )
-        relocated = relocation_meshes(context, slot_pair_plans)
-        reflected_by_twin = {
-            mesh for mesh in relocated if mesh in swap_reflections and mesh not in prop_meshes
-        }
-        mesh_scope.update(swap_reflections[mesh] for mesh in reflected_by_twin)
-        if filter_by_scope:
-            object_modes = {mesh: mode for mesh, mode in object_modes.items() if mesh in mesh_scope}
-        origin_repairs = {mesh: pivot for mesh, pivot in origin_repairs.items() if mesh in object_modes}
-        # 2026-11-04: Validate DAE origin/geometry support before build output is
-        # replaced, using the same normalization that supplies the preview.
-        preview_shifts(core, context, origin_repairs)
-        prop_meshes.update(origin_repairs)
-        for mesh in relocated - reflected_by_twin:
-            object_modes[mesh] = MODE_MIRROR
-        if not object_modes and not swap_driven:
-            raise RuntimeError(
-                "No mesh or slot changes apply to the converted trims"
-            )
-        texture_flip_ids = texture_flip_mesh_ids(context, object_modes)
-        object_modes = fallback_structural_part_modes(
-            context,
-            conversion,
-            object_modes,
-            selected_configs=selected_configs,
-        )
-        if exhaust_setting["enabled"]:
-            object_modes.pop(exhaust_setting["mesh"], None)
-            texture_flip_ids.discard(exhaust_setting["mesh"])
-        # Read once the modes are final: the correction only applies to a mesh
-        # some transform reflected, and both the mesh scope and the Replace
-        # Source fallback to Mirror have had their say by here.
-        texture_correction_ids = active_texture_correction_mesh_ids(
-            conversion, object_modes=object_modes
-        )
-        structural_sources = structural_mirror_sources(context, conversion, object_modes)
-        for mesh in sorted(texture_correction_ids):
-            source_mesh = structural_sources.get(mesh, mesh)
-            texture_correction_targets.setdefault(source_mesh, set()).add(mesh)
-        texture_correction_source_ids = set(texture_correction_targets)
-        if texture_correction_source_ids:
-            (
-                shared_atlas_dependency_targets,
-                force_mirrored_dependency_ids,
-            ) = texture_correction_atlas_dependencies(
-                object_modes, structural_sources, texture_correction_ids
-            )
-            whole_mesh_mirror_ids = whole_mesh_mirror_correction_ids(
-                object_modes, structural_sources, prop_meshes, flexbody_meshes
-            )
-        node_mirror_map = build_node_mirror_map(context.node_positions)
-        translated_prop_meshes = {
-            mesh for mesh, mode in object_modes.items() if mode == MODE_TRANSLATE and mesh in prop_meshes
-        }
-        mirrored_prop_meshes = {
-            mesh for mesh, mode in object_modes.items() if mode == MODE_MIRROR and mesh in prop_meshes
-        }
-        mirror_position_prop_meshes = {
-            mesh for mesh, mode in object_modes.items() if mode == MODE_MIRROR_POSITION and mesh in prop_meshes
-        }
-        structural_prop_meshes = {
-            mesh
-            for mesh, mode in object_modes.items()
-            if mode in {MODE_MIRROR_STRUCTURAL, MODE_REPLACE_SOURCE} and mesh in prop_meshes
-        }
-        translated_flexbody_meshes = {
-            mesh
-            for mesh, mode in object_modes.items()
-            if mode == MODE_TRANSLATE and mesh in flexbody_meshes and mesh not in translated_prop_meshes
-        }
-        mirror_position_flexbody_meshes = {
-            mesh
-            for mesh, mode in object_modes.items()
-            if mode == MODE_MIRROR_POSITION and mesh in flexbody_meshes and mesh not in mirror_position_prop_meshes
-        }
-        translate_magnitudes = part_translate_magnitudes(context, conversion, object_modes)
-        # Zero only -- a negative offset is a deliberate "move it the other
-        # way" override, not a missing delta.
-        zero_translate = sorted(
-            object_id
-            for object_id, mode in object_modes.items()
-            if mode == MODE_TRANSLATE and translate_magnitudes.get(object_id, 0.0) == 0
-        )
-        if zero_translate:
-            raise RuntimeError(
-                "Delta X magnitude is zero for translated part(s): "
-                + ", ".join(zero_translate[:8])
-                + ("..." if len(zero_translate) > 8 else "")
-                + ". Select a steering reference, enter a global manual delta, or set per-part offsets."
-            )
+    # 2026-11-07: Background preparation and export resolve one shared scope.
+    from beamxp import hand_drive_core as core
+    from beamxp.build_preparation import prepare_build_inputs
+    prepared_inputs = prepare_build_inputs(
+        core, context, conversion, variant_targets=variant_targets,
+        generated_variant_targets=generated_variant_targets, authored_groups=authored_groups,
+        slot_pair_plans=slot_pair_plans,
+    )
+    object_modes = prepared_inputs.object_modes
+    structural_sources = prepared_inputs.structural_sources
+    node_mirror_map = prepared_inputs.node_mirror_map
+    translated_prop_meshes = prepared_inputs.translated_prop_meshes
+    mirrored_prop_meshes = prepared_inputs.mirrored_prop_meshes
+    structural_prop_meshes = prepared_inputs.structural_prop_meshes
+    mirror_position_prop_meshes = prepared_inputs.mirror_position_prop_meshes
+    mirror_position_flexbody_meshes = prepared_inputs.mirror_position_flexbody_meshes
+    translated_flexbody_meshes = prepared_inputs.translated_flexbody_meshes
+    translate_magnitudes = prepared_inputs.translate_magnitudes
+    texture_flip_ids = prepared_inputs.texture_flip_ids
+    texture_correction_ids = prepared_inputs.texture_correction_ids
+    texture_correction_targets = prepared_inputs.texture_correction_targets
+    texture_correction_source_ids = prepared_inputs.texture_correction_source_ids
+    shared_atlas_dependency_targets = prepared_inputs.shared_atlas_dependency_targets
+    force_mirrored_dependency_ids = prepared_inputs.force_mirrored_dependency_ids
+    whole_mesh_mirror_ids = prepared_inputs.whole_mesh_mirror_ids
+    flexbody_meshes = prepared_inputs.flexbody_meshes
+    prop_meshes = prepared_inputs.prop_meshes
+    origin_repairs = prepared_inputs.origin_repairs
 
     transform_dae_sources = {
         (
@@ -6006,4 +5896,4 @@ def build_batch(
         structure_concerns=structure_concerns,
     )
 
-__all__ = ['generated_mesh_scope', 'relocation_meshes', 'MOD_AUTHOR', 'MOD_VERSION', 'package_stem_for_context', 'package_name_for_context', 'mod_id_for_context', 'showcase_preview_for_build', 'mod_description_bbcode', 'write_mod_info', 'selected_variant_targets', 'selected_output_plans', 'split_authored_hand_drive_targets', 'texture_correction_asset_archives', 'export_texture_correction_artifacts', 'prune_unused_texture_correction_assets', 'baked_mesh_copies_by_target', 'baked_flexbody_copy_placements', 'integrate_texture_correction_artifacts', 'build_batch']
+__all__ = ['generated_mesh_scope', 'relocation_meshes', 'MOD_AUTHOR', 'MOD_VERSION', 'package_stem_for_context', 'package_name_for_context', 'mod_id_for_context', 'showcase_preview_for_build', 'mod_description_bbcode', 'write_mod_info', 'selected_variant_targets_and_source_hands', 'selected_variant_targets', 'selected_output_plans', 'split_authored_hand_drive_targets', 'texture_correction_asset_archives', 'export_texture_correction_artifacts', 'prune_unused_texture_correction_assets', 'baked_mesh_copies_by_target', 'baked_flexbody_copy_placements', 'integrate_texture_correction_artifacts', 'build_batch']

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import unittest
 
+from test_table_updates import Owner
+
 from beamxp.hand_drive_ui.parts_workflow import PartsWorkflowMixin
 from beamxp.hand_drive_ui.windowing import TREE_SORT_DESCENDING, WindowingMixin
 
@@ -48,14 +50,22 @@ class FakeTree:
     def get_children(self, _parent: str = "") -> list[str]:
         return list(self._rows)
 
-    def item(self, row: str, option: str):
+    def item(self, row: str, option: str | None = None, **updates):
         # the tree column's label is item(row, "text"); the rest of the row
         # comes back in one go as item(row, "values"), in column order
         if option == "text":
             return self._rows[row]["#0"]
         if option == "values":
             return tuple(self._rows[row][column] for column in self._columns)
+        if option is None:
+            return {"text": self._rows[row]["#0"], "values": self.item(row, "values")}
         raise KeyError(option)
+
+    def winfo_exists(self):
+        return True
+
+    def exists(self, row):
+        return row in self._rows
 
     def heading(self, column: str, _option: str = "text") -> str:
         return self._headings[column]
@@ -70,8 +80,9 @@ class FakeTree:
         return self._options[column]["width"]
 
 
-class Fitter(WindowingMixin):
+class Fitter(Owner, WindowingMixin):
     def __init__(self) -> None:
+        super().__init__()
         self._tree_heading_text = {}
 
     def _tree_font(self, style_name: str, _fallback: str) -> FakeFont:
@@ -101,6 +112,7 @@ class FitTreeColumnsTests(unittest.TestCase):
             },
         )
         self.fitter._fit_tree_columns(tree)
+        self.fitter.drain()
         self.assertEqual(
             tree.width_of("source"),
             len("etk800_door_panel_R_alcantara") * CHAR_WIDTH + WindowingMixin.TREE_CELL_PADDING,
@@ -113,6 +125,7 @@ class FitTreeColumnsTests(unittest.TestCase):
     def test_a_heading_wider_than_every_cell_still_fits(self) -> None:
         tree = make_tree(r1={"#0": "wheel", "mode": "Skip", "source": "", "x": ""})
         self.fitter._fit_tree_columns(tree)
+        self.fitter.drain()
         self.assertEqual(
             tree.width_of("mode"),
             len("Transform" + TREE_SORT_DESCENDING) * HEADING_CHAR_WIDTH + WindowingMixin.TREE_CELL_PADDING,
@@ -122,17 +135,48 @@ class FitTreeColumnsTests(unittest.TestCase):
         tree = make_tree(r1={"#0": "wheel", "mode": "Skip", "source": "", "x": ""})
         self.assertEqual(tree.width_of("x"), 100)
         self.fitter._fit_tree_columns(tree)
+        self.fitter.drain()
         self.assertEqual(tree.width_of("x"), 50)
 
     def test_one_enormous_name_does_not_take_the_whole_table(self) -> None:
         tree = make_tree(r1={"#0": "x" * 400, "mode": "Skip", "source": "", "x": ""})
         self.fitter._fit_tree_columns(tree, max_width=300)
+        self.fitter.drain()
         self.assertEqual(tree.width_of("#0"), 300)
 
     def test_an_empty_table_is_left_alone(self) -> None:
         tree = make_tree()
         self.fitter._fit_tree_columns(tree)
+        self.fitter.drain()
         self.assertEqual(tree.width_of("mode"), 100)
+
+    def test_manual_drag_during_fit_is_preserved(self) -> None:
+        tree = make_tree(r1={"#0": "wheel", "mode": "Skip", "source": "", "x": ""})
+        self.fitter._fit_tree_columns(tree)
+        tree.column("mode", width=203)
+        self.fitter.drain()
+        self.assertEqual(tree.width_of("mode"), 203)
+        self.assertEqual(tree.width_of("x"), 50)
+
+    def test_changed_vehicle_stops_pending_measurement(self) -> None:
+        tree = make_tree(r1={"#0": "wheel", "mode": "Skip", "source": "", "x": ""})
+        self.fitter.context = object()
+        self.fitter._fit_tree_columns(tree)
+        self.fitter.context = object()
+        self.fitter.drain()
+        self.assertEqual(tree.width_of("mode"), 100)
+
+    def test_large_fit_yields_and_a_new_fit_replaces_it(self) -> None:
+        tree = make_tree(**{str(i): {"#0": f"wheel{i}", "mode": "Skip", "source": "", "x": ""}
+                            for i in range(200)})
+        self.fitter._fit_tree_columns(tree)
+        self.fitter.tick()
+        self.assertTrue(self.fitter.callbacks)
+        tree._rows = {"latest": {"#0": "new", "mode": "Skip", "source": "", "x": ""}}
+        self.fitter._fit_tree_columns(tree)
+        self.fitter.drain()
+        self.assertEqual(tree.width_of("#0"), len("Mesh" + TREE_SORT_DESCENDING)
+                         * HEADING_CHAR_WIDTH + WindowingMixin.TREE_INDENT_PADDING)
 
 
 class Harness(PartsWorkflowMixin):

@@ -63,10 +63,13 @@ def sweep_record(loaded, part, config):
                   config.rigid_clipping_tolerance_metres)
     key = _digest((WORK_VERSION, xml_cache_digest(loaded.tree.getroot()),
                    loaded.unit_scale, part, parameters))
-    # 2026-11-02: Keep reusable fascia records; steering-aware surgery has a
-    # separate identity and cannot leak into a different config or reference.
-    if config.steering_columns:
-        key = _digest((key, "steering-columns-v2", config.steering_columns))
+    # 2026-11-08: sweep_part only augments the references matching this part.
+    # Preserve every matching record's clearance neighbours, but unrelated
+    # column records cannot affect this sweep or invalidate ordinary fascia.
+    columns = tuple(reference for reference in config.steering_columns
+                    if reference[0] in (part.key, part.node_id, part.node_name))
+    if columns:
+        key = _digest((key, "steering-columns-v2", columns))
     cache = work_cache("symmetry_work")
     return cache, key, cache.load(key, record_types())
 

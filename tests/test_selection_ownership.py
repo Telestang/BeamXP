@@ -101,8 +101,24 @@ class Harness(TriggersWorkflowMixin):
         self.viewer_supports_scene = False
         self.detail_refreshes = 0
         self.context = object()
+        self.conversion = {}
+        self._trigger_box_cache = None
+        self._selected_variant_names = lambda: ("road",)
+        self._ensure_trigger_data = lambda: True
+        self._trigger_data_key = lambda: (id(self.context), ("road",), frozenset())
         self.trigger_rows: list[dict] = []
         self.trigger_filter_var = _FakeVar()
+        self.manual_delta_enabled = _FakeVar()
+        self.callbacks = {}
+        self.callback_serial = 0
+
+    def after(self, _delay, callback):
+        self.callback_serial += 1
+        self.callbacks[self.callback_serial] = callback
+        return self.callback_serial
+
+    def after_cancel(self, token):
+        self.callbacks.pop(token, None)
 
     # the real _part_selection_changed lives in PartEditingMixin; like the real
     # one, it decides nothing about ownership
@@ -111,6 +127,9 @@ class Harness(TriggersWorkflowMixin):
 
     def drain(self) -> None:
         """Run the queued handlers, as the tk event loop would."""
+        while self.callbacks:
+            token = next(iter(self.callbacks))
+            self.callbacks.pop(token)()
         self.part_tree.drain()
         self.trigger_tree.drain()
 
@@ -133,7 +152,7 @@ class Harness(TriggersWorkflowMixin):
     def _trigger_mode_label(self, row):
         return "Skip"
 
-    def _trigger_offset_display(self, row):
+    def _trigger_offset_display(self, row, axis="X", *, manual_delta=None):
         return "N/A"
 
 

@@ -161,7 +161,7 @@ def test_whole_child_reparenting_preserves_existing_fascia_host(monkeypatch):
     assert augment_sweep(None, result, [], rhd.DEFAULT_RHD_CONFIG) is result
 
 
-def test_old_capture_and_empty_reference_preserve_existing_cache_identity(monkeypatch):
+def test_old_capture_and_steering_references_preserve_pixel_recipe_identity(monkeypatch):
     config = replace(rhd.DEFAULT_RHD_CONFIG, bc7_profile='fast', write_preview_png=False)
     old_state = [getattr(config, name) for name in config.__dataclass_fields__ if name != 'steering_columns']
     restored = rhd.RhdTextureConfig.__new__(rhd.RhdTextureConfig)
@@ -177,4 +177,6 @@ def test_old_capture_and_empty_reference_preserve_existing_cache_identity(monkey
                       lambda obj: [f for f in fields(obj) if f.name != 'steering_columns'])
         assert glyph_evidence_cache.EvidenceRecipe(context).base == current
     guided = replace(config, steering_columns=(('dash', *REFERENCE, ()),))
-    assert glyph_evidence_cache.EvidenceRecipe({**context, 'config': guided}).base != current
+    # 2026-11-08: Clearance affects the upstream sweep; final domains are
+    # independently hashed by EvidenceRecipe.key before any pixel reuse.
+    assert glyph_evidence_cache.EvidenceRecipe({**context, 'config': guided}).base == current

@@ -49,14 +49,12 @@ def prepare(core, context, conversion, config, *, strict=False, check=lambda: No
         raise ValueError('The selected exhaust mesh no longer matches this source vehicle')
     import numpy as np
 
-    from beamxp.jbeam_structures import _read_graph
+    from beamxp.source_structure_cache import source_graph_for_config
 
     from .geometry import prepare_geometry
     from .physics import flow_direction, plan_physics
 
-    selected = core.selected_parts_for_config(context, config)
-    positions = core.selected_node_positions_for_config(context, config)
-    nodes, rows, _, _, errors = _read_graph(core, context, selected, positions)
+    _, (nodes, rows, _, _, errors) = source_graph_for_config(core, context, config)
     bindings = [row for row in rows if row.section == 'flexbodies' and row.effective.get('mesh') == mesh]
     if not bindings:
         return None

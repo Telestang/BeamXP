@@ -42,18 +42,31 @@ class FakeTree:
 
     def __init__(self) -> None:
         self.rows: dict[str, tuple] = {}
+        self.metadata = {}
+        self.selected = ()
+        self.writes = []
 
     def selection(self) -> tuple:
-        return ()
+        return self.selected
 
     def get_children(self, _parent: str = "") -> list[str]:
         return list(self.rows)
 
     def delete(self, iid: str) -> None:
+        self.writes.append(("delete", iid))
         self.rows.pop(iid, None)
 
     def insert(self, _parent, _index, *, iid, values, **_options) -> None:
+        self.writes.append(("insert", iid))
         self.rows[iid] = tuple(values)
+        self.metadata[iid] = dict(_options, values=tuple(values))
+
+    def item(self, iid, **options):
+        if options:
+            self.writes.append(("update", iid))
+            self.metadata[iid].update(options)
+            self.rows[iid] = self.metadata[iid]["values"]
+        return self.metadata[iid]
 
     def exists(self, iid: str) -> bool:
         return iid in self.rows
@@ -68,6 +81,21 @@ class Harness(VariantWorkflowMixin):
             }
         }
         self.variant_tree = FakeTree()
+        self.callbacks = {}
+        self.sequence = 0
+
+    def after(self, _delay, callback):
+        self.sequence += 1
+        self.callbacks[self.sequence] = callback
+        return self.sequence
+
+    def after_cancel(self, ident):
+        self.callbacks.pop(ident, None)
+
+    def flush(self):
+        while self.callbacks:
+            ident = next(iter(self.callbacks))
+            self.callbacks.pop(ident)()
 
     # Cells whose content this test is not about.
     def _close_tree_combo_editor(self) -> None: ...
@@ -78,15 +106,39 @@ class Harness(VariantWorkflowMixin):
     def _detected_hand_for_ui(self, _config_name: str) -> str: return core.HAND_LHD
     def _variant_stock_hand_label(self, *_args) -> str: return "LHD"
     def _variant_plate_label(self, *_args) -> str: return "Off (vehicle)"
+    def _plate_part_label_for_ui(self, *_args) -> str: return "EU Flat"
 
 
 def refresh(app: Harness) -> dict[str, tuple]:
     with patch.object(variant_workflow.plate_generator, "plate_part_label_for_config", return_value="EU Flat"):
         app._refresh_variants()
+        app.flush()
     return app.variant_tree.rows
 
 
 class VariantTableColumnTests(unittest.TestCase):
+    def test_metadata_refresh_retains_unchanged_rows_order_and_selection(self):
+        app = Harness(TRIMS)
+        refresh(app)
+        tree = app.variant_tree
+        tree.selected = ("facelift",)
+        tree.rows = dict(reversed(list(tree.rows.items())))
+        order = list(tree.rows)
+        tree.writes.clear()
+        refresh(app)
+        self.assertEqual(list(tree.rows), order)
+        self.assertEqual(tree.selection(), ("facelift",))
+        self.assertEqual(tree.writes, [])
+
+    def test_newer_build_choice_wins_before_pending_table_paints(self):
+        app = Harness(TRIMS)
+        app._refresh_variants()
+        self.assertFalse(app.variant_tree.rows)
+        core.set_variant_build_mode(app.conversion["variants"]["facelift"], core.BUILD_OFF)
+        app._refresh_variants()
+        app.flush()
+        self.assertEqual(app.variant_tree.rows["facelift"][0], "N")
+
     def test_build_cell_migrates_conversion_modes_without_losing_plate_settings(self) -> None:
         for mode in (core.BUILD_OFF, core.BUILD_CONVERTED, core.BUILD_ORIGINAL, core.BUILD_BOTH):
             with self.subTest(mode=mode):

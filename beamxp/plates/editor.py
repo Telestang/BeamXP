@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tkinter as tk
 import webbrowser
+from copy import deepcopy
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import TYPE_CHECKING
@@ -326,7 +327,8 @@ class PlateEditorDialog(tk.Toplevel):
         buttons = ttk.Frame(body)
         buttons.grid(row=4, column=0, sticky="ew", pady=(10, 0))
         buttons.columnconfigure(0, weight=1)
-        ttk.Button(buttons, text="Apply", command=self._apply).grid(row=0, column=1, sticky="e")
+        self._apply_button = ttk.Button(buttons, text="Apply", command=self._apply)
+        self._apply_button.grid(row=0, column=1, sticky="e")
         ttk.Button(buttons, text="Cancel", command=self._close).grid(row=0, column=2, sticky="e", padx=(6, 0))
 
         self._show_size_frame(str(self.cfg.get("size")))
@@ -848,7 +850,7 @@ class PlateEditorDialog(tk.Toplevel):
         self.app._place_modal_on_app_monitor(modal)
 
     def _editing_enabled(self) -> bool:
-        return True
+        return not getattr(self, "_apply_in_progress", False)
 
     def _sync_control_states(self) -> None:
         enabled = self._editing_enabled()
@@ -885,6 +887,7 @@ class PlateEditorDialog(tk.Toplevel):
         self._schedule_preview(immediate=True)
 
     def _schedule_preview(self, immediate: bool = False) -> None:
+        self._preview_generation = getattr(self, "_preview_generation", 0) + 1
         if self._preview_job is not None:
             try:
                 self.after_cancel(self._preview_job)
@@ -896,13 +899,44 @@ class PlateEditorDialog(tk.Toplevel):
 
     def _update_preview(self) -> None:
         self._preview_job = None
-        pattern = plate_generator.active_pattern(self.cfg)
-        errors = plate_generator.validate_plate_config(self.cfg)
+        from beamxp.hand_drive_ui.workflow_tasks import submit
+
         preview_fmt = self._preview_format()
         preview_rear = self.preview_side_var.get() == PLATE_PREVIEW_SIDE_REAR
-        if self._registration is None and not plate_generator.validate_pattern(pattern):
-            self._registration = plate_generator.generate_registration(pattern)
-        self.registration_var.set(self._registration or "")
+        key = id(self), getattr(self, "_preview_generation", 0)
+        submit(self.app, "plate_preview_done", key, self._render_preview_worker,
+               deepcopy(self.cfg), self._registration, preview_fmt, preview_rear)
+
+    @staticmethod
+    def _render_preview_worker(check, cfg, registration, preview_fmt, preview_rear):
+        pattern = plate_generator.active_pattern(cfg)
+        errors = plate_generator.validate_plate_config(cfg)
+        if registration is None and not plate_generator.validate_pattern(pattern):
+            registration = plate_generator.generate_registration(pattern)
+        check()
+        if errors:
+            return registration, errors, None
+        image = plate_generator.render_plate_preview(cfg, registration, fmt=preview_fmt, rear=preview_rear)
+        check()
+        ratio = PLATE_PREVIEW_WIDTH / image.width
+        return registration, [], image.resize((PLATE_PREVIEW_WIDTH, max(1, round(image.height * ratio))))
+
+    def _handle_preview_done(self, payload):
+        from beamxp.hand_drive_ui.workflow_tasks import current
+
+        request, future = payload
+        if (not current(self.app, "plate_preview_done", request)
+                or request.key != (id(self), getattr(self, "_preview_generation", 0))):
+            return
+        try:
+            registration, errors, preview = future.result()
+        except Exception as exc:  # keep the dialog alive on unexpected renderer errors
+            self.preview_label.configure(image="", text=f"Preview failed: {exc}")
+            self._preview_photo = None
+            self._fit_to_contents(center=True)
+            return
+        self._registration = registration
+        self.registration_var.set(registration or "")
         self.error_var.set("\n".join(errors))
         if errors:
             self.preview_label.configure(image="", text="Preview unavailable until the issues below are fixed.")
@@ -910,22 +944,8 @@ class PlateEditorDialog(tk.Toplevel):
             self._fit_to_contents(center=True)
             return
         try:
-            image = plate_generator.render_plate_preview(self.cfg, self._registration, fmt=preview_fmt, rear=preview_rear)
-        except plate_generator.PlateError as exc:
-            self.preview_label.configure(image="", text=str(exc))
-            self._preview_photo = None
-            self._fit_to_contents(center=True)
-            return
-        except Exception as exc:  # keep the dialog alive on unexpected renderer errors
-            self.preview_label.configure(image="", text=f"Preview failed: {exc}")
-            self._preview_photo = None
-            self._fit_to_contents(center=True)
-            return
-        try:
             from PIL import ImageTk
 
-            ratio = PLATE_PREVIEW_WIDTH / image.width
-            preview = image.resize((PLATE_PREVIEW_WIDTH, max(1, round(image.height * ratio))))
             self._preview_photo = ImageTk.PhotoImage(preview)
             self.preview_label.configure(image=self._preview_photo, text="")
         except Exception as exc:
@@ -936,23 +956,47 @@ class PlateEditorDialog(tk.Toplevel):
     # -- apply/close ---------------------------------------------------------
 
     def _apply(self) -> None:
-        errors = plate_generator.validate_plate_config(self.cfg)
+        from beamxp.hand_drive_ui import file_tasks
+
+        self._apply_in_progress = True
+        self._sync_control_states()
+        self._apply_button.configure(state="disabled")
+        file_tasks.submit(self.app, self._apply_worker, self.set_id, deepcopy(self.cfg),
+                          kind="plate_saved", metadata=self)
+
+    @staticmethod
+    def _apply_worker(set_id, cfg):
+        errors = plate_generator.validate_plate_config(cfg)
         if errors:
-            self.app._show_error("Licence plates", "Fix these before applying:\n- " + "\n- ".join(errors), parent=self)
-            return
-        record = plate_generator.plate_set_by_id(self.set_id)
+            raise plate_generator.PlateError("Fix these before applying:\n- " + "\n- ".join(errors))
+        record = plate_generator.plate_set_by_id(set_id)
         if record is None:
-            self.app._show_error("Licence plates", f"Plate design '{self.set_id}' no longer exists", parent=self)
-            return
-        record["config"] = self.cfg
+            raise plate_generator.PlateError(f"Plate design '{set_id}' no longer exists")
+        record["config"] = cfg
         plate_generator.save_plate_set(record)
+        return str(record["name"])
+
+    def _handle_saved(self, future):
+        try:
+            name = future.result()
+        except Exception as exc:
+            if self.winfo_exists():
+                self._apply_in_progress = False
+                self._sync_control_states()
+                self._apply_button.configure(state="normal")
+                self.app._show_error("Licence plates", str(exc), parent=self)
+            return
         self.app._plate_settings_applied()
-        if self.set_id is not None:
-            record = plate_generator.plate_set_by_id(self.set_id)
-            self.app.status_var.set(f"Plate set '{record['name'] if record else self.set_id}' updated")
-        self._close()
+        self.app.status_var.set(f"Plate set '{name}' updated")
+        if self.winfo_exists():
+            self._close()
 
     def _close(self) -> None:
+        request = getattr(self.app, "_workflow_requests", {}).get("plate_preview_done")
+        if request is not None and request.key[0] == id(self):
+            request.cancelled.set()
+            if request.future is not None:
+                request.future.cancel()
         if self._preview_job is not None:
             try:
                 self.after_cancel(self._preview_job)

@@ -41,6 +41,23 @@ def sources_from_payload(payload, correction_ids=()):
                  for (source, member), (nodes, glyphs) in sorted(grouped.items()))
 
 
+def _binding_snapshot(binding, layer_snapshots):
+    from dataclasses import asdict, replace
+
+    # 2026-11-07: Layer bindings inherit the archive's frozen preview-layer
+    # tuple. Retain that sharing in read-only diagnostics instead of deep-copying
+    # its records for every mesh/map; keep each binding dictionary independent.
+    layers = binding.preview_layers
+    identity = id(layers)
+    cached = layer_snapshots.get(identity)
+    if cached is None:
+        cached = (layers, tuple(asdict(layer) for layer in layers))
+        layer_snapshots[identity] = cached
+    result = asdict(replace(binding, preview_layers=()))
+    result["preview_layers"] = cached[1]
+    return result
+
+
 def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archives=None, on_materials=None,
                              prepare_glyphs=True, appearance=None, on_progress=None, material_overrides=()):
     """2026-10-26: Warm shared caches without writing conversion artifacts."""
@@ -65,6 +82,7 @@ def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archiv
                      texture_job_workers=1, write_preview_png=False, write_debug_overlays=False)
     prepared = set()
     texture_assets, material_bindings = {}, []
+    binding_layer_snapshots = {}
     material_definitions = {}
     part_textures = []
     render_materials = []
@@ -148,7 +166,7 @@ def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archiv
                     continue
                 for part, binding in entries:
                     material_bindings.append({"source_zip": source.source_zip, "dae_member": source.dae_member,
-                                              "part": part.key, "binding": asdict(binding),
+                                              "part": part.key, "binding": _binding_snapshot(binding, binding_layer_snapshots),
                                               "symbols": tuple(sorted(rhd.material_symbols_for_binding(loaded, binding)))})
             used_materials = {(binding.materials_member, binding.material_key)
                               for entries in bindings.values() for _part, binding in entries}
@@ -166,7 +184,7 @@ def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archiv
 
 
 class LatestTexturePreparation:
-    """2026-10-26: One daemon worker; a new request cancels and replaces the old."""
+    """2026-11-08: Latest scene wins; equivalent active texture work may finish."""
 
     def __init__(self, completed, prepare=prepare_preview_textures, *, progressive=False):
         self._completed = completed
@@ -175,16 +193,24 @@ class LatestTexturePreparation:
         self._condition = Condition()
         self._pending = None
         self._active = None
+        self._active_reuse = None
         self._closed = False
         self._thread = Thread(target=self._run, name="beamxp-textures", daemon=True)
         self._thread.start()
 
-    def submit(self, key, context, sources):
+    def submit(self, key, context, sources, *, reuse_key=None):
         with self._condition:
             if self._closed:
                 return
-            self.cancel()
-            self._pending = (key, context, sources, Event())
+            reuse = (id(context), reuse_key) if reuse_key is not None else None
+            # 2026-11-08: Keep an equivalent active correction alive. Its
+            # completed caches feed the latest scene's placement on the next
+            # pass; the old scene is never presented as the new request.
+            if reuse is None or self._active_reuse != reuse:
+                self.cancel()
+            elif self._pending is not None:
+                self._pending[3].set()
+            self._pending = (key, context, sources, Event(), reuse)
             self._condition.notify()
 
     def cancel(self):
@@ -207,15 +233,22 @@ class LatestTexturePreparation:
                 self._condition.wait_for(lambda: self._closed or self._pending is not None)
                 if self._closed:
                     return
-                key, context, sources, cancelled = self._pending
+                key, context, sources, cancelled, reuse = self._pending
                 self._pending = None
                 self._active = cancelled
+                self._active_reuse = reuse
             result, error = None, None
             try:
-                def publish(materials, key=key, cancelled=cancelled):
+                def publish(materials, key=key, cancelled=cancelled, reuse=reuse):
                     with self._condition:
                         if not self._closed and not cancelled.is_set():
-                            self._completed(key, materials, None)
+                            # 2026-11-08: Progress belongs to the shared job;
+                            # presentation of geometry still belongs only to
+                            # the scene that requested it.
+                            current_key = (self._pending[0] if reuse is not None
+                                           and self._pending is not None and self._pending[4] == reuse
+                                           and materials.get("progress_only") else key)
+                            self._completed(current_key, materials, None)
 
                 options = {"on_materials": publish} if self._progressive else {}
                 result = self._prepare(context, sources, cancelled, **options)
@@ -225,5 +258,7 @@ class LatestTexturePreparation:
                 error = str(exc)
             with self._condition:
                 self._active = None
-                if not self._closed and not cancelled.is_set():
+                self._active_reuse = None
+                superseded = self._pending is not None and reuse is not None and self._pending[4] == reuse
+                if not self._closed and not cancelled.is_set() and not superseded:
                     self._completed(key, result, error)

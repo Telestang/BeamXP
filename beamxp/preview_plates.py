@@ -1,8 +1,10 @@
 """2026-10-28: Dynamic plate material tags for the in-app preview."""
 
 import json
+import pickle
 import random
 from collections import OrderedDict
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -14,9 +16,16 @@ _IMAGES = OrderedDict()
 
 
 def part_data(part_id, body):
+    # 2026-11-07: Paint/electrics queries repeatedly parse the same source part
+    # during a mesh edit. Deserialize an isolated copy of the exact text result.
+    return pickle.loads(_part_data_bytes(part_id, body))
+
+
+@lru_cache(maxsize=512)
+def _part_data_bytes(part_id, body):
     text = body.strip()
     parsed = decode(text if text.startswith("{") else "{" + text + "}")
-    return parsed.get(part_id, parsed)
+    return pickle.dumps(parsed.get(part_id, parsed), protocol=5)
 
 
 def plate_side(part_id, body):

@@ -135,7 +135,7 @@ def test_corrected_maps_recompose_with_new_paint_without_running_export(tmp_path
     assert second["stock_key"] == source_key
 
 
-def test_texture_progress_does_not_restart_or_replace_foreground_progress():
+def test_preview_activity_never_changes_the_foreground_progress_bar():
     from beamxp.hand_drive_ui.texture_preparation import TexturePreparationMixin
 
     app = TexturePreparationMixin()
@@ -145,15 +145,32 @@ def test_texture_progress_does_not_restart_or_replace_foreground_progress():
     app._cancel_progress_ease, app._cancel_progress_hide = Mock(), Mock()
     app._set_texture_activity(True)
     app._set_texture_activity(True)
-    app._reset_progress.assert_called_once()
-    app._advance_progress.assert_called_once_with(0.)
+    app._reset_progress.assert_not_called()
+    app._advance_progress.assert_not_called()
     assert not app.worker_running
     app._set_texture_activity(False)
-    app.busy_progress.grid_remove.assert_called_once()
-    app.busy_progress.reset_mock()
+    assert not app.busy_progress.mock_calls
     app.worker_running = True
     app._set_texture_activity(True)
     app._set_texture_activity(False)
-    app.busy_progress.assert_not_called()
-    app.busy_progress.stop.assert_not_called()
-    app.busy_progress.grid_remove.assert_not_called()
+    assert not app.busy_progress.mock_calls
+    app._cancel_progress_ease.assert_not_called()
+    app._cancel_progress_hide.assert_not_called()
+
+
+def test_preview_ignores_partial_materials_and_progress_before_applying_final_result():
+    from beamxp.hand_drive_ui.texture_preparation import TexturePreparationMixin
+
+    app = TexturePreparationMixin()
+    app.context, app.viewer, app.busy_progress = object(), Mock(), Mock()
+    key = app._texture_preparation_key = (id(app.context), "current")
+    for partial in ({"pending": True, "render_materials": ["partial"], "scene": "partial geometry"},
+                    {"progress_only": True, "progress_fraction": 1.},
+                    {"progress_only": True, "progress_fraction": .9, "correction_status": "old progress"}):
+        app._handle_texture_preparation_done((key, partial, None))
+    assert not app.viewer.mock_calls
+    assert not app.busy_progress.mock_calls
+    final = {"render_materials": ["finished"], "errors": (), "correction_status": "Ready"}
+    app._handle_texture_preparation_done((key, final, None))
+    app.viewer.set_texture_materials.assert_called_once_with(["finished"], pending=False)
+    assert app.texture_preparation_result is final

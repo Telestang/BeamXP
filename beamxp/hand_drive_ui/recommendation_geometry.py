@@ -15,6 +15,12 @@ NS = {"c": "http://www.collada.org/2005/11/COLLADASchema"}
 
 def geometry_for_ids(context, ids, *, appearance=False):
     """Read only requested geometries; cache arrays without retaining XML trees."""
+    # 2026-11-05: Equipped optional parts can have inherited rotation/scale and
+    # prop rest poses. Their source provider supplies actual world surfaces;
+    # centre-aligning a generic DAE cloud cannot reproduce those placements.
+    provider = getattr(context, "_recommendation_geometry_provider", None)
+    if provider is not None:
+        return provider(ids, appearance=appearance)
     cache = getattr(context, "_recommendation_geometry", None)
     if cache is None:
         cache = {}

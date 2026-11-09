@@ -2,14 +2,79 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
+from beamxp.core import sjson
+
 INACTIVE_LABEL = "Inactive"
+_REQUIRED_COMPONENT = re.compile(r"\$=\s*\$components\.([A-Za-z_]\w*)\s*~=\s*true\s*\Z")
+
+
+def _component_keys(core, context, reachable, check):
+    # 2026-11-07: variables.lua/processComponents merges selected parts before
+    # tableSchema.lua/processJbeamTableRow removes disabled rows. A flag absent
+    # from every reachable part cannot enable a `flag ~= true` declaration.
+    # Any provider counts, even an expression: this proves absence, not whether
+    # compatible selections can actually supply a particular value.
+    keys = set()
+    for part in sorted(reachable):
+        check()
+        found = core.part_body_for_context(context, part)
+        if found is None:
+            return None
+        try:
+            body = sjson.decode("{" + found[0] + "}")[part]
+        except (ValueError, TypeError, KeyError):
+            return None
+        if not isinstance(body, dict) or any(str(key).startswith("$") for key in body):
+            return None
+        components = body.get("components", {})
+        if not isinstance(components, dict) or any(str(key).startswith("$") for key in components):
+            return None
+        keys.update(components)
+    return keys
+
+
+def _always_disabled(row, components):
+    # 2026-11-07: Only prove literal disable or the missing-component guard
+    # above. Other expressions and dynamic option keys remain inspectable.
+    if any(str(key).startswith("$") for key in row):
+        return False
+    variables = row.get("variables")
+    if isinstance(variables, dict) and variables.get("disable") is True:
+        return True
+    gate = row.get("disable")
+    if gate is True:
+        return True
+    match = _REQUIRED_COMPONENT.fullmatch(gate) if isinstance(gate, str) else None
+    return components is not None and match is not None and match[1] not in components
+
+
+def _available_declarations(core, context, part, declared, components):
+    seen, available = set(), set()
+    for section in ("flexbodies", "props"):
+        array = core.part_named_array_for_context(context, part, section) or "[]"
+        for row in core.iter_jbeam_table_rows(array):
+            mesh = row.get("mesh")
+            if not isinstance(mesh, str):
+                continue
+            names = {mesh} & declared
+            if mesh.startswith("$"):
+                # 2026-11-07: Use the declaration index's enumeration for
+                # variable-free alternatives (e.g. random trim decorations).
+                # Unresolved expressions may reuse any of this part's meshes.
+                alternatives = core.expression_alternatives(mesh, {}) if "$" not in mesh[1:] else []
+                names = declared & {value for value in alternatives if isinstance(value, str)} if alternatives else declared
+            seen.update(names)
+            if not _always_disabled(row, components):
+                available.update(names)
+    return available | (declared - seen)
 
 
 def inventory(core, context, check=lambda: None):
     """Find optional and conditional meshes without changing any slot choices."""
-    key = (id(context.part_body_index), len(context.part_body_index), id(context.objects),
+    key = (2, id(context.part_body_index), len(context.part_body_index), id(context.objects),
            tuple((name, variant.pc_path) for name, variant in sorted(context.variants.items())))
     cached = getattr(context, "_inactive_mesh_inventory", None)
     if cached is not None and cached[0] == key:
@@ -48,17 +113,17 @@ def inventory(core, context, check=lambda: None):
                 if candidate not in reachable and candidate not in foreign:
                     reachable.add(candidate)
                     pending.append(candidate)
-    owners = {}
+    components = _component_keys(core, context, reachable, check)
+    owners, declared_meshes = {}, set()
     for part in sorted(reachable):
         check()
-        # 2026-11-03: This declaration lookup retains disable-gated rows and
-        # random mesh alternatives. The active set above uses the resolved
-        # rows, so controls hidden by $components remain available to inspect.
-        for mesh in core.part_mesh_names_for_context(context, part) - active:
-            obj = context.objects.get(mesh)
-            if obj is not None and obj.dae_path:
-                owners.setdefault(mesh, []).append(part)
-    result = {"meshes": tuple(sorted(owners)), "owners": owners}
+        declared = {mesh for mesh in core.part_mesh_names_for_context(context, part) - active
+                    if mesh in context.objects and context.objects[mesh].dae_path}
+        declared_meshes.update(declared)
+        for mesh in _available_declarations(core, context, part, declared, components):
+            owners.setdefault(mesh, []).append(part)
+    result = {"meshes": tuple(sorted(owners)), "owners": owners,
+              "unavailable": tuple(sorted(declared_meshes - owners.keys()))}
     check()
     context._inactive_mesh_inventory = key, result
     return result

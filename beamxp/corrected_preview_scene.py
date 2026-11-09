@@ -10,35 +10,28 @@ from beamxp.core.texture_cache import decoded_texture_cache
 from beamxp.preview_materials import corrected_materials
 
 
-def apply_corrections(scene, source_materials, bundles, *, prepared_materials=None):
+def corrected_payload(scene, bundles):
+    """2026-11-08: Resolve corrected instances before assembling any vertices."""
     payload = scene.texture_payload
     files = list(payload["dae_files"])
     geometry_by_source = {}
-    materials = (list(prepared_materials) if prepared_materials is not None else
-                 [*corrected_materials(source_materials, bundles, decoded_texture_cache()), *source_materials])
+    assembler_ref = getattr(scene, "_assembly_cache", None)
+    assembler = assembler_ref() if assembler_ref is not None else None
     for bundle in bundles:
         source = bundle["source"]
-        for material in (() if "maps" in bundle or prepared_materials is not None else bundle["materials"]):
-            original = next((candidate for candidate in source_materials
-                             if candidate["source_zip"] == material["source_zip"]
-                             and candidate["dae_member"] == material["dae_member"]
-                             and candidate["material"] == material["material"]
-                             and set(candidate["nodes"]).intersection(material["nodes"])), None)
-            # 2026-10-27: Stock pixels stay separate even when the converted
-            # surface shares an atlas, so Original layout is a true comparison.
-            corrected = {**material, "stock_key": original.get("stock_key", original["key"]) if original else material["key"],
-                         "uncorrected_key": original["key"] if original else material["key"]}
-            materials.insert(0, corrected)
         for item in bundle["geometry"]:
             geometry = mesh_preview.load_dae_geometry(Path(bundle["directory"]) / item["path"])
-            entries, bindings = [], []
-            for node in item["nodes"]:
-                entries.extend(geometry.nodes[node])
-                bindings.extend(geometry.node_bindings[node])
             names = set(item["names"])
-            grouped = replace(geometry, nodes={name: entries for name in names},
-                              node_bindings={name: bindings for name in names},
-                              node_matrices={name: np.eye(4) for name in names})
+            if assembler is not None:
+                grouped = assembler.grouped_geometry(geometry, item["nodes"], names)
+            else:
+                entries, bindings = [], []
+                for node in item["nodes"]:
+                    entries.extend(geometry.nodes[node])
+                    bindings.extend(geometry.node_bindings[node])
+                grouped = replace(geometry, nodes={name: entries for name in names},
+                                  node_bindings={name: bindings for name in names},
+                                  node_matrices={name: np.eye(4) for name in names})
             for name in names:
                 geometry_by_source[(source["source_zip"], source["dae_member"], name)] = grouped
 
@@ -74,9 +67,30 @@ def apply_corrections(scene, source_materials, bundles, *, prepared_materials=No
                           "instance_ref": identity, "matrix": matrix.reshape(-1).tolist(),
                           "stock_matrix": matrix.reshape(-1).tolist(), "keep_node_translation": True,
                           "kind": "flex", "view": "converted"})
-    corrected = mesh_preview.build_scene({**payload, "dae_files": files, "instances": instances})
+    return {**payload, "dae_files": files, "instances": instances}
+
+
+def apply_corrections(scene, source_materials, bundles, *, prepared_materials=None):
+    materials = (list(prepared_materials) if prepared_materials is not None else
+                 [*corrected_materials(source_materials, bundles, decoded_texture_cache()), *source_materials])
+    for bundle in bundles:
+        for material in (() if "maps" in bundle or prepared_materials is not None else bundle["materials"]):
+            original = next((candidate for candidate in source_materials
+                             if candidate["source_zip"] == material["source_zip"]
+                             and candidate["dae_member"] == material["dae_member"]
+                             and candidate["material"] == material["material"]
+                             and set(candidate["nodes"]).intersection(material["nodes"])), None)
+            # 2026-10-27: Stock pixels stay separate even when the converted
+            # surface shares an atlas, so Original layout is a true comparison.
+            corrected = {**material, "stock_key": original.get("stock_key", original["key"]) if original else material["key"],
+                         "uncorrected_key": original["key"] if original else material["key"]}
+            materials.insert(0, corrected)
+    assembler_ref = getattr(scene, "_assembly_cache", None)
+    assembler = assembler_ref() if assembler_ref is not None else None
+    payload = corrected_payload(scene, bundles)
+    corrected = assembler.build(payload) if assembler is not None else mesh_preview.build_scene(payload)
     corrected.texture_sources = scene.texture_sources
-    corrected.texture_payload = payload
+    corrected.texture_payload = scene.texture_payload
     corrected.texture_uv_scope = scene.texture_uv_scope
     for name in ("preview_entries", "preview_config_name"):
         if hasattr(scene, name):

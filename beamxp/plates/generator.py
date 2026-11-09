@@ -409,11 +409,18 @@ def delete_plate_set(set_id: str) -> None:
 
 def migrate_custom_plate_sets(conversion: dict[str, object], vehicle_name: str) -> None:
     """2026-09-17: Promote legacy inline designs without losing trim references."""
-    records = plate_set_records()
     variants = conversion.get("variants", {})
     holders = [(vehicle_name, conversion, False)]
     if isinstance(variants, dict):
         holders.extend((str(name), settings, True) for name, settings in variants.items() if isinstance(settings, dict))
+    bindings = [(name, holder, variant, normalized_plate_binding(holder.get("plate"), variant=variant))
+                for name, holder, variant in holders]
+    # 2026-11-07: Modern bindings already name library/native designs. No
+    # library read or write is needed unless an inline design still exists.
+    if not any(binding["mode"] in {PLATE_MODE_CUSTOM, PLATE_MODE_TRIM} or binding.get("customDefined")
+               for _name, _holder, _variant, binding in bindings):
+        return
+    records = plate_set_records()
     promoted: dict[str, dict[str, object]] = {}
 
     def promote(config: object, name: str) -> dict[str, object]:
@@ -425,8 +432,7 @@ def migrate_custom_plate_sets(conversion: dict[str, object], vehicle_name: str) 
             records.append(record)
         return normalized_plate_binding({"mode": PLATE_MODE_SET, "setId": record["id"], "config": cfg})
 
-    for name, holder, variant in holders:
-        binding = normalized_plate_binding(holder.get("plate"), variant=variant)
+    for name, holder, _variant, binding in bindings:
         if binding["mode"] == PLATE_MODE_CUSTOM or binding.get("customDefined"):
             promoted[name] = promote(binding.get("customConfig"), f"{name} plate")
             if binding["mode"] == PLATE_MODE_CUSTOM:
@@ -607,7 +613,7 @@ def active_pattern(cfg: dict[str, object]) -> str:
     return str(active_section(cfg).get("pattern") or "")
 
 
-def plate_summary_label(conversion: dict[str, object]) -> str:
+def plate_summary_label(conversion: dict[str, object], *, records: dict | None = None) -> str:
     binding = normalized_plate_binding(conversion.get("plate"))
     mode = str(binding.get("mode"))
     if mode == PLATE_MODE_OFF:
@@ -616,7 +622,9 @@ def plate_summary_label(conversion: dict[str, object]) -> str:
         return str(binding.get("partId") or "Missing design")
     if mode == PLATE_MODE_SET:
         set_id = str(binding.get("setId") or "")
-        record = plate_set_by_id(set_id)
+        # 2026-11-07: UI callers supply their asynchronously loaded records;
+        # non-UI callers retain the live-library lookup.
+        record = plate_set_by_id(set_id) if records is None else records.get(set_id)
         return str(record.get("name")) if record else f"Missing set: {set_id}"
     cfg = normalized_plate_config(binding.get("config"))
     return f"{cfg['size']}  ·  {active_pattern(cfg) or 'no pattern'}"

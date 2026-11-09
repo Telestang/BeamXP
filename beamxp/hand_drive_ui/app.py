@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .build_and_preview import BuildAndPreviewMixin
+from .conversion_preparation import ConversionPreparationMixin
 from .exhaust_workflow import ExhaustWorkflowMixin
 from .folder_setup import FolderSetupMixin
 from .layout import LayoutMixin
@@ -34,6 +35,7 @@ class HandDriveToolApp(
     RecommendationsUIMixin,
     PartEditingMixin,
     BuildAndPreviewMixin,
+    ConversionPreparationMixin,
     TexturePreparationMixin,
     WorkerHandlersMixin,
     tk.Tk,

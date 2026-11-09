@@ -14,6 +14,7 @@ import pytest
 
 from beamxp import corrected_preview, preview_materials, preview_reuse
 from beamxp.core.texture_cache import DecodedTextureCache
+from beamxp.core.work_cache import WorkCache
 from beamxp.hand_drive_ui.texture_preparation import TexturePreparationMixin
 from beamxp.texture_preparation import TextureSource
 
@@ -79,7 +80,131 @@ def test_transforms_with_no_corrections_need_no_texture_work(ready, monkeypatch)
     assert preview_reuse.reuse_textured_scene(context, scene).prepared_texture_result == prepared
 
 
-@pytest.mark.parametrize("change", ["shared", "prop", "glyphs", "paint", "override", "uv", "source", "archive", "context", "settings"])
+def test_ready_corrections_assemble_only_the_final_layout(ready, monkeypatch):
+    context, source, _path = ready
+    target = {"final corrected instances": True}
+    corrected = Mock(return_value=target)
+    monkeypatch.setattr("beamxp.corrected_preview_scene.corrected_payload", corrected)
+    monkeypatch.setattr("beamxp.corrected_preview_scene.apply_corrections",
+                        Mock(side_effect=AssertionError("assembled original geometry before corrections")))
+    assembled = SimpleNamespace()
+    assembler = Mock()
+    assembler.build.return_value = assembled
+    result = preview_reuse.build_preview_scene(
+        context, source.texture_payload, source.texture_sources, source.texture_uv_scope, assembler=assembler,
+    )
+    corrected.assert_called_once()
+    assembler.build.assert_called_once_with(target, None)
+    assert result is assembled
+    assert result.texture_payload is source.texture_payload
+    assert result.prepared_texture_result["pending"] is False
+
+
+def test_changed_correction_inputs_assemble_raw_scene_without_stale_ready_maps(ready, monkeypatch):
+    context, source, _path = ready
+    source.texture_sources = (replace(source.texture_sources[0], glyph_nodes=("dash", "knob")),)
+    corrected = Mock(side_effect=AssertionError("stale corrections applied"))
+    monkeypatch.setattr("beamxp.corrected_preview_scene.corrected_payload", corrected)
+    assembler = Mock()
+    assembler.build.return_value = SimpleNamespace()
+    result = preview_reuse.build_preview_scene(
+        context, source.texture_payload, source.texture_sources, source.texture_uv_scope, assembler=assembler,
+    )
+    assembler.build.assert_called_once_with(source.texture_payload, None)
+    assert not hasattr(result, "prepared_texture_result")
+    corrected.assert_not_called()
+
+
+def test_pending_work_identity_excludes_placement_but_retains_texture_inputs(ready):
+    _context, scene, _path = ready
+    before = preview_reuse.texture_work_identity(scene)
+    scene.texture_payload["instances"][0]["matrix"] = ["new placement"]
+    assert preview_reuse.texture_work_identity(scene) == before
+    scene.texture_sources = (replace(scene.texture_sources[0], glyph_nodes=("dash", "knob")),)
+    assert preview_reuse.texture_work_identity(scene) != before
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_completed_correction_survives_off_move_skip_and_other_scene(tmp_path, monkeypatch, restart):
+    path = tmp_path / "car.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("asset", "original")
+    cache = WorkCache(tmp_path / "metadata")
+    monkeypatch.setattr(preview_reuse, "metadata_cache", lambda: cache)
+    monkeypatch.setattr(preview_reuse, "_READY", None)
+    monkeypatch.setattr(preview_reuse, "_HISTORY", preview_reuse.OrderedDict())
+    context = SimpleNamespace(source_zip=path)
+    mirrored = scene_for(path)
+    prepared = prepared_for(path)
+    jobs = corrected_preview.request_jobs(mirrored)
+    bundle = {"geometry": [], "maps": [], "source": jobs[0]["source"]}
+    reflected_result = {**prepared, "pending": False, "tag": "completed correction"}
+    stamps = preview_reuse.archive_stamps([path])
+    preview_reuse.remember_preview(context, mirrored, stamps, prepared, reflected_result, jobs, [bundle])
+    apply = Mock(side_effect=lambda scene, *_args, **_kw: (scene, ()))
+    monkeypatch.setattr("beamxp.corrected_preview_scene.apply_corrections", apply)
+    monkeypatch.setattr(corrected_preview, "correction_bundle", Mock(side_effect=AssertionError("recalculated")))
+
+    for mode in ("mirror", "move", "skip"):
+        off = copy.deepcopy(mirrored)
+        off.texture_sources = (replace(off.texture_sources[0], glyph_nodes=()),)
+        off.texture_payload["instances"][0]["mode"] = mode
+        preview_reuse.remember_preview(context, off, stamps, prepared, {**prepared, "tag": "off"}, [], [])
+        other = copy.deepcopy(off)
+        other.texture_payload["appearance"] = {"different trim": True}
+        preview_reuse.remember_preview(context, other, stamps, prepared, {**prepared, "tag": "other trim"}, [], [])
+        if restart:
+            preview_reuse._READY = None
+            preview_reuse._HISTORY.clear()
+            context = SimpleNamespace(source_zip=path)
+        requested = copy.deepcopy(mirrored)
+        # 2026-11-08: The wheel does not share the corrected dashboard atlas.
+        # Its changed raw request must still find the completed recipe after
+        # restarting with Off as the latest-source record.
+        requested.texture_payload["instances"][-1]["mode"] = "move"
+        assert corrected_preview.request_jobs(requested) != jobs
+        restored = preview_reuse.reuse_textured_scene(context, requested)
+        assert restored.prepared_texture_result["tag"] == "completed correction"
+        assert apply.call_args.args[2] == [bundle]
+    assert apply.call_count == 3
+    # 2026-11-08: Off and Mirror each have a persisted recipe, plus the latest
+    # source pointer; the large completed Mirror record is never overwritten.
+    identity = preview_reuse._persistent_identity(context, preview_reuse.source_signature(mirrored))
+    assert cache.load(preview_reuse._recipe_key(identity, mirrored))["result"]["tag"] == "completed correction"
+    assert "ready_recipe" in cache.load(preview_reuse.metadata_key("ready", identity))
+
+
+def test_legacy_ready_metadata_remains_readable(tmp_path, monkeypatch):
+    path = tmp_path / "car.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("asset", "original")
+    cache = WorkCache(tmp_path / "metadata")
+    monkeypatch.setattr(preview_reuse, "metadata_cache", lambda: cache)
+    monkeypatch.setattr(preview_reuse, "_READY", None)
+    monkeypatch.setattr(preview_reuse, "_HISTORY", preview_reuse.OrderedDict())
+    context, scene = SimpleNamespace(source_zip=path), scene_for(path)
+    prepared = prepared_for(path)
+    jobs = corrected_preview.request_jobs(scene)
+    preview_reuse.remember_preview(context, scene, preview_reuse.archive_stamps([path]), prepared,
+                                   prepared, jobs, [{"geometry": [], "maps": []}])
+    identity = preview_reuse._persistent_identity(context, preview_reuse.source_signature(scene))
+    legacy = {key: value for key, value in vars(preview_reuse._READY).items() if key != "context"}
+    cache.store(preview_reuse.metadata_key("ready", identity), legacy)
+    cache.path(preview_reuse._recipe_key(identity, scene)).unlink()
+    preview_reuse._READY = None
+    preview_reuse._HISTORY.clear()
+    assert preview_reuse.ready_preview(context, scene).prepared == prepared
+    off = copy.deepcopy(scene)
+    off.texture_sources = (replace(off.texture_sources[0], glyph_nodes=()),)
+    preview_reuse.remember_preview(context, off, preview_reuse.archive_stamps([path]), prepared,
+                                   prepared, [], [])
+    preview_reuse._READY = None
+    preview_reuse._HISTORY.clear()
+    restored = preview_reuse.ready_preview(SimpleNamespace(source_zip=path), scene)
+    assert set(restored.bundles) == {preview_reuse.job_signature(job, prepared) for job in jobs}
+
+
+@pytest.mark.parametrize("change", ["shared", "prop", "glyphs", "paint", "override", "uv", "steering", "source", "archive", "context", "settings"])
 def test_actual_texture_inputs_invalidate_placement_reuse(ready, change, monkeypatch):
     context, scene, path = ready
     if change == "shared":
@@ -94,6 +219,8 @@ def test_actual_texture_inputs_invalidate_placement_reuse(ready, change, monkeyp
         scene.texture_payload["instances"][0]["material_overrides"] = {"dash": "leather"}
     elif change == "uv":
         scene.texture_uv_scope = {"dash": ["screen"]}
+    elif change == "steering":
+        scene.texture_payload["steering_columns"] = [["dash", [0.5, -1., 1.], [0., 0., 1.], 0.1, True]]
     elif change == "source":
         scene.texture_sources = (replace(scene.texture_sources[0], nodes=("dash",)),)
     elif change == "archive":
@@ -121,6 +248,21 @@ def test_dependency_identity_uses_dae_aliases_and_retains_unknowns():
     alias_job["dependencies"].append("unknown")
     assert preview_reuse.job_signature(alias_job, prepared) != preview_reuse.job_signature(job, prepared)
     assert "unknown" in preview_reuse.job_signature(alias_job, prepared)
+
+
+def test_column_guidance_changes_corrected_geometry_identity():
+    scene, prepared = scene_for("car.zip"), prepared_for("car.zip")
+    job, = corrected_preview.request_jobs(scene)
+    original = preview_reuse.job_signature(job, prepared)
+    job["steering_columns"] = []
+    assert preview_reuse.job_signature(job, prepared) == original
+    job["steering_columns"] = [["dash", [0.5, -1., 1.], [0., 0., 1.], 0.1, True]]
+    guided = preview_reuse.job_signature(job, prepared)
+    assert guided != original
+    job["source"]["glyph_nodes"] = ("dash_id",)
+    assert preview_reuse.job_signature(job, prepared) == guided
+    job["steering_columns"][0][1][0] = 0.6
+    assert preview_reuse.job_signature(job, prepared) != guided
 
 
 def test_modified_cached_geometry_requires_bundle_validation(ready, tmp_path):

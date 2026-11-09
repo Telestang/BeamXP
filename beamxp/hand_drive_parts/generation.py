@@ -898,9 +898,15 @@ def _node_group_membership(context: VehicleContext) -> dict[str, set[str]]:
     Vehicle-wide because a trigger's anchor node is routinely declared in a
     different part from the one carrying the trigger.
     """
+    # 2026-11-07: Trigger ownership changes with transforms; source membership
+    # does not. Key this cache on the exact arrays the reader consumes and
+    # return independent sets so no caller can alter the next edit's result.
+    arrays = tuple(part_named_array_for_context(context, part_id, "nodes") for part_id in context.part_body_index)
+    cached = getattr(context, "_trigger_source_node_groups", None)
+    if cached is not None and cached[0] == arrays:
+        return {node: set(groups) for node, groups in cached[1].items()}
     membership: dict[str, set[str]] = {}
-    for part_id in context.part_body_index:
-        nodes_array = part_named_array_for_context(context, part_id, "nodes")
+    for nodes_array in arrays:
         if not nodes_array:
             continue
         for row in iter_jbeam_table_rows(nodes_array):
@@ -910,6 +916,7 @@ def _node_group_membership(context: VehicleContext) -> dict[str, set[str]]:
             groups = jbeam_group_names(row.get("group"))
             if groups:
                 membership.setdefault(node_id, set()).update(groups)
+    context._trigger_source_node_groups = arrays, {node: frozenset(groups) for node, groups in membership.items()}
     return membership
 
 
@@ -1459,6 +1466,11 @@ def _relocation_clone_body(
         body, new_part_id,
         [text for part, text in source_bodies[config_name].items() if part != source_part_id],
     )
+
+
+def generated_clone_excluded(source_part_id, part_body, node_mirror_map):
+    """2026-11-07: Share export's physical exclusion rule with preparation."""
+    return _generated_clone_excluded(source_part_id, part_body, node_mirror_map)
 
 
 def _generated_clone_excluded(
@@ -2052,6 +2064,12 @@ def write_generated_jbeam_and_configs(
 ) -> list[str]:
     authored_groups = authored_groups or {}
     slot_pair_plans = slot_pair_plans or {}
+    from types import SimpleNamespace
+    structure_inputs = SimpleNamespace(
+        variant_targets=variant_targets, authored_groups=authored_groups, slot_pair_plans=slot_pair_plans,
+        object_modes=object_modes, structural_sources=structural_sources,
+        node_mirror_map=node_mirror_map, translate_magnitudes=translate_magnitudes,
+    )
     cloned_bodies: list[str] = []
     cloned_part_ids: set[str] = set()
     clone_identities: dict[str, tuple[str, str]] = {}
@@ -2097,6 +2115,7 @@ def write_generated_jbeam_and_configs(
                 exhaust_generated_daes.append(exhaust_dae)
             write_exhaust_report(exhaust_plan, output_vehicle_dir, config_name)
         structure_plan = None
+        prepared_structure = None
         # 2026-11-03: Occupant-bearing Swap Mesh pairs carry the complete seat
         # mechanism, independently of the optional physical-structure pass.
         from beamxp.seat_swaps import plan as plan_seat_swaps
@@ -2105,25 +2124,14 @@ def write_generated_jbeam_and_configs(
             target_hand, authored_parts | exhaust_parts,
         )
         if conversion.get("fixJbeamStructures") is True:
-            # 2026-10-20: Plan against the selected physical graph before any
-            # visual rewrites. Authored/slot-relocated parts already have an
-            # independent physical conversion and are excluded from this pass.
-            from beamxp import hand_drive_core as core
-            from beamxp.jbeam_structures import plan_jbeam_structures
-            excluded_structure_parts = set(authored_parts) | exhaust_parts | seat_bodies.keys()
-            for candidate_part in selected_part_ids:
-                candidate_body = part_body_for_context(context, candidate_part)
-                if candidate_body is None or _generated_clone_excluded(
-                    candidate_part, candidate_body[0], node_mirror_map
-                ):
-                    excluded_structure_parts.add(candidate_part)
-            structure_plan = plan_jbeam_structures(
-                core, context, config_name, selected, object_modes,
-                translate_magnitudes, target_hand, excluded_structure_parts,
-                normalized_symmetry_tolerance_mm(conversion.get("structureSymmetryToleranceMm")) / 1000.0,
-                {mesh: source for mesh, source in structural_sources.items()
-                 if object_modes.get(mesh) == MODE_MIRROR_STRUCTURAL},
+            # 2026-11-07: Finalize the same source graph and completed physical
+            # edits prepared in the background for this exact conversion.
+            from beamxp.jbeam_preparation import prepare_config_structure
+            prepared_structure = prepare_config_structure(
+                core, context, conversion, config_name, inputs=structure_inputs, selected=selected,
+                authored_parts=authored_parts, exhaust_plan=exhaust_plan, seat_bodies=seat_bodies,
             )
+            structure_plan = prepared_structure.plan
             structure_reports[config_name] = structure_plan.report()
             # 2026-10-25: the concerns report groups visual-only meshes by the
             # transform the user chose, so an unintended one stands out.
@@ -2397,7 +2405,7 @@ def write_generated_jbeam_and_configs(
             # before cloning can insert synthetic trigger-frame rows; visual
             # decisions above still use the original geometry and references.
             physical_body = (
-                part_structure.rewrite(str(source_part_id), part_body)
+                prepared_structure.rewrite(str(source_part_id), part_body)
                 if part_structure is not None else part_body
             )
             if str(source_part_id) in seat_bodies:
@@ -2934,34 +2942,11 @@ def full_vehicle_preview_payload(
             for part_id, body in generated_plate_parts.items()
         }
     )
-    selected = resolve_selected_parts(
-        preview_pc,
-        context.jbeam_texts,
-        vehicle_id=context.source_vehicle_id,
-        part_body_index=preview_part_index,
-    )
-    source_selected = resolve_selected_parts(
-        source_preview_pc,
-        context.jbeam_texts,
-        vehicle_id=context.source_vehicle_id,
-        part_body_index=preview_part_index,
-    )
-    plan_selected = resolve_selected_parts(
-        plan_preview_pc,
-        context.jbeam_texts,
-        vehicle_id=context.source_vehicle_id,
-        part_body_index=preview_part_index,
-    )
-    selected_nodes = selected_node_positions_for_parts(
-        selected,
-        context.jbeam_texts,
-        preview_part_index,
-    )
-    source_selected_nodes = selected_node_positions_for_parts(
-        source_selected,
-        context.jbeam_texts,
-        preview_part_index,
-    )
+    from beamxp.preview_source_cache import PreviewSourceAssembly
+    source_assembly = PreviewSourceAssembly(core, context, preview_part_index)
+    selected, selected_nodes = source_assembly.resolve(preview_pc)
+    source_selected, source_selected_nodes = source_assembly.resolve(source_preview_pc)
+    plan_selected, _ = source_assembly.resolve(plan_preview_pc)
     node_positions = dict(context.node_positions)
     node_positions.update(selected_nodes)
     source_node_positions = dict(context.node_positions)
@@ -3294,17 +3279,7 @@ def full_vehicle_preview_payload(
                 root_path,
                 set(),
             )
-            child_selected = resolve_selected_parts(
-                child_pc,
-                context.jbeam_texts,
-                vehicle_id=context.source_vehicle_id,
-                part_body_index=preview_part_index,
-            )
-            child_nodes = selected_node_positions_for_parts(
-                child_selected,
-                context.jbeam_texts,
-                preview_part_index,
-            )
+            child_selected, child_nodes = source_assembly.resolve(child_pc)
             child_node_positions = dict(context.node_positions)
             child_node_positions.update(child_nodes)
             child_populated_groups = node_groups_for_selection(child_selected, preview_part_array)
@@ -3805,4 +3780,4 @@ def preview_trigger_boxes(
     boxes.sort(key=lambda box: (str(box["id"]), tuple(box["at"])))
     return boxes
 
-__all__ = ['slot_plan_placed_parts', 'placed_swap_mesh_modes', 'swap_mesh_reflections', 'trigger_part_views', 'converted_trigger_corners', 'preview_trigger_boxes', 'authored_trigger_placements', 'authored_trigger_positions', 'trigger_modes_for_part', 'trigger_owners_for_config', 'trigger_owners_for_part', 'generate_daes', 'variant_output_name', 'original_plate_output_name', 'append_hand_label', 'generated_info_display_name', 'generated_info_description', 'apply_hand_authored_group', 'relocated_part_name', 'write_converted_config', 'write_generated_jbeam_and_configs', 'write_original_plate_configs', 'variant_target_hand', 'output_config_sources', 'load_beamng_json_file', 'prop_row_world_matrix', 'preview_node_names', 'extract_preview_dae', 'output_vehicle_preview_payload', '_changed_selected_slot_paths', 'full_vehicle_preview_payload', 'mirror_plane_sources_for_meshes', 'swapped_beam_options', 'rewrite_beam_options', 'swapped_light_slot_placements', 'light_pattern_bulb_slot_types']
+__all__ = ['generated_clone_excluded', 'slot_plan_placed_parts', 'placed_swap_mesh_modes', 'swap_mesh_reflections', 'trigger_part_views', 'converted_trigger_corners', 'preview_trigger_boxes', 'authored_trigger_placements', 'authored_trigger_positions', 'trigger_modes_for_part', 'trigger_owners_for_config', 'trigger_owners_for_part', 'generate_daes', 'variant_output_name', 'original_plate_output_name', 'append_hand_label', 'generated_info_display_name', 'generated_info_description', 'apply_hand_authored_group', 'relocated_part_name', 'write_converted_config', 'write_generated_jbeam_and_configs', 'write_original_plate_configs', 'variant_target_hand', 'output_config_sources', 'load_beamng_json_file', 'prop_row_world_matrix', 'preview_node_names', 'extract_preview_dae', 'output_vehicle_preview_payload', '_changed_selected_slot_paths', 'full_vehicle_preview_payload', 'mirror_plane_sources_for_meshes', 'swapped_beam_options', 'rewrite_beam_options', 'swapped_light_slot_placements', 'light_pattern_bulb_slot_types']

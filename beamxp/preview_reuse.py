@@ -17,6 +17,17 @@ def source_signature(scene):
             material_override_requests(scene.texture_payload))
 
 
+def texture_work_identity(scene, prepared=None):
+    """2026-11-08: Only resolved texture inputs coalesce pending correction work."""
+    from beamxp.corrected_preview import request_jobs
+
+    jobs = request_jobs(scene)
+    if prepared is not None:
+        jobs = [job_signature(job, prepared) for job in jobs]
+    return (source_signature(scene), json.dumps(jobs, sort_keys=True), correction_settings(),
+            archive_stamps(source.source_zip for source in scene.texture_sources))
+
+
 def correction_settings():
     from beamxp.corrected_preview import PREVIEW_VERSION
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
@@ -56,8 +67,13 @@ def job_signature(job, prepared):
     dependencies = {row["names"][0] for name in job["dependencies"] for row in aliases[name]
                     if members.intersection(row["members"])} - glyphs
     forced = {row["names"][0] for name in job["forced"] for row in aliases[name]} & (glyphs | dependencies)
-    return json.dumps([source["source_zip"], source["dae_member"], sorted(glyphs),
-                       sorted(dependencies), sorted(forced), job["uv_flipped"]], sort_keys=True)
+    identity = [source["source_zip"], source["dae_member"], sorted(glyphs),
+                sorted(dependencies), sorted(forced), job["uv_flipped"]]
+    # 2026-11-07: Column guidance affects geometry surgery even when source
+    # meshes and atlas dependencies remain unchanged.
+    if job.get("steering_columns"):
+        identity.append(job["steering_columns"])
+    return json.dumps(identity, sort_keys=True)
 
 
 def materials_available(materials):
@@ -92,7 +108,10 @@ def metadata_cache():
 
 
 def metadata_key(kind, identity):
-    return hashlib.sha256(json.dumps([1, kind, identity], sort_keys=True).encode()).hexdigest()
+    # 2026-11-07: Rebuild only preview metadata with WorkCache's shared-object
+    # encoding; old expanded manifests cause long GC pauses during loading.
+    # Corrected geometry, pixels and detection caches retain their identities.
+    return hashlib.sha256(json.dumps([2, kind, identity], sort_keys=True).encode()).hexdigest()
 
 
 def load_source_preparation(identity):
@@ -125,8 +144,26 @@ def _persistent_identity(context, source):
     return (str(context.source_zip), source) if hasattr(context, "source_zip") else None
 
 
+def _recipe_key(identity, scene):
+    from beamxp.corrected_preview import request_jobs
+
+    return metadata_key("ready_recipe", (identity, request_jobs(scene)))
+
+
+def _history_key(ready):
+    return id(ready.context), ready.source, tuple(sorted(ready.bundles))
+
+
+def _bundles_key(identity, signatures):
+    return metadata_key("ready_bundles", (identity, sorted(signatures)))
+
+
 def ready_preview(context, scene, *, ignore_plates=False):
+    from beamxp.corrected_preview import request_jobs
+
     source = source_signature(scene)
+    jobs = request_jobs(scene)
+    settings = correction_settings()
 
     def comparable(value):
         if not ignore_plates:
@@ -138,26 +175,59 @@ def ready_preview(context, scene, *, ignore_plates=False):
 
     def valid(ready):
         return (ready is not None and ready.context is context and comparable(ready.source) == comparable(source)
-            and ready.settings == correction_settings()
+            and ready.settings == settings
             and ready.stamps == archive_stamps(row[0] for row in ready.stamps)
             and ready.geometry_stamps == archive_stamps(row[0] for row in ready.geometry_stamps)
             and materials_available(ready.result["render_materials"]))
 
+    # 2026-11-08: Keep completed correction choices independently. An Off or
+    # Move preview shares its original textures with Mirror, but its empty
+    # correction bundle must not replace the completed reflected variant.
+    fallback, seen = None, set()
+
+    def matching(ready):
+        return set(ready.bundles) == {job_signature(job, ready.prepared) for job in jobs}
+
     for ready in [_READY, *reversed(_HISTORY.values())]:
+        if ready is None or id(ready) in seen:
+            continue
+        seen.add(id(ready))
         if valid(ready):
-            return ready
+            if matching(ready):
+                return ready
+            if fallback is None:
+                fallback = ready
     identity = _persistent_identity(context, source)
     if identity is not None and not ignore_plates:
-        stored = metadata_cache().load(metadata_key("ready", identity))
-        if stored is not None:
-            try:
-                ready = PreparedPreview(context=context, **stored)
-                if valid(ready):
-                    _remember(_HISTORY, (id(context), source), ready)
-                    return ready
-            except (KeyError, TypeError, ValueError):
-                pass
-    return None
+        cache = metadata_cache()
+        source_key = metadata_key("ready", identity)
+        keys = [_recipe_key(identity, scene), source_key]
+        for key in keys:
+            stored = cache.load(key)
+            legacy = (key == source_key and isinstance(stored, dict) and "bundles" in stored)
+            if isinstance(stored, dict) and isinstance(stored.get("ready_recipe"), str):
+                stored = cache.load(stored["ready_recipe"])
+            if stored is not None:
+                try:
+                    ready = PreparedPreview(context=context, **stored)
+                    if valid(ready):
+                        if legacy:
+                            # 2026-11-08: Preserve older completed corrections
+                            # before Off replaces their former source-only key.
+                            preserved = _bundles_key(identity, ready.bundles)
+                            if cache.store(preserved, stored):
+                                cache.store(source_key, {"ready_recipe": preserved})
+                        _remember(_HISTORY, _history_key(ready), ready)
+                        if matching(ready):
+                            return ready
+                        if fallback is None:
+                            fallback = ready
+                        preserved = _bundles_key(identity, (job_signature(job, ready.prepared) for job in jobs))
+                        if preserved not in keys:
+                            keys.append(preserved)
+                except (KeyError, TypeError, ValueError):
+                    pass
+    return fallback
 
 
 def remember_preview(context, scene, stamps, prepared, result, jobs, bundles):
@@ -168,11 +238,18 @@ def remember_preview(context, scene, stamps, prepared, result, jobs, bundles):
         _READY = PreparedPreview(context, source_signature(scene), stamps, correction_settings(), geometry_stamps, prepared,
                                  {key: value for key, value in result.items() if key != "scene"},
                                  {job_signature(job, prepared): bundle for job, bundle in zip(jobs, bundles)})
-        _remember(_HISTORY, (id(context), source_signature(scene)), _READY)
+        _remember(_HISTORY, _history_key(_READY), _READY)
         identity = _persistent_identity(context, _READY.source)
         if identity is not None:
-            metadata_cache().store(metadata_key("ready", identity),
-                                   {key: value for key, value in vars(_READY).items() if key != "context"})
+            cache = metadata_cache()
+            key = _recipe_key(identity, scene)
+            stored = cache.store(key, {key: value for key, value in vars(_READY).items() if key != "context"})
+            # 2026-11-08: A small latest-source pointer retains partial reuse
+            # without writing the same large binding/recipe graph twice. The
+            # reader still accepts earlier self-contained ready records.
+            if stored:
+                cache.store(_bundles_key(identity, _READY.bundles), {"ready_recipe": key})
+                cache.store(metadata_key("ready", identity), {"ready_recipe": key})
 
 
 def reuse_textured_scene(context, scene):
@@ -181,6 +258,8 @@ def reuse_textured_scene(context, scene):
     from beamxp.corrected_preview_scene import apply_corrections
 
     ready = ready_preview(context, scene)
+    identity = texture_work_identity(scene, ready.prepared if ready is not None else None)
+    scene.texture_work_identity = identity
     if ready is None:
         return scene
     signatures = [job_signature(job, ready.prepared) for job in request_jobs(scene)]
@@ -190,5 +269,30 @@ def reuse_textured_scene(context, scene):
         scene, _materials = apply_corrections(scene, ready.prepared["render_materials"],
                                              [ready.bundles[key] for key in signatures],
                                              prepared_materials=ready.result["render_materials"])
+    scene.texture_work_identity = identity
     scene.prepared_texture_result = ready.result
+    return scene
+
+
+def build_preview_scene(context, payload, sources, uv_scope, *, assembler=None, cache_dir=None):
+    """2026-11-08: Assemble the final cached correction layout exactly once."""
+    import weakref
+    from types import SimpleNamespace
+
+    from beamxp import mesh_preview
+    from beamxp.corrected_preview import request_jobs
+    from beamxp.corrected_preview_scene import corrected_payload
+
+    probe = SimpleNamespace(texture_payload=payload, texture_sources=sources, texture_uv_scope=uv_scope)
+    if assembler is not None:
+        probe._assembly_cache = weakref.ref(assembler)
+    ready = ready_preview(context, probe)
+    signatures = [job_signature(job, ready.prepared) for job in request_jobs(probe)] if ready is not None else []
+    complete = ready is not None and set(signatures) == set(ready.bundles)
+    target = corrected_payload(probe, [ready.bundles[key] for key in signatures]) if complete and signatures else payload
+    scene = assembler.build(target, cache_dir) if assembler is not None else mesh_preview.build_scene(target, cache_dir)
+    scene.texture_payload, scene.texture_sources, scene.texture_uv_scope = payload, sources, uv_scope
+    scene.texture_work_identity = texture_work_identity(probe, ready.prepared if ready is not None else None)
+    if complete:
+        scene.prepared_texture_result = ready.result
     return scene

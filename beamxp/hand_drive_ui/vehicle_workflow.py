@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .file_tasks import save_settings
 from .recommendation_engine import build_mode_recommendations
 from .shared import *
 
@@ -61,7 +62,7 @@ class VehicleWorkflowMixin:
             if isinstance(item, dict)
             and not (str(item.get("zip")) == zip_str and str(item.get("vehicleId")) == vehicle_id)
         ]
-        core.save_app_settings(self.settings)
+        save_settings(self)
 
     def _model_history_label(self, vehicle_id: str, taken: dict[str, object]) -> str:
         """The dropdown label for a vehicle in the zip currently open by hand.
@@ -82,11 +83,33 @@ class VehicleWorkflowMixin:
         return label
 
     def _load_source_zip(self, source_zip: Path, vehicle_id: str | None = None) -> None:
+        from .workflow_tasks import cancel_vehicle_metadata, submit
+
+        # 2026-11-07: Reading every catalog/info entry in a ZIP can block the
+        # first paint of the loading indicator, especially on mod archives.
+        self.vehicle_load_seq += 1
+        cancel_vehicle_metadata(self)
+        self._set_load_busy(True)
+        self.status_var.set(f"Reading {source_zip.name}...")
+        key = (self.vehicle_load_seq, source_zip, vehicle_id)
+        submit(self, "vehicle_catalog_done", key, self._vehicle_catalog_worker, source_zip)
+
+    @staticmethod
+    def _vehicle_catalog_worker(check, source_zip):
+        check()
+        catalog = core.vehicle_catalog_entries_in_zip(source_zip)
+        check()
+        return catalog
+
+    def _handle_vehicle_catalog_done(self, payload) -> None:
+        from .workflow_tasks import current
+
+        request, future = payload
+        seq, source_zip, vehicle_id = request.key
+        if not current(self, "vehicle_catalog_done", request) or seq != self.vehicle_load_seq:
+            return
         try:
-            # The full entries, not just the ids: a zip opened by hand is not
-            # in any folder scan, so this is the only place its display names
-            # are read.
-            catalog = core.vehicle_catalog_entries_in_zip(source_zip)
+            catalog = future.result()
             vehicle_ids = [entry.vehicle_id for entry in catalog]
             if not vehicle_ids:
                 # Reached both by a zip holding no vehicle content at all and
@@ -101,7 +124,7 @@ class VehicleWorkflowMixin:
                 )
             self.source_zip = source_zip
             self.settings["lastVehicleZipFolder"] = str(source_zip.parent)
-            core.save_app_settings(self.settings)
+            save_settings(self)
             self.vehicle_ids = vehicle_ids
             self.vehicle_display_names = {
                 entry.vehicle_id: entry.display_name for entry in catalog if entry.display_name
@@ -114,6 +137,7 @@ class VehicleWorkflowMixin:
             self._show_model_preview(self.vehicle_var.get())
             self._load_selected_vehicle(vehicle_id=selected_vehicle)
         except Exception as exc:
+            self._set_load_busy(False)
             self._show_error("Open zip failed", str(exc))
             self.status_var.set("Open zip failed")
 
@@ -151,6 +175,8 @@ class VehicleWorkflowMixin:
         if not vehicle_id:
             return
         self.vehicle_load_seq += 1
+        from .workflow_tasks import cancel_vehicle_metadata
+        cancel_vehicle_metadata(self)
         seq = self.vehicle_load_seq
         if force_reload:
             self.status_var.set(f"Re-scanning vehicles/{vehicle_id} (ignoring cache)...")
@@ -159,7 +185,7 @@ class VehicleWorkflowMixin:
         self._set_load_busy(True)
         worker = threading.Thread(
             target=self._vehicle_load_worker,
-            args=(self.source_zip, vehicle_id, force_reload, seq),
+            args=(self.source_zip, vehicle_id, force_reload, seq, self._mods_folder()),
             daemon=True,
         )
         worker.start()
@@ -170,15 +196,22 @@ class VehicleWorkflowMixin:
         vehicle_id: str,
         force_reload: bool,
         seq: int,
+        mods_folder: Path | None = None,
     ) -> None:
         try:
             context = core.load_vehicle_context(source_zip, vehicle_id, use_cache=not force_reload)
-            plate_generator.prepare_native_plate_designs(context, self._mods_folder())
+            plate_generator.prepare_native_plate_designs(context, mods_folder)
             if force_reload:
                 core.clear_parts_cache(context)
                 core.clear_variant_hands_cache(context)
                 core.clear_part_table_caches(context)
             conversion, loaded = core.load_or_create_conversion(context)
+            plate_generator.migrate_custom_plate_sets(conversion, vehicle_id)
+            # 2026-11-07: Source/config metadata belongs to loading, not the
+            # Tk completion handler or each subsequent table refresh.
+            context._ui_cached_variant_hands = core.load_cached_variant_hands(context, conversion) or {}
+            from .variant_metadata import prepare_plate_choices
+            prepare_plate_choices(context, conversion)
             recommendations = []
             if not loaded:
                 # 2026-09-09: Prepare fresh projects across every trim; saved
@@ -266,14 +299,14 @@ class VehicleWorkflowMixin:
         if recommendations:
             self._apply_recommendations(recommendations)
         self.preview_output_var.set("")
-        cached_hands = core.load_cached_variant_hands(context, conversion) or {}
+        cached_hands = getattr(context, "_ui_cached_variant_hands", {})
         self.variant_detected_hands = cached_hands
         self.variant_detection_complete = all(name in cached_hands for name in context.variants)
         self.variant_detection_pending = False
         self.settings["lastVehicleZipPath"] = str(source_zip)
         self.settings["lastVehicleId"] = vehicle_id
         self._record_recent_vehicle(source_zip, vehicle_id)
-        core.save_app_settings(self.settings)
+        save_settings(self)
         self._rebuild_model_combo()
         self.vehicle_var.set(self._combo_label_for(source_zip, vehicle_id))
         self.last_model_label = self.vehicle_var.get()
@@ -425,6 +458,7 @@ class VehicleWorkflowMixin:
             self.texture_quality_var.get(), core.DEFAULT_BC7_QUALITY
         )
         self.conversion["textureQuality"] = tier
+        self._schedule_conversion_preparation()
         self._refresh_texture_quality_choices()
         self.status_var.set(
             f"Texture quality: {core.TEXTURE_QUALITY_LABELS[tier]}"
@@ -432,6 +466,7 @@ class VehicleWorkflowMixin:
 
     def _rear_window_sticker_changed(self) -> None:
         self.conversion["rearWindowSticker"] = self.rear_window_sticker_var.get()
+        self._schedule_conversion_preparation()
         self.status_var.set("Rear-window sticker enabled for converted exports" if self.rear_window_sticker_var.get()
                             else "Rear-window sticker disabled")
 
@@ -453,6 +488,7 @@ class VehicleWorkflowMixin:
         if tolerance == self.conversion.get("structureSymmetryToleranceMm"):
             return
         self.conversion["structureSymmetryToleranceMm"] = tolerance
+        self._schedule_conversion_preparation()
         self.status_var.set(
             f"Symmetry tolerance {tolerance:g} mm: nodes this close to a mirror image count as existing support"
             if tolerance else "Symmetry tolerance 0 mm: existing support needs exact mirror images"
@@ -461,13 +497,15 @@ class VehicleWorkflowMixin:
     def _fix_jbeam_structures_changed(self) -> None:
         enabled = self.fix_jbeam_structures_var.get()
         self.conversion["fixJbeamStructures"] = enabled
+        self._schedule_conversion_preparation()
         self.status_var.set(
             "Experimental JBeam fixes enabled for compatible structures"
             if enabled else "Experimental JBeam fixes disabled"
         )
 
     def _sync_plate_to_ui(self) -> None:
-        plate_generator.migrate_custom_plate_sets(self.conversion, self.context.vehicle_id if self.context else "Imported")
+        # 2026-11-07: Load/import workers migrate legacy designs before they
+        # publish the conversion. This method only updates displayed values.
         self.conversion["plate"] = plate_generator.normalized_plate_binding(self.conversion.get("plate"))
         self._refresh_plate_choices()
         self._refresh_plate_summary()

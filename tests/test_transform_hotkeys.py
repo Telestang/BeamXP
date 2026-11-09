@@ -180,6 +180,10 @@ class Harness(TriggersWorkflowMixin):
         if keep:
             self.part_tree.selection_set(keep)
 
+    def _refresh_part_transform_cells(self, _targets) -> None:
+        # 2026-11-08: Keep the adverse queued-event model when refreshing scoped cells.
+        self._refresh_parts()
+
     def drain_events(self) -> None:
         """Run the queued <<TreeviewSelect>> handlers, as the event loop would."""
         for _ in range(4):  # a handler may queue more
@@ -700,6 +704,9 @@ class RealTargetsHarness(TriggersWorkflowMixin, PartEditingMixin):
         return self.part_settings.setdefault(object_id, {})
 
     def _refresh_parts(self) -> None:
+        pass
+
+    def _refresh_part_transform_cells(self, _targets) -> None:
         pass
 
     def _refresh_triggers(self) -> None:

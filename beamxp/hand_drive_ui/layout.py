@@ -122,8 +122,10 @@ class LayoutMixin:
         bottom = ttk.Frame(self, padding=(10, 4, 10, 8))
         bottom.grid(row=2, column=0, sticky="ew")
         bottom.columnconfigure(0, weight=1)
-        ttk.Label(bottom, textvariable=self.detail_var).grid(row=0, column=0, sticky="w")
-        ttk.Label(bottom, textvariable=self.status_var).grid(row=1, column=0, sticky="w", pady=(4, 0))
+        # 2026-11-08: Details and operation status share one fixed-height line;
+        # long mesh details clip instead of requesting more window space.
+        ttk.Label(bottom, textvariable=self.detail_var, width=1).grid(row=0, column=0, sticky="ew")
+        ttk.Label(bottom, textvariable=self.status_var, anchor="e").grid(row=0, column=1, sticky="e", padx=(12, 0))
 
     def _on_root_configure(self, event: tk.Event) -> None:
         if event.widget is not self:

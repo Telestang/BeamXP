@@ -43,7 +43,7 @@ class Harness(TriggersWorkflowMixin):
         self.trigger_data_seq = 0
         self.part_resolver = DeferredExecutor()
         self.worker_queue = queue.Queue()
-        self._refresh_triggers = Mock()
+        self._refresh_triggers_if_needed = Mock()
         self._refresh_viewer = Mock()
         self._schedule_mesh_scene = Mock()
         self.status_var = Mock()
@@ -73,7 +73,7 @@ class TriggerBackgroundTests(unittest.TestCase):
 
         def prepare(*args):
             threads.append(threading.current_thread().name)
-            return [box], ([], {"node": ("mirror",)}, [])
+            return [box], ([], {"node": ("mirror",)}, []), None
         self.app._prepare_trigger_data = prepare
         self.assertEqual(self.app._trigger_rows(), [])
         self.assertIsNone(self.app._trigger_auto_owners())
@@ -92,7 +92,8 @@ class TriggerBackgroundTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.app = Harness()
                 self.modes = {}
-                self.app._prepare_trigger_data = lambda *args: ([], ([], {}, []))
+                box = {"key": ("switch", (0, 0, 0)), "trigger": "switch"}
+                self.app._prepare_trigger_data = Mock(return_value=([box], ([], {}, []), None))
                 self.app._ensure_trigger_data()
                 if change == "configs":
                     self.app.configs = ("race",)
@@ -107,15 +108,15 @@ class TriggerBackgroundTests(unittest.TestCase):
                 self.assertEqual(len(self.app.part_resolver.jobs), 1)
                 self.app.finish()
                 self.assertIsNone(self.app.trigger_owner_cache)
-                self.app._refresh_triggers.assert_not_called()
+                self.app._refresh_triggers_if_needed.assert_not_called()
                 self.assertEqual(len(self.app.part_resolver.jobs), 2)
                 self.app.finish(1)
                 self.assertTrue(self.app._ensure_trigger_data())
                 self.app._schedule_mesh_scene.assert_called_once_with(immediate=True)
 
     def test_box_scan_is_reused_for_mode_only_change(self):
-        boxes = [{"trigger": "switch"}]
-        prepare = Mock(return_value=(boxes, ([], {}, [])))
+        boxes = [{"key": ("switch", (0, 0, 0)), "trigger": "switch"}]
+        prepare = Mock(return_value=(boxes, ([], {}, []), None))
         self.app._prepare_trigger_data = prepare
         self.app._ensure_trigger_data()
         self.app.finish()

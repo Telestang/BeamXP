@@ -466,7 +466,13 @@ def trigger_palette_index(action: object) -> int:
     return MODE_PALETTE_INDEX.get(name, TRIGGER_UNMOVED_INDEX)
 
 
-def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
+def preview_instance_name(mesh_name, instance_ref, count, ordinal):
+    """2026-11-08: Full and fragment assembly share the same picking identity."""
+    return instance_ref if instance_ref and count > 1 else f"{mesh_name}@@{ordinal}" if count > 1 else mesh_name
+
+
+def build_scene(payload: dict, cache_dir: Path | None = None, *, _mesh_counts=None, _mesh_ordinals=None,
+                _fragment=False) -> SceneData:
     """Assemble a SceneData from a full-vehicle preview payload.
 
     Pure numpy - safe to run on a worker thread; GL upload happens later on
@@ -490,12 +496,15 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
     modes: dict[str, str] = {}
     skipped: list[str] = []
     extra: set[str] = set()
-    mesh_counts: dict[str, int] = {}
-    for inst in payload.get("instances", []):
-        mesh_name = str(inst.get("mesh"))
-        if mesh_name:
-            mesh_counts[mesh_name] = mesh_counts.get(mesh_name, 0) + 1
-    mesh_ordinals: dict[str, int] = {}
+    # 2026-11-08: Fragment assembly supplies the full scene's instance counts
+    # and preceding ordinal, preserving exactly the same picking identities.
+    mesh_counts: dict[str, int] = dict(_mesh_counts or {})
+    if _mesh_counts is None:
+        for inst in payload.get("instances", []):
+            mesh_name = str(inst.get("mesh"))
+            if mesh_name:
+                mesh_counts[mesh_name] = mesh_counts.get(mesh_name, 0) + 1
+    mesh_ordinals: dict[str, int] = dict(_mesh_ordinals or {})
     pick_names: list[str] = []
     detached: set[str] = set()
     alias_to_mesh: dict[str, str] = {}
@@ -560,11 +569,7 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
         ordinal = mesh_ordinals.get(mesh_name, 0) + 1
         mesh_ordinals[mesh_name] = ordinal
         instance_ref = str(inst.get("instance_ref") or "")
-        instance_name = (
-            instance_ref
-            if instance_ref and mesh_counts.get(mesh_name, 0) > 1
-            else f"{mesh_name}@@{ordinal}" if mesh_counts.get(mesh_name, 0) > 1 else mesh_name
-        )
+        instance_name = preview_instance_name(mesh_name, instance_ref, mesh_counts.get(mesh_name, 0), ordinal)
         # 2026-10-25: a relocated clone can share its source mesh with another
         # placement. Keep it out of that mesh's group; a supplied row_mesh
         # identifies the Swap Mesh row controlling this placement instead.
@@ -727,10 +732,18 @@ def build_scene(payload: dict, cache_dir: Path | None = None) -> SceneData:
         tri_base += len(faces)
 
     base_groups = set(mesh_counts) & set(groups)
-    extra &= base_groups
+    if not _fragment:
+        extra &= base_groups
     if not tris:
         empty3 = np.zeros((0, 3), dtype=np.float32)
-        return SceneData(empty3, empty3, np.zeros((0, 3), dtype=np.int32), np.zeros(0, dtype=np.float32), {}, {})
+        empty = SceneData(empty3, empty3, np.zeros((0, 3), dtype=np.int32), np.zeros(0, dtype=np.float32), {}, {})
+        if _fragment:
+            # 2026-11-08: A dropped instance still contributes diagnostics and
+            # identities when other instances make the complete scene nonempty.
+            empty.modes, empty.skipped = modes, skipped
+            empty.alias_to_mesh, empty.pick_to_row, empty.pick_to_parent = alias_to_mesh, pick_to_row, pick_to_parent
+            empty.extra = extra
+        return empty
 
     return SceneData(
         verts_converted=np.vstack(verts_conv),
@@ -795,6 +808,7 @@ uniform float dimmed_opacity;
 uniform float alpha_scale;
 uniform sampler2D albedo;
 uniform bool use_texture;
+uniform bool pending_texture;
 uniform float alpha_cutoff;
 in vec3 v_viewpos;
 in vec3 v_normal;
@@ -816,7 +830,7 @@ void main() {
     // Selection does not repaint the object: it keeps its mode colour and
     // is marked by the outline pass instead, so "what is this part set to"
     // stays readable while it is selected.
-    vec4 texel = use_texture ? material_texel() : vec4(palette[index], 1.0);
+    vec4 texel = use_texture ? material_texel() : vec4(pending_texture ? vec3(0.52) : palette[index], 1.0);
     if (use_texture && texel.a < alpha_cutoff) discard;
     vec3 base = texel.rgb;
     vec3 color = base * (0.38 + 0.62 * diffuse) + rim;
@@ -1030,6 +1044,8 @@ class GLRenderer:
         self._outline_index_count = 0
         self._trigger_index_count = 0
         self._selected_names: set[str] = set()
+        self._dimmed_names: set[str] = set()
+        self._selection_scene = self._dimmed_scene = None
         self._visible_names: set[str] | None = None
         # Trigger boxes ignore the parts filter; this is their own switch.
         self._triggers_visible = True
@@ -1072,6 +1088,9 @@ class GLRenderer:
 
     def upload_scene(self, scene: SceneData) -> None:
         with _timed_ui("GLRenderer.upload_scene"):
+            if self._update_scene_buffers(scene):
+                return
+            self._visibility_scene = None
             self.textures.clear_scene()
             for attr in (
                 "_vbo_conv",
@@ -1086,6 +1105,9 @@ class GLRenderer:
                 "_ibo",
                 "_ibo_outline",
                 "_ibo_trigger",
+                # 2026-11-07: Trigger outlines also belong to the replaced
+                # scene; retaining them leaked GL resources on every rebuild.
+                "_ibo_trigger_outline",
                 "_vao_conv",
                 "_vao_stock",
                 "_vao_outline_conv",
@@ -1096,6 +1118,8 @@ class GLRenderer:
                 "_vao_pick_stock",
                 "_vao_pick_trigger_conv",
                 "_vao_pick_trigger_stock",
+                "_vao_trigger_outline_conv",
+                "_vao_trigger_outline_stock",
             ):
                 buf = getattr(self, attr)
                 if buf is not None:
@@ -1208,28 +1232,74 @@ class GLRenderer:
             self._outline_index_count = 0
             self._trigger_outline_index_count = 0
             self._selected_names = set()
+            self._dimmed_names = set()
+            self._selection_scene = self._dimmed_scene = scene
             self._visible_names = None
             self.textures.create_pick_scene()
 
     def set_selection(self, mesh_names: set[str]) -> None:
         if self.scene is None or self._vbo_selected is None:
             return
-        self._selected_names = set(mesh_names)
-        flags = np.zeros(len(self.scene.color_ids), dtype=np.float32)
-        for name in mesh_names:
-            for _t0, _t1, v0, v1 in self.scene.groups.get(name, ()):
-                flags[v0:v1] = 1.0
-        self._vbo_selected.write(flags.tobytes())
+        names = set(mesh_names)
+        if self._selection_scene is self.scene and names == self._selected_names:
+            return
+        self._write_flag_changes(self._vbo_selected, self._selected_names, names)
+        self._selected_names, self._selection_scene = names, self.scene
         self._rebuild_outline_indices()
 
     def set_dimmed(self, mesh_names: set[str]) -> None:
         if self.scene is None or self._vbo_dimmed is None:
             return
-        flags = np.zeros(len(self.scene.color_ids), dtype=np.float32)
-        for name in mesh_names:
-            for _t0, _t1, v0, v1 in self.scene.groups.get(name, ()):
-                flags[v0:v1] = 1.0
-        self._vbo_dimmed.write(flags.tobytes())
+        names = set(mesh_names)
+        if self._dimmed_scene is self.scene and names == self._dimmed_names:
+            return
+        self._write_flag_changes(self._vbo_dimmed, self._dimmed_names, names)
+        self._dimmed_names, self._dimmed_scene = names, self.scene
+
+    @staticmethod
+    def _coalesced_ranges(ranges, limit=64):
+        merged = []
+        for start, end in sorted(ranges):
+            if start >= end:
+                continue
+            if merged and start <= merged[-1][1]:
+                merged[-1] = merged[-1][0], max(end, merged[-1][1])
+            else:
+                merged.append((start, end))
+        # 2026-11-08: Sparse differences must not produce thousands of tiny
+        # GL calls. Adjacent batches may include unchanged rows at this bound.
+        if len(merged) > limit:
+            step = (len(merged) + limit - 1) // limit
+            merged = [(merged[index][0], merged[min(index + step, len(merged)) - 1][1])
+                      for index in range(0, len(merged), step)]
+        return tuple(merged)
+
+    @classmethod
+    def _different_ranges(cls, before, after):
+        if before is after:
+            return ()
+        changed = before != after
+        if changed.ndim > 1:
+            changed = np.any(changed, axis=tuple(range(1, changed.ndim)))
+        indices = np.flatnonzero(changed)
+        if not len(indices):
+            return ()
+        gaps = np.flatnonzero(np.diff(indices) > 1)
+        return cls._coalesced_ranges(zip(indices[np.r_[0, gaps + 1]], indices[np.r_[gaps, len(indices) - 1]] + 1))
+
+    def _write_flag_changes(self, buffer, before, after):
+        ranges = self._coalesced_ranges((v0, v1) for name in before ^ after
+                                       for _, _, v0, v1 in self.scene.groups.get(name, ()))
+        # 2026-11-08: Mesh/instance aliases can overlap. Recreate each touched
+        # span from the remaining selection, so clearing an alias keeps its twin.
+        selected = [(v0, v1) for name in after for _, _, v0, v1 in self.scene.groups.get(name, ())]
+        for start, end in ranges:
+            flags = np.zeros(end - start, dtype=np.float32)
+            for v0, v1 in selected:
+                lo, hi = max(start, v0), min(end, v1)
+                if lo < hi:
+                    flags[lo - start:hi - start] = 1.
+            buffer.write(flags.tobytes(), offset=start * flags.dtype.itemsize)
 
     def _name_visible(self, name: str) -> bool:
         if self.scene is None:
@@ -1259,7 +1329,12 @@ class GLRenderer:
         with _timed_ui("GLRenderer.set_visible"):
             if self.scene is None or self._ibo is None:
                 return
-            self._visible_names = set(mesh_names) if mesh_names is not None else None
+            names = set(mesh_names) if mesh_names is not None else None
+            if (getattr(self, "_visibility_scene", None) is self.scene and self._visible_names == names
+                    and getattr(self, "_visibility_triggers", None) == self._triggers_visible):
+                return
+            self._visibility_scene, self._visibility_triggers = self.scene, self._triggers_visible
+            self._visible_names = names
             triggers = set(self.scene.trigger_names)
             if mesh_names is None:
                 mesh_visible = set(self.scene.groups) - triggers
@@ -1293,6 +1368,69 @@ class GLRenderer:
                 setattr(self, attr, data.size)
             self._rebuild_outline_indices()
             self.textures.set_visible(mesh_visible - triggers)
+
+    def _update_scene_buffers(self, scene):
+        # 2026-11-08: Stable-address geometry updates write changed row ranges.
+        # Worker hints apply only to their exact displayed base; a stale worker
+        # falls back to comparing the current scene before writing any bytes.
+        previous = self.scene
+        if previous is None or previous is scene or not scene.triangle_count:
+            return False
+        fields = (("verts_converted", "_vbo_conv"), ("verts_stock", "_vbo_stock"),
+                  ("color_ids", "_vbo_color"), ("uvs", "_vbo_uv"), ("uvs1", "_vbo_uv1"),
+                  ("normals_converted", "_vbo_normal_conv"), ("normals_stock", "_vbo_normal_stock"))
+        for name, buffer in fields:
+            before, after = getattr(previous, name), getattr(scene, name)
+            if (before is None or after is None or before.shape != after.shape or before.dtype != after.dtype
+                    or getattr(self, buffer) is None):
+                return False
+        hints = getattr(scene, "incremental_ranges", None)
+        from weakref import ReferenceType
+        base = getattr(scene, "incremental_base", None)
+        if isinstance(base, ReferenceType):
+            base = base()
+        trusted = (base is previous and isinstance(hints, dict)
+                   and set(hints) <= {name for name, _ in fields})
+        ranges = {}
+        if trusted:
+            try:
+                for name, entries in hints.items():
+                    entries = tuple(entries)
+                    count = len(getattr(scene, name))
+                    if any(not isinstance(value, (int, np.integer)) for row in entries for value in row):
+                        raise ValueError("invalid vertex range")
+                    if any(not 0 <= start <= end <= count for start, end in entries):
+                        raise ValueError("invalid vertex range")
+                    ranges[name] = self._coalesced_ranges(entries)
+                meshes = set(scene.incremental_meshes)
+            except (AttributeError, TypeError, ValueError):
+                trusted = False
+        if not trusted:
+            if any(getattr(previous, name) != getattr(scene, name) for name in (
+                    "groups", "base_groups", "alias_to_mesh", "pick_to_row", "pick_to_parent",
+                    "pick_names", "trigger_names", "detached")):
+                return False
+            if not np.array_equal(previous.triangles, scene.triangles):
+                return False
+            ranges = {name: self._different_ranges(getattr(previous, name), getattr(scene, name))
+                      for name, _ in fields}
+            moved = self._coalesced_ranges((*ranges["verts_converted"], *ranges["verts_stock"]))
+            meshes = {name for name, spans in scene.groups.items()
+                      if any(v0 < end and start < v1 for _, _, v0, v1 in spans for start, end in moved)}
+        for name, buffer in fields:
+            values = getattr(scene, name)
+            stride = values.dtype.itemsize * int(np.prod(values.shape[1:]))
+            for start, end in ranges.get(name, ()):
+                getattr(self, buffer).write(values[start:end].tobytes(), offset=int(start * stride))
+        if getattr(self, "_visibility_scene", None) is previous:
+            self._visibility_scene = scene
+        if self._selection_scene is previous:
+            self._selection_scene = scene
+        if self._dimmed_scene is previous:
+            self._dimmed_scene = scene
+        self.textures.reposition(scene, meshes)
+        self.scene = scene
+        return True
 
     def _rebuild_outline_indices(self) -> None:
         if self.scene is None or self._ibo_outline is None:
@@ -1644,7 +1782,10 @@ class MeshPreview:
 
     def destroy(self) -> None:
         self._texture_upload_generation += 1
+        if getattr(self, "_texture_upload_preparer", None) is not None:
+            self._texture_upload_preparer.close()
         try:
+            self.renderer.textures.cancel_uploads()
             self.renderer.ctx.release()
         except Exception:
             pass
@@ -1661,12 +1802,21 @@ class MeshPreview:
         *,
         reset_view: bool = False,
         apply_filters: bool = True,
+        apply_materials: bool = True,
     ) -> None:
         with _timed_ui("MeshPreview.show_scene"):
             self._texture_upload_generation += 1
             self.scene = scene
+            # 2026-11-07: A worker-prepared edit already has its final materials;
+            # binding the old set first can evict maps that are still needed.
+            ready = getattr(scene, "prepared_texture_result", None)
+            if ready is not None:
+                self._texture_materials = ready["render_materials"]
             self.renderer.upload_scene(scene)
-            self.set_texture_materials(self._texture_materials, pending=self._texture_pending)
+            # 2026-11-07: A completion carrying its own material result binds
+            # once after scene/visibility updates, with the final pending state.
+            if apply_materials:
+                self.set_texture_materials(self._texture_materials, pending=self._texture_pending)
             if apply_filters:
                 self.renderer.set_visible(self.visible_ids)
                 self.renderer.set_selection(self.selected_ids)
@@ -1726,6 +1876,9 @@ class MeshPreview:
         if self.show_textures:
             self.set_texture_materials(self._texture_materials, pending=self._texture_pending)
         else:
+            if getattr(self, "_texture_upload_preparer", None) is not None:
+                self._texture_upload_preparer.cancel()
+            self.renderer.textures.cancel_uploads()
             self._texture_uploading = False
             self._notify_texture_activity()
         self.request_render()
@@ -1734,6 +1887,8 @@ class MeshPreview:
         self._texture_materials = materials
         self._texture_pending = pending
         if not self.show_textures:
+            if not pending:
+                self.set_texture_correction_pending(())
             if not pending and self.on_texture_progress is not None:
                 self.on_texture_progress(1.)
             self._notify_texture_activity()
@@ -1742,46 +1897,107 @@ class MeshPreview:
         self._notify_texture_activity()
         self._texture_upload_generation += 1
         generation = self._texture_upload_generation
+        if getattr(self, "_texture_upload_preparer", None) is not None:
+            self._texture_upload_preparer.cancel()
+        self.renderer.textures.cancel_uploads()
         keys = self.renderer.textures.set_materials(materials)
-        remaining = iter(enumerate(keys, 1))
         if not pending and self.on_texture_progress is not None:
             self.on_texture_progress(0.)
 
+        def finished(*, success=True):
+            # 2026-11-08: Keep the grey presentation until every final map is
+            # resident. Partial preparation/upload must not reveal a mixture.
+            if not pending and success:
+                self.set_texture_correction_pending(())
+            if not pending and self.on_texture_progress is not None:
+                self.on_texture_progress(1.)
+            self._texture_uploading = False
+            self._notify_texture_activity()
+            available = sum(all(key in self.renderer.textures.resident
+                                for stock in (False, True) for key in gpu_keys(material, stock))
+                            for _surface, material in self.renderer.textures.matches)
+            total = len(self.scene.surfaces) if self.scene else 0
+            reduced = self.renderer.textures.reduced_maps
+            quality = f" · Reduced resolution: {reduced} map(s)" if reduced else ""
+            self.texture_status_var.set(
+                f"Textures: {available}/{total} surfaces{quality} · {self._correction_status}")
+            self.request_render()
+
+        if not keys:
+            finished()
+            return
+        if getattr(self, "_texture_upload_preparer", None) is None:
+            self._texture_upload_preparer = self.renderer.textures.create_upload_preparer()
+        self._texture_upload_preparer.submit(generation, [self.renderer.textures.upload_request(key) for key in keys])
+        completed = set()
+        failed = set()
+        dirty, last_refresh = False, time.perf_counter()
+
         def upload_next():
+            nonlocal dirty, last_refresh
             if generation != self._texture_upload_generation or not self.show_textures:
                 return
-            item = next(remaining, None)
-            if item is not None:
-                completed, key = item
+            # 2026-11-07: Disk reads and resizing happen on the worker. Keep
+            # this GL-only transfer slice short; rebuild batches at most ten
+            # times per second instead of rescanning the vehicle for each map.
+            deadline = time.perf_counter() + .008
+            done = False
+            while time.perf_counter() < deadline:
+                item = self._texture_upload_preparer.pop()
+                if item is None:
+                    break
+                item_generation, kind, value = item
+                if item_generation != generation:
+                    continue
+                if kind == "done":
+                    done = True
+                    break
+                if kind == "error":
+                    key, error = value
+                    self.renderer.textures.cancel_uploads(key)
+                    print(f"[BeamXP textures] upload failed: {error}", file=sys.stderr)
+                    completed.add(key)
+                    failed.add(key)
+                    continue
+                key = value.request.key
+                if key in failed:
+                    continue
                 try:
-                    self.renderer.textures.upload(key)
+                    dirty = self.renderer.textures.upload_chunk(value) or dirty
                 except Exception as exc:
+                    self.renderer.textures.cancel_uploads(key)
                     print(f"[BeamXP textures] upload failed: {exc}", file=sys.stderr)
+                    completed.add(key)
+                    failed.add(key)
+                if value.final:
+                    completed.add(key)
+            done = done or len(completed) == len(keys)
+            # 2026-11-08: Whole-scene grey hides every intermediate upload.
+            # Rebuild its batches once at completion; selective/unmasked views
+            # can still reveal newly resident maps during a longer upload.
+            if dirty and (done or (self.renderer.textures.pending_meshes is not None
+                                   and time.perf_counter() - last_refresh >= .1)):
                 self.renderer.textures.rebuild()
                 self.request_render()
-                if not pending and self.on_texture_progress is not None:
-                    self.on_texture_progress(completed / len(keys))
-                self.frame.after(1, upload_next)
+                dirty, last_refresh = False, time.perf_counter()
+            if done:
+                self._texture_upload_preparer.cancel()
+                finished(success=not failed)
             else:
                 if not pending and self.on_texture_progress is not None:
-                    self.on_texture_progress(1.)
-                self._texture_uploading = False
-                self._notify_texture_activity()
-                available = sum(all(key in self.renderer.textures.resident
-                                    for stock in (False, True) for key in gpu_keys(material, stock))
-                                for _surface, material in self.renderer.textures.matches)
-                total = len(self.scene.surfaces) if self.scene else 0
-                reduced = self.renderer.textures.reduced_maps
-                quality = f" · Reduced resolution: {reduced} map(s)" if reduced else ""
-                self.texture_status_var.set(
-                    f"Textures: {available}/{total} surfaces{quality} · {self._correction_status}")
-                self.request_render()
+                    self.on_texture_progress(len(completed) / len(keys))
+                self.frame.after(8, upload_next)
 
-        self.frame.after_idle(upload_next)
+        self.frame.after(8, upload_next)
 
     def set_texture_pending(self, pending):
         self._texture_pending = pending
         self._notify_texture_activity()
+
+    def set_texture_correction_pending(self, mesh_ids):
+        """2026-11-08: Grey pending meshes without discarding cached GPU maps."""
+        if self.renderer.textures.set_pending_meshes(mesh_ids):
+            self.request_render()
 
     def _notify_texture_activity(self):
         if self.on_texture_activity is not None:

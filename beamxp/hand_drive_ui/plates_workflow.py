@@ -8,7 +8,45 @@ from .shared import *
 class PlatesWorkflowMixin:
     """Shared design selection, trim registrations and library integration."""
 
+    def _handle_plate_saved(self, payload):
+        dialog, future = payload
+        dialog._handle_saved(future)
+
+    def _handle_plate_preview_done(self, payload):
+        modal = getattr(self, "plate_editor_modal", None)
+        if modal is not None and modal.winfo_exists():
+            modal._handle_preview_done(payload)
+
+    def _handle_plate_export_done(self, payload):
+        dialog, future = payload
+        try:
+            message = future.result()
+        except Exception as exc:
+            if dialog.winfo_exists():
+                dialog._export_button.configure(state="normal", text="Export")
+                dialog._cancel_button.configure(state="normal")
+                dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+                self._show_error("Export plates mod", str(exc), parent=dialog)
+            return
+        self.status_var.set(message.replace("\n", "; "))
+        if dialog.winfo_exists():
+            messagebox.showinfo("Export plates mod", message, parent=dialog)
+            dialog.destroy()
+
     def _plate_design_choices(self) -> dict[str, tuple[str, str, str]]:
+        from .workflow_tasks import submit
+
+        key = (id(self.context), getattr(self, "_plate_preview_revision", 0),
+               getattr(self, "_plate_library_revision", 0))
+        if key == getattr(self, "_plate_design_mapping_key", None):
+            return dict(self._plate_design_mapping)
+        # 2026-11-07: Variant rows ask for this repeatedly. Read the library
+        # and native source inventory once per revision, outside Tk paint.
+        submit(self, "plate_designs_done", key, self._plate_design_worker, self.context)
+        return {"Original design": (plate_generator.PLATE_MODE_OFF, "", ""), "New +": ("new", "", "")}
+
+    @staticmethod
+    def _plate_design_worker(check, context):
         mapping = {"Original design": (plate_generator.PLATE_MODE_OFF, "", "")}
         records = plate_generator.plate_set_records()
         library_parts = {plate_generator.library_plate_part_id(str(record["id"])) for record in records}
@@ -17,13 +55,33 @@ class PlatesWorkflowMixin:
             if label in mapping:
                 label = f"{label} ({record['id']})"
             mapping[label] = (plate_generator.PLATE_MODE_SET, str(record["id"]), "")
-        for part_id, name in plate_generator.native_plate_designs(self.context).items():
+        check()
+        for part_id, name in plate_generator.native_plate_designs(context).items():
             if part_id in library_parts:
                 continue
             label = name if name not in mapping else f"{name} ({part_id})"
             mapping[label] = (plate_generator.PLATE_MODE_NATIVE, part_id, "")
         mapping["New +"] = ("new", "", "")
-        return mapping
+        return mapping, {str(record["id"]): record for record in records}
+
+    def _handle_plate_designs_done(self, payload):
+        from .workflow_tasks import current
+
+        request, future = payload
+        if (not current(self, "plate_designs_done", request)
+                or request.key != (id(self.context), getattr(self, "_plate_preview_revision", 0),
+                                   getattr(self, "_plate_library_revision", 0))):
+            return
+        try:
+            mapping, records = future.result()
+        except Exception as exc:
+            self.status_var.set(f"Plate designs could not be loaded: {exc}")
+            return
+        self._plate_design_mapping_key = request.key
+        self._plate_design_mapping, self._plate_design_records = mapping, records
+        self._refresh_plate_choices()
+        if self.context is not None:
+            self._refresh_variants()
 
     def _plate_binding_label(self, binding: dict[str, object]) -> str:
         mode = binding["mode"]
@@ -42,7 +100,7 @@ class PlatesWorkflowMixin:
         mode, identity, _ = choice
         binding = plate_generator.normalized_plate_binding({"mode": mode}, variant=True)
         if mode == plate_generator.PLATE_MODE_SET:
-            record = plate_generator.plate_set_by_id(identity)
+            record = getattr(self, "_plate_design_records", {}).get(identity)
             binding["setId"] = identity
             if record is not None:
                 binding["config"] = plate_generator.normalized_plate_config(record.get("config"))
@@ -77,7 +135,11 @@ class PlatesWorkflowMixin:
             self._refresh_plate_choices()
             return
         set_id = plate_generator.unique_plate_set_id(name)
-        plate_generator.save_plate_set({"id": set_id, "name": name.strip(), "config": plate_generator.default_plate_config()})
+        record = {"id": set_id, "name": name.strip(), "config": plate_generator.default_plate_config()}
+        plate_generator.save_plate_set(record)
+        if not hasattr(self, "_plate_design_records"):
+            self._plate_design_records = {}
+        self._plate_design_records[set_id] = record
         choice = (plate_generator.PLATE_MODE_SET, set_id, "")
         if variant_name is None:
             self.conversion["plate"] = self._binding_for_plate_choice(choice)
@@ -120,4 +182,5 @@ class PlatesWorkflowMixin:
         if self.plate_library_modal is not None and self.plate_library_modal.winfo_exists():
             self.plate_library_modal.refresh()
         self._update_detail()
-        self.status_var.set(f"Licence plate settings updated ({plate_generator.plate_summary_label(self.conversion)})")
+        summary = plate_generator.plate_summary_label(self.conversion, records=getattr(self, "_plate_design_records", {}))
+        self.status_var.set(f"Licence plate settings updated ({summary})")

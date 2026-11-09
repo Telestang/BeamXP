@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import shutil
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 from typing import TYPE_CHECKING
@@ -75,6 +76,9 @@ class PlateLibraryDialog(tk.Toplevel):
         return counts
 
     def refresh(self, select_id: str | None = None) -> None:
+        # 2026-11-07: New/duplicate/rename/delete refresh the design selector
+        # cache without needlessly invalidating rendered vehicle geometry.
+        self.app._plate_library_revision = getattr(self.app, "_plate_library_revision", 0) + 1
         previous = select_id or (self.tree.selection()[0] if self.tree.selection() else "")
         for item in self.tree.get_children():
             self.tree.delete(item)
@@ -182,30 +186,41 @@ class PlateLibraryDialog(tk.Toplevel):
         buttons.columnconfigure(0, weight=1)
 
         def export() -> None:
-            selected = [records[index] for index in names.curselection()]
+            selected = copy.deepcopy([records[index] for index in names.curselection()])
             try:
                 target = plate_generator.default_plate_export_path()
-                result = plate_generator.export_plate_sets(selected, target)
-                installed: Path | None = None
-                if install_var.get():
-                    mods = self.app._mods_folder()
-                    if mods is None:
-                        raise RuntimeError("Configure the BeamNG mods folder before installing")
-                    mods.mkdir(parents=True, exist_ok=True)
-                    installed = mods / target.name
-                    shutil.copy2(target, installed)
-                message = f"Exported {result['designs']} set(s) to {target}"
-                if installed:
-                    message += f"\nInstalled to {installed}"
-                self.app.status_var.set(message.replace("\n", "; "))
-                messagebox.showinfo("Export plates mod", message, parent=dialog)
-                dialog.destroy()
+                mods = self.app._mods_folder() if install_var.get() else None
+                if install_var.get() and mods is None:
+                    raise RuntimeError("Configure the BeamNG mods folder before installing")
+                # 2026-11-07: Rendering and packaging plate sets may take
+                # seconds. Serialize explicit exports without reading Tk in
+                # the worker or superseding an already requested install.
+                if getattr(self.app, "_plate_export_executor", None) is None:
+                    self.app._plate_export_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="beamxp-plates")
+                future = self.app._plate_export_executor.submit(self._export_worker, selected, target, mods)
+                future.add_done_callback(lambda done: self.app.worker_queue.put(("plate_export_done", (dialog, done))))
+                dialog._export_button.configure(state="disabled", text="Exporting...")
+                dialog._cancel_button.configure(state="disabled")
+                dialog.protocol("WM_DELETE_WINDOW", lambda: None)
             except Exception as exc:
                 messagebox.showerror("Export plates mod", str(exc), parent=dialog)
 
-        ttk.Button(buttons, text="Cancel", command=dialog.destroy).grid(row=0, column=1)
-        ttk.Button(buttons, text="Export", command=export).grid(row=0, column=2, padx=(6, 0))
+        dialog._cancel_button = ttk.Button(buttons, text="Cancel", command=dialog.destroy)
+        dialog._cancel_button.grid(row=0, column=1)
+        dialog._export_button = ttk.Button(buttons, text="Export", command=export)
+        dialog._export_button.grid(row=0, column=2, padx=(6, 0))
         self.app._place_modal_on_app_monitor(dialog)
+
+    @staticmethod
+    def _export_worker(records, target, mods):
+        result = plate_generator.export_plate_sets(records, target)
+        installed: Path | None = None
+        if mods is not None:
+            mods.mkdir(parents=True, exist_ok=True)
+            installed = mods / target.name
+            shutil.copy2(target, installed)
+        message = f"Exported {result['designs']} set(s) to {target}"
+        return message + (f"\nInstalled to {installed}" if installed else "")
 
     def _close(self) -> None:
         self.app.plate_library_modal = None

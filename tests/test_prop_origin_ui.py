@@ -8,7 +8,6 @@ import pytest
 from test_preview_payload import context
 
 from beamxp import hand_drive_core as core
-from beamxp.hand_drive_ui import part_editing
 from beamxp.hand_drive_ui.part_editing import PartEditingMixin
 from beamxp.hand_drive_ui.recommendations_ui import RecommendationsUIMixin
 
@@ -32,9 +31,8 @@ class Harness(PartEditingMixin):
 
 
 @pytest.fixture
-def prop_pivots(monkeypatch):
+def prop_pivots():
     pivots = {"switch": (.3, -2.4, 2.1), "second": (.2, -2.4, 2.1)}
-    monkeypatch.setattr(part_editing.prop_origin_repair, "automatic_repairs", lambda *_: {})
     return pivots
 
 
@@ -61,9 +59,9 @@ def test_pair_source_with_repair_is_also_refused(prop_pivots, setter):
 
 
 @pytest.mark.parametrize("mode", [core.MODE_MIRROR_STRUCTURAL, core.MODE_REPLACE_SOURCE, core.MODE_MIRROR_POSITION])
-def test_automatic_placement_rejects_unsupported_edits_without_setting_a_flag(prop_pivots, monkeypatch, mode):
-    monkeypatch.setattr(part_editing.prop_origin_repair, "automatic_repairs", lambda *_: prop_pivots)
+def test_automatic_placement_rejects_unsupported_edits_without_setting_a_flag(prop_pivots, mode):
     app = Harness({"switch": {"mode": core.MODE_MIRROR}})
+    app.context._prop_origin_automatic_repairs = ("prepared source", prop_pivots)
     before = deepcopy(app.conversion)
     app._set_part_mode("switch", mode)
     assert app.conversion == before

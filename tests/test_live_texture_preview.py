@@ -109,12 +109,13 @@ def test_new_scene_invalidates_results_and_progress_does_not_restart_uploads():
     previous = app._texture_preparation_key
     app._schedule_texture_preparation(SimpleNamespace(texture_sources=(source,)))
     current = app._texture_preparation_key
+    app.viewer.set_correction_status.reset_mock()
     assert previous != current
     app._handle_texture_preparation_done((previous, {"scene": object(), "errors": ()}, None))
     app.viewer.show_scene.assert_not_called()
     app._handle_texture_preparation_done((current, {"progress_only": True, "correction_status": "Detecting glyphs"}, None))
     app.viewer.set_texture_materials.assert_not_called()
-    app.viewer.set_correction_status.assert_called_once_with("Detecting glyphs")
+    app.viewer.set_correction_status.assert_not_called()
 
 
 def test_source_pixels_are_reused_when_a_previously_uncorrected_part_is_enabled(tmp_path, monkeypatch):
@@ -206,6 +207,22 @@ def test_completed_worker_closes_pipe_and_warm_hit_does_not_spawn(tmp_path, monk
         corrected_preview.correction_bundle(job, [], Event())
 
 
+def test_bundle_pruning_preserves_readers_and_unpublished_results(tmp_path, monkeypatch):
+    from mesh_segmentation_transform.prepared_correction import preparation_lock
+
+    root = tmp_path / "corrected_preview"
+    locked, idle, pending = (root / name for name in ("a" * 64, "b" * 64, "pending_work"))
+    for directory in (locked, idle, pending):
+        directory.mkdir(parents=True)
+        (directory / "manifest.json").write_text("{}")
+    monkeypatch.setattr(corrected_preview, "CACHE_BYTES", 0)
+    with preparation_lock(root.parent / "correction_locks", locked.name):
+        corrected_preview._prune(root, None)
+    assert locked.is_dir()
+    assert pending.is_dir()
+    assert not idle.exists()
+
+
 def test_bundle_restores_evicted_display_pixels_and_rejects_corrupt_geometry(tmp_path, monkeypatch):
     import hashlib
     import json
@@ -258,7 +275,10 @@ def test_tk_completion_uploads_both_variants_without_resetting_camera(tmp_path, 
                                    surfaces=(Surface("car.zip", "car.dae", "panel", "paint", "paint", 0, 1, "panel"),))
     viewer = mesh_preview.MeshPreview(root)
     try:
+        bind = Mock(wraps=viewer.set_texture_materials)
+        monkeypatch.setattr(viewer, "set_texture_materials", bind)
         viewer.show_scene(scene)
+        bind.assert_called_once()
         viewer.yaw, viewer.pitch, viewer.distance = 1.2, .3, 4.0
         viewer.render_state_var.set("Ignition off")
         viewer._set_render_state()
@@ -273,31 +293,37 @@ def test_tk_completion_uploads_both_variants_without_resetting_camera(tmp_path, 
         app._texture_preparer = Mock()
         app._begin_preview_update("next config")
         assert app._texture_progress_running and not app.worker_running
-        assert str(app.busy_progress["mode"]) == "determinate"
+        assert not app.busy_progress.winfo_manager()
         app._mesh_scene_snapshot = lambda: "next config"
         app.mesh_scene_seq = 1
-        app._handle_mesh_scene_progress((1, "next config", .1))
         scene.texture_sources = (TextureSource("car.zip", "car.dae", ("panel",)),)
         app._schedule_texture_preparation(scene)
-        assert app._progress_target == .1
         assert not app._preview_geometry_pending
+        assert viewer.renderer.textures.pending_meshes is None
+        bind.reset_mock()
         app._handle_texture_preparation_done((app._texture_preparation_key,
             {"progress_only": True, "progress_fraction": .35}, None))
         app._handle_texture_preparation_done((app._texture_preparation_key,
             {"progress_only": True, "correction_job": 0, "correction_jobs": 1,
              "correction_progress": {"phase": "correct_textures", "current": 1, "total": 2}}, None))
-        assert .7 < app._progress_target < .9
-        before = app._progress_target
         app._handle_texture_preparation_done((app._texture_preparation_key,
-            {"progress_only": True, "progress_fraction": .35}, None))
-        assert app._progress_target == before
+            {"pending": True, "scene": scene, "render_materials": (), "errors": ()}, None))
+        bind.assert_not_called()
+        assert viewer.renderer.textures.pending_meshes is None
+        assert not app.busy_progress.winfo_manager()
         app._refresh_preview_dependent_part_cells = Mock()
         app._refresh_viewer = lambda **_: viewer.set_visible_ids({"panel"})
         result = {"scene": scene, "errors": (), "correction_status": "Texture corrections ready",
                   "render_materials": [{"source_zip": "car.zip", "dae_member": "car.dae", "nodes": ["panel"],
                                         "material": "paint", "key": corrected, "stock_key": original,
                                         "cutoff": .5, "translucent": False}]}
+        bind.reset_mock()
+        gpu_bind = Mock(wraps=viewer.renderer.textures.set_materials)
+        monkeypatch.setattr(viewer.renderer.textures, "set_materials", gpu_bind)
         app._handle_texture_preparation_done((app._texture_preparation_key, result, None))
+        bind.assert_called_once()
+        gpu_bind.assert_called_once()
+        assert viewer.renderer.textures.pending_meshes is None
         deadline = time.monotonic() + 3
         while (len(viewer.renderer.textures.resident) < 2 or "surfaces" not in viewer.texture_status_var.get()) and time.monotonic() < deadline:
             root.update()
@@ -305,11 +331,44 @@ def test_tk_completion_uploads_both_variants_without_resetting_camera(tmp_path, 
         assert (viewer.yaw, viewer.pitch, viewer.distance) == (1.2, .3, 4.)
         assert "Texture corrections ready" in viewer.texture_status_var.get()
         assert not app._texture_progress_running
-        assert app.busy_progress["value"] == app.busy_progress["maximum"]
-        while app.busy_progress.winfo_manager() and time.monotonic() < deadline:
-            root.update()
+        assert viewer.renderer.textures.pending_meshes == frozenset()
         assert not app.busy_progress.winfo_manager()
         assert not errors
+
+        # 2026-11-07: A later geometry completion can carry the same prepared
+        # maps. It must retain residency and remain textured with one binding.
+        grey = Mock(wraps=viewer.set_texture_correction_pending)
+        monkeypatch.setattr(viewer, "set_texture_correction_pending", grey)
+        app._begin_preview_update("ready scene")
+        app._mesh_scene_snapshot = lambda: "ready scene"
+        app.mesh_scene_seq = 2
+        ready_scene = replace(scene)
+        ready_scene.texture_sources = scene.texture_sources
+        ready_scene.prepared_texture_result = {key: value for key, value in result.items() if key != "scene"}
+        app.viewer_supports_scene = True
+        app.mesh_scene_reset_pending = False
+        app._exhaust_scene_ready = Mock()
+        app._schedule_pending_mesh_scene = Mock()
+        bind.reset_mock()
+        gpu_bind.reset_mock()
+        resident = dict(viewer.renderer.textures.resident)
+        app._handle_mesh_scene_done((2, "ready scene", SimpleNamespace(result=lambda: ready_scene)))
+        bind.assert_called_once()
+        gpu_bind.assert_called_once()
+        assert viewer.renderer.textures.resident == resident
+        assert (viewer.yaw, viewer.pitch, viewer.distance) == (1.2, .3, 4.)
+        assert not app._texture_progress_running
+        assert all(call.args == ((),) for call in grey.call_args_list)
+        assert not app.busy_progress.winfo_manager()
+
+        # 2026-11-08: Untextured previews and scenes with no texture sources
+        # likewise leave the foreground loading bar unmapped.
+        viewer.render_state_var.set("Untextured")
+        viewer._set_render_state()
+        app._begin_preview_update("geometry only")
+        app._schedule_texture_preparation(SimpleNamespace(texture_sources=()))
+        assert not app._texture_progress_running
+        assert not app.busy_progress.winfo_manager()
     finally:
         viewer.destroy()
         root.destroy()

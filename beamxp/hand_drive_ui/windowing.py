@@ -12,13 +12,49 @@ class WindowingMixin:
     """Window lifecycle, monitor placement, modal helpers, and Treeview sorting."""
 
     def _on_close(self) -> None:
+        from .file_tasks import close as close_files
+        from .workflow_tasks import close
+
+        if getattr(self, "_closing", False):
+            return
+        self._closing = True
+        # 2026-11-08: Hide immediately and stop queued UI work before waiting
+        # for background process owners to release their Windows handles.
+        if hasattr(self, "withdraw"):
+            self.withdraw()
+        if getattr(self, "tk", None) is not None:
+            for callback in self.tk.splitlist(self.tk.call("after", "info")):
+                self.after_cancel(callback)
+        close_files(self)
+        close(self)
+        if close_preparation := getattr(self, "_close_conversion_preparation", None):
+            close_preparation()
         if getattr(self, "_texture_preparer", None) is not None:
             self._texture_preparer.close()
+        if cancelled := getattr(self, "_mesh_scene_cancel", None):
+            cancelled.set()
         self._close_tree_combo_editor()
         self.part_resolver.shutdown(wait=False, cancel_futures=True)
         self.part_table_builder.shutdown(wait=False, cancel_futures=True)
         self.variant_detector.shutdown(wait=False, cancel_futures=True)
-        self.destroy()
+        # 2026-11-07: The viewer wraps Tk widgets rather than inheriting one;
+        # destroying the root alone does not close its upload worker/GL context.
+        if getattr(self, "viewer", None) is not None:
+            self.viewer.destroy()
+            self.viewer = None
+
+        def finish_close():
+            prepared = getattr(self, "_conversion_preparation_shutdown_complete", lambda: True)()
+            texture_thread = getattr(getattr(self, "_texture_preparer", None), "_thread", None)
+            if not prepared or (texture_thread is not None and texture_thread.is_alive()):
+                # 2026-11-08: Never join workers on Tk. Let their cancellation
+                # finish before mainloop exits and multiprocessing atexit joins
+                # the same children; closing handles concurrently races there.
+                self.after(25, finish_close)
+                return
+            self.destroy()
+
+        finish_close()
 
     def _set_app_icon(self) -> None:
         icon_path = app_icon_path()
@@ -63,9 +99,17 @@ class WindowingMixin:
         obj = self.context.objects.get(object_id)
         if obj is not None and not obj.dae_path and obj.name and obj.name != object_id:
             return f"{obj.name} [{object_id}]"
-        prefix = f"{self.context.vehicle_id}_"
-        if object_id.startswith(prefix):
-            return object_id[len(prefix) :]
+        # 2026-11-07: Selector projects such as vivace_ardente share a source
+        # namespace but also have meshes prefixed with their own model name.
+        vehicle = self.context.vehicle_id
+        source = self.context.source_vehicle_id
+        names = {vehicle, source}
+        if vehicle.startswith(source + "_"):
+            names.add(vehicle[len(source) + 1:])
+        for name in sorted(names, key=lambda value: (-len(value), value)):
+            prefix = name + "_"
+            if object_id.startswith(prefix):
+                return object_id[len(prefix):]
         return object_id
 
     def _part_display_label(self, object_id: str, object_ids: list[str] | tuple[str, ...] | None = None) -> str:
@@ -292,54 +336,62 @@ class WindowingMixin:
             return tkfont.Font(root=self)
 
     def _fit_tree_columns(self, tree: ttk.Treeview, *, max_width: int = 460) -> None:
-        """Widen every column to the widest thing in it.
+        """2026-11-07: Fit all text once, yielding between font/Tcl reads.
 
-        Column widths are the user's to drag, so this is a one-shot: the
-        caller fires it when a table first has rows and then leaves the
-        widths alone. Re-running it on every refresh would snap a column back
-        the moment any cell in it changed, which is worse than never fitting.
-
-        Cell text repeats heavily down a column -- most of them hold a mode
-        name or a Y/N -- so only the distinct strings are measured. Headings
-        are measured with the sort arrow allowed for, since any of them can
-        be clicked and a heading fitted exactly would then clip it.
-
-        The rows are read a row at a time rather than a cell at a time: each
-        read crosses into Tcl, and the parts table is four hundred rows by
-        fourteen columns.
+        Measure every distinct string and include sort-arrow room as before.
+        A width dragged while sizing is pending belongs to the user.
         """
+        from .table_updates import TkSteps
+
         rows = tree.get_children("")
         if not rows:
             return
-        with timed_ui("_fit_tree_columns"):
+        tasks = getattr(self, "_tree_fit_tasks", None)
+        if tasks is None:
+            tasks = self._tree_fit_tasks = {}
+        task = tasks.setdefault(tree, TkSteps(self))
+        context = getattr(self, "context", None)
+        columns = list(tree["columns"])
+        widths = {column: tree.column(column, "width") for column in ("#0", *columns)}
+
+        def measure():
             body_font = self._tree_font("Treeview", "TkDefaultFont")
             heading_font = self._tree_font("Treeview.Heading", "TkHeadingFont")
-            # the plain labels, so a table fitted while sorted doesn't leave
-            # room for two arrows
             labels = self._tree_heading_text.get(tree, {})
-            # tk hands "show" back as Tcl string objects, so compare on str()
             raw_show = tree["show"]
             show = {
                 str(part)
                 for part in (raw_show.split() if isinstance(raw_show, str) else raw_show)
             }
-            columns = list(tree["columns"])
             texts_by_column: dict[str, set[str]] = {column: set() for column in columns}
-            for row in rows:
-                for column, value in zip(columns, tree.item(row, "values")):
-                    texts_by_column[column].add(str(value))
             if "tree" in show:
-                columns.insert(0, "#0")
-                texts_by_column["#0"] = {str(tree.item(row, "text")) for row in rows}
-            for column in columns:
+                texts_by_column["#0"] = set()
+            yield
+            for row in rows:
+                if not tree.exists(row):
+                    yield
+                    continue
+                values = tree.item(row)
+                for column, value in zip(columns, values.get("values", ())):
+                    texts_by_column[column].add(str(value))
+                if "tree" in show:
+                    texts_by_column["#0"].add(str(values.get("text", "")))
+                yield
+            for column, texts in texts_by_column.items():
                 extra = self.TREE_INDENT_PADDING if column == "#0" else self.TREE_CELL_PADDING
-                texts = texts_by_column[column]
-                widest = max((body_font.measure(text) for text in texts), default=0)
+                widest = 0
+                for text in texts:
+                    widest = max(widest, body_font.measure(text))
+                    yield
                 if "headings" in show:
                     label = labels.get(column) or str(tree.heading(column, "text"))
                     widest = max(widest, heading_font.measure(label + TREE_SORT_DESCENDING))
                 minwidth = int(tree.column(column, "minwidth") or 0)
-                tree.column(column, width=max(minwidth, min(widest + extra, max_width)))
+                if tree.column(column, "width") == widths[column]:
+                    tree.column(column, width=max(minwidth, min(widest + extra, max_width)))
+                yield
+
+        task.start(measure(), valid=lambda: tree.winfo_exists() and getattr(self, "context", None) is context)
 
     # ----- generic click-to-sort for all table views -----------------------
 
@@ -363,8 +415,28 @@ class WindowingMixin:
         the table by that column. `headings` maps a column id ('#0' or a column
         name) to its display label."""
         self._tree_heading_text[tree] = dict(headings)
+        if not getattr(tree, "_beamxp_destroy_cleanup", None):
+            # 2026-11-07: Dynamic dialogs can close through buttons, Escape,
+            # WM_DELETE_WINDOW, or parent destruction. Release every bounded
+            # task and its widget reference through their common Destroy event.
+            tree._beamxp_destroy_cleanup = tree.bind(
+                "<Destroy>", lambda event: self._forget_tree(tree) if event.widget is tree else None, add="+",
+            )
         for column in headings:
             tree.heading(column, command=lambda c=column, t=tree: self._sort_tree(t, c))
+
+    def _forget_tree(self, tree) -> None:
+        for name in ("_tree_fit_tasks", "_tree_sort_tasks"):
+            task = getattr(self, name, {}).pop(tree, None)
+            if task is not None:
+                task.cancel()
+        for name in ("_tree_sort", "_tree_heading_text"):
+            getattr(self, name, {}).pop(tree, None)
+        for name in ("_part_rows_writer", "_trigger_rows_writer", "_slot_rows_writer", "_recommendation_rows_writer", "_variant_rows_writer"):
+            writer = getattr(self, name, None)
+            if writer is not None and writer.tree is tree:
+                writer.cancel()
+                delattr(self, name)
 
     def _sort_tree(self, tree: ttk.Treeview, column: str) -> None:
         self._close_tree_combo_editor()
@@ -390,24 +462,49 @@ class WindowingMixin:
             return (1, text.lower())
 
     def _apply_tree_sort(self, tree: ttk.Treeview) -> None:
-        """Reorder the rows in place per the tree's current sort selection.
-        Row iids are preserved (only their visual order changes) so selection,
-        preview picking, and part/config identity mapping are unaffected."""
+        """2026-11-07: Reorder retained row IDs within bounded Tk callbacks."""
+        from .table_updates import TkSteps
+
         entry = self._tree_sort.get(tree)
         if not entry or entry[0] is None:
             return
         column, descending = entry
-        children = list(tree.get_children(""))
-        if not children:
-            return
-        if column == "#0":
-            cell = lambda iid: tree.item(iid, "text")
-        else:
-            cell = lambda iid: tree.set(iid, column)
-        ordered = sorted(children, key=lambda iid: self._sort_key(cell(iid)), reverse=descending)
-        for index, iid in enumerate(ordered):
-            tree.move(iid, "", index)
-            tree.item(iid, tags=self._row_tags(index))
+        tasks = getattr(self, "_tree_sort_tasks", None)
+        if tasks is None:
+            tasks = self._tree_sort_tasks = {}
+        task = tasks.setdefault(tree, TkSteps(self))
+        context = getattr(self, "context", None)
+        writer = next((writer for name in ("_part_rows_writer", "_trigger_rows_writer", "_slot_rows_writer", "_recommendation_rows_writer", "_variant_rows_writer")
+                       if (writer := getattr(self, name, None)) is not None and writer.tree is tree), None)
+
+        def reorder():
+            while writer is not None and writer.pending:
+                yield
+            generation = writer.generation if writer is not None else None
+            children = list(tree.get_children(""))
+            values = {}
+            for iid in children:
+                if writer is not None and writer.generation != generation:
+                    self._apply_tree_sort(tree)
+                    return
+                if tree.exists(iid):
+                    value = tree.item(iid, "text") if column == "#0" else tree.set(iid, column)
+                    values[iid] = self._sort_key(value)
+                yield
+            ordered = sorted(values, key=values.__getitem__, reverse=descending)
+            for index, iid in enumerate(ordered):
+                if writer is not None and writer.generation != generation:
+                    self._apply_tree_sort(tree)
+                    return
+                if tree.exists(iid):
+                    tree.move(iid, "", index)
+                    tree.item(iid, tags=self._row_tags(index))
+                yield
+            if writer is not None:
+                writer.invalidate(ordered)
+
+        task.start(reorder(), valid=lambda: tree.winfo_exists()
+                   and getattr(self, "context", None) is context and self._tree_sort.get(tree) == entry)
         self._update_sort_indicators(tree)
 
     def _restore_tree_order(self, tree: ttk.Treeview, previous_order: list[str]) -> None:

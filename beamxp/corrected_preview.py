@@ -19,7 +19,7 @@ from beamxp.core.texture_cache import decoded_texture_cache
 from beamxp.preview_materials import prepare_materials
 from beamxp.texture_preparation import TextureSource, prepare_preview_textures
 
-PREVIEW_VERSION = 5  # 2026-11-01: Used bindings and engine-default PBR layer count.
+PREVIEW_VERSION = 7  # 2026-11-07: Shared preparation preserves authored atlas grouping order.
 CACHE_BYTES = 8 * 1024**3  # 2026-10-29: Retain completed config corrections.
 _SOURCE_RESULT = None
 
@@ -76,6 +76,7 @@ def build_bundle(job, assets, destination, progress=lambda _event: None):
     from dataclasses import replace
 
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+    from mesh_segmentation_transform.prepared_correction import export_prepared_parts
 
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
@@ -129,7 +130,7 @@ def build_bundle(job, assets, destination, progress=lambda _event: None):
         config = replace(rhd.DEFAULT_RHD_CONFIG, detect_on_normal_map=True, texture_job_workers=1,
                          write_preview_png=False, write_debug_overlays=False,
                          steering_columns=tuple(job.get("steering_columns", ())))
-        result = rhd.export_parts_preview(
+        result = export_prepared_parts(
             archive, loaded, parts, workspace / "export", config, bake=False,
             texture_part_scope=texture_parts, force_mirrored_part_keys=forced,
             uv_flipped_materials={key: frozenset(value) for key, value in job["uv_flipped"].items()},
@@ -199,9 +200,12 @@ def _load_bundle(directory):
 
 
 def _prune(directory, keep):
+    from mesh_segmentation_transform.prepared_correction import preparation_lock
+
     entries = []
     for child in directory.iterdir():
-        if child.is_dir() and (child / "manifest.json").is_file():
+        if (len(child.name) == 64 and all(char in "0123456789abcdef" for char in child.name)
+                and child.is_dir() and (child / "manifest.json").is_file()):
             entries.append((child.stat().st_mtime, child, sum(p.stat().st_size for p in child.iterdir() if p.is_file())))
     total = sum(size for _date, _path, size in entries)
     for _date, path, size in sorted(entries):
@@ -210,8 +214,12 @@ def _prune(directory, keep):
         # 2026-10-27: Only completed, app-owned cache children may be pruned.
         if path != keep and path.resolve().parent == directory.resolve():
             try:
-                shutil.rmtree(path)
-                total -= size
+                # 2026-11-07: A preview/build reader may be restoring this
+                # bundle while another key finishes; skip locked records.
+                with preparation_lock(directory.parent / "correction_locks", path.name, blocking=False) as acquired:
+                    if acquired:
+                        shutil.rmtree(path)
+                        total -= size
             except OSError:
                 pass
 
@@ -232,6 +240,13 @@ def correction_bundle(job, assets, cancelled, progress=lambda _message: None):
     root = USER_DATA_DIR / "cache" / "corrected_preview"
     root.mkdir(parents=True, exist_ok=True)
     destination = root / key
+    from mesh_segmentation_transform.prepared_correction import preparation_lock
+
+    with preparation_lock(root.parent / "correction_locks", key, lambda: check_cancelled(cancelled)):
+        return _correction_bundle_locked(job, assets, cancelled, progress, root, destination)
+
+
+def _correction_bundle_locked(job, assets, cancelled, progress, root, destination):
     try:
         result = _load_bundle(destination)
         destination.touch()

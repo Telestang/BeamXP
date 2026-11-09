@@ -1,51 +1,18 @@
-"""Recommend Transforms: one pass over a vehicle's used meshes.
+"""2026-11-05: Recommend transforms from control roles and resolved assemblies.
 
-The ladder, in order. Each rung is decided by the strongest evidence
-available at it, and a mesh leaves the ladder as soon as one claims it.
+Source electrics, mirror declarations, slots and geometry seed candidate poses.
+Resolved JBeam ownership constrains dedicated controls, physical pedalbanks and
+steering actuators; bounded filled-surface tests associate passive attachments.
+A shared group or prop frame alone never establishes a rigid assembly.
 
-1.  Handed pairs. A mesh in the wing-mirror assembly or the front door card
-    that has an opposite-side twin converts by swapping the two meshes, and
-    earns an Equivalent Parts row alongside so the slot selection follows.
-2.  Front seats. Ordinary seats use slot occupancy. 2026-11-03: seats with
-    an occupant slot and suspension rails use a complete Swap Mesh pair,
-    carrying their physical mechanisms into the opposite side's slots.
-3.  Driver-bound props. A prop wired to a driver electrics channel is part of
-    the driver's station and moves with it -- unless it is a column stalk
-    whose opposite number is not modelled, in which case the missing one is
-    painted into the dash and this one reflects with it.
-4.  Driver-station slots. Everything a part in a steer/pedal/gauge slot
-    declares moves too, whether or not it is a prop.
-5.  Cabin furniture. What is left in a cabin slot is judged on where it sits:
-    at the driver's station it moves, anywhere else it reflects.
-6.  Everything else is left alone.
+Shape/appearance precision filters and opposite-side conventions remain in
+force. Names supply fallback roles when source semantics are absent. Whole
+vehicle packaging and clearance choices remain user decisions.
 
-2026-09-10: Reflections additionally pass projected-hull and small-component
-shape checks, or UV/material-matched triangle symmetry for larger panels.
-Pedal averages supply supported Move X overrides; nearby filled surfaces
-associate triggers with controls. Wheel-mount groups and glowMap channels
-identify additional driver controls. These CPU queries cache on the context;
-the timings below describe the initial ladder.
-
-Then four passes over what the ladder decided, answering the settings the
-modal used to leave to the parts table: a Move X for the rows whose own
-landing point is not the shared steering delta, Texture Fix on the reflecting
-rows whose surfaces carry legible marks, the steering reference, and each
-trigger box's transform.
-
-Whole-shell meshes (``*_body``, ``*_interior``) are never recommended. Five
-of the nine baselines below mirror theirs and four do not, and the reason
-differs every time -- an asymmetric interior-mirror base on one, a bonnet
-release painted into the texture on another, a footwell that does not meet
-the dash on a third. Nothing cheap separates them, and mirroring a whole
-shell by mistake is expensive to undo.
-
-2026-09-07: measured against nine hand-configured vehicles (etkc, etk800,
-sunburst2, scintilla, vivace ardente, Kia EV3, Audi R8, Lexus LC, Volvo V60).
-Mesh modes 98.0% against 95.0% for the name/placement tables this replaces --
-Swap Mesh 97% recall at 100% precision where it was 87/82, Move 98/98 where it
-was 89/95, Mirror 89/80 where it was 76/64. Trigger boxes 95%, steering
-reference 8 of 9, Equivalent Parts 48 of 50. It runs in about 0.2 s on a cold
-evidence cache and 15 ms on a warm one, against 10 ms before.
+Triggers are attributed within each fitted configuration after the mesh poses
+are final, using source highlight links and then local filled-surface distance.
+The result is a reviewable list of mesh, pair, texture, reference and trigger
+settings; inference never reads the user's saved transform recipe.
 """
 
 from __future__ import annotations
@@ -94,6 +61,7 @@ from .recommendation_geometry import (
     geometry_for_ids,
     projected_symmetry,
     small_component_symmetric,
+    surface_symmetric,
 )
 from .recommendation_pairing import (
     handed_mesh_ids,
@@ -127,6 +95,37 @@ def _driver_side(context: core.VehicleContext, steering_ids: set[str], center_x:
     if not offsets:
         return 1
     return 1 if sum(offsets) >= 0.0 else -1
+
+
+def _front_wipers(context, evidence, available, center_x, target_ids=None):
+    """2026-11-05: Resolve front wiper pairs as a complete parked assembly."""
+    import numpy as np
+
+    groups = {}
+    for mesh in available:
+        slots = {slot_family(s, context.vehicle_id) for s in evidence.slots(mesh)}
+        if not slots & {"windshield", "windscreen"}:
+            continue
+        if not recommendation_matches(recommendation_text(context, mesh), WIPER_NAME_PATTERNS):
+            continue
+        for part in evidence.part_ids.get(mesh, ()):
+            groups.setdefault(part, set()).add(mesh)
+    if target_ids is not None:
+        groups = {part: meshes for part, meshes in groups.items() if meshes & target_ids}
+    geometry = geometry_for_ids(context, {mesh for meshes in groups.values() for mesh in meshes})
+    result = set()
+    cache = getattr(context, "_recommendation_wiper_symmetry", {})
+    for meshes in groups.values():
+        if not meshes <= geometry.keys():
+            continue
+        key = tuple(sorted(meshes)), center_x
+        if key not in cache:
+            triangles = np.concatenate([geometry[m]["triangles"] for m in sorted(meshes)])
+            cache[key] = surface_symmetric(triangles, center_x)
+        if cache[key] is False:
+            result.update(meshes)
+    context._recommendation_wiper_symmetry = cache
+    return result
 
 
 def _steering_meshes(
@@ -404,12 +403,59 @@ def build_mode_recommendations(
     config_names: tuple[str, ...] = (),
     trigger_boxes: list[dict[str, object]] | None = None,
 ) -> list[dict[str, object]]:
-    """Recommend a conversion for each used mesh, trigger box and setting."""
+    """2026-11-05: Evaluate selected and optional parts in valid source fitments."""
+    from .recommendation_optional import include_optional_recommendations
+    return include_optional_recommendations(
+        core, context, object_ids, config_names, trigger_boxes, _build_fitted_recommendations)
+
+
+def _build_fitted_recommendations(
+    context: core.VehicleContext,
+    object_ids: list[str],
+    config_names: tuple[str, ...] = (),
+    trigger_boxes: list[dict[str, object]] | None = None,
+    *,
+    target_ids: set[str] | frozenset[str] | None = None,
+    seed_rows: list[dict[str, object]] | None = None,
+    trigger_keys: set[tuple] | frozenset[tuple] | None = None,
+) -> list[dict[str, object]]:
+    """2026-11-05: Seed candidates, solve assembly constraints, then place triggers."""
+    from .recommendation_placement import source_context
+    context = source_context(context)
     available = sorted(
         object_id for object_id in set(object_ids) if object_id in context.objects
     )
     if not available:
         return []
+    scope = set(available)
+    targets = None if target_ids is None else frozenset(target_ids) & scope
+    # 2026-11-05: Optional fitments reuse accepted source-layout choices only
+    # while their actual meshes coexist. Missing pair halves are never seeds.
+    # Copies isolate the active result from per-fitment refinement and caches.
+    from copy import deepcopy
+    seeds = []
+    if targets is not None:
+        for row in seed_rows or ():
+            if row.get("kind") not in {"single", "pair", "equivalent"}:
+                continue
+            members = {str(row[key]) for key in ("object_id", "source_id") if row.get(key)}
+            if members and members <= scope and not members & targets:
+                seeds.append(deepcopy(row))
+        if trigger_keys and trigger_boxes:
+            from .recommendation_triggers import _position_key, _source_index
+            sources = _source_index(context, tuple(config_names), trigger_boxes)
+            established = {str(row[key]) for row in seeds for key in ("object_id", "source_id") if row.get(key)}
+            # 2026-11-05: Enabling one option can also expose a trigger on a
+            # coexisting control. Resolve its explicit source-highlight host
+            # before attribution; absence from the requested targets is not a
+            # proof of Skip. The wrapper verifies these host dependencies
+            # against the globally accepted result before adding a trigger.
+            dependencies = {mesh for box in trigger_boxes if _position_key(box) in trigger_keys
+                            for record in sources.get(_position_key(box), ()) for mesh in record.highlights
+                            if mesh in scope and (record.fitted_meshes is None or mesh in record.fitted_meshes)}
+            targets |= dependencies - established
+    candidates = available if targets is None else sorted(targets)
+    refinement_options = {} if targets is None else {"target_ids": targets}
 
     evidence = vehicle_evidence(context, tuple(config_names))
     configs_by_mesh = None
@@ -423,7 +469,6 @@ def build_mode_recommendations(
             mesh: frozenset(names)
             for mesh, names in memberships.items()
         }
-    scope = set(available)
     text_by_id = {
         object_id: recommendation_text(context, object_id) for object_id in available
     }
@@ -432,6 +477,7 @@ def build_mode_recommendations(
     side = _driver_side(context, steering_ids, center_x)
     reference = _steering_reference(context, steering_ids)
     wheel_mount = steering_mount_meshes(context, evidence, reference)
+    front_wipers = _front_wipers(context, evidence, available, center_x, **refinement_options)
     delta = _delta_for_reference(context, reference, center_x)
     handed = handed_mesh_ids(context, evidence, scope)
     volume = cabin_volume(context, steering_ids)
@@ -446,7 +492,7 @@ def build_mode_recommendations(
     )
 
     recommendations: list[dict[str, object]] = []
-    claimed: set[str] = set()
+    claimed = {str(row[key]) for row in seeds for key in ("object_id", "source_id") if row.get(key)}
 
     def confidence_for(*texts: str) -> str:
         return (
@@ -456,7 +502,7 @@ def build_mode_recommendations(
         )
 
     # 1. Handed pairs: swap the meshes and record the parts as equivalents.
-    for object_id in available:
+    for object_id in candidates:
         if object_id in claimed:
             continue
         if object_id not in handed:
@@ -471,8 +517,6 @@ def build_mode_recommendations(
         )
         if twin_id is None:
             continue
-        claimed.add(object_id)
-        claimed.add(twin_id)
         # Name the driver-side member first so the modal reads naturally.
         first, second = object_id, twin_id
         center_a = mesh_center(context, object_id)
@@ -484,6 +528,17 @@ def build_mode_recommendations(
         ):
             first, second = twin_id, object_id
         family, reason = handed_pair_family(context, evidence, first, second)
+        wheel_at = mesh_center(context, reference) if reference else None
+        # 2026-11-05: FL/FR also label service-box doors on long vehicles.
+        # Occupant-door swaps must be beside the actual driver compartment.
+        if family == "door" and wheel_at is not None and any(
+            not in_cabin(context, mesh, volume)
+            or (mesh_center(context, mesh) is not None
+                and mesh_center(context, mesh)[1] > wheel_at[1] + CABIN_REAR_REACH)
+            for mesh in (first, second)
+        ):
+            continue
+        claimed.update({object_id, twin_id})
         recommendations.append({
             "kind": "pair",
             "object_id": first,
@@ -502,7 +557,7 @@ def build_mode_recommendations(
     from beamxp.seat_swaps import meshes, seat_documents, suspension_pair
     seats = seat_documents(core, context, evidence.selected_part_ids)
     seat_meshes = {mesh for document in seats.values() for mesh in meshes(document)}
-    for object_id in available:
+    for object_id in candidates:
         if object_id in claimed or (object_id not in seat_meshes and not _is_seat_mesh_id(object_id)):
             continue
         if is_rear_side_slot(evidence.slots(object_id), context.vehicle_id):
@@ -539,7 +594,7 @@ def build_mode_recommendations(
         })
 
     # 3-5. Single meshes.
-    for object_id in available:
+    for object_id in candidates:
         if object_id in claimed:
             continue
         text = text_by_id[object_id]
@@ -573,6 +628,7 @@ def build_mode_recommendations(
         # reflecting one half on its own only moves it onto its own twin.
         twinned = resolve_side_twin(context, object_id, available, center_x) is not None
         marks = ""
+        cabin_candidate = False
         # 2026-09-12: A dedicated net slot includes its frame/hardware. For
         # nets bundled into a cage/door part, use the specific mesh name;
         # neither the whole cage nor ordinary glazing follows the net.
@@ -619,12 +675,13 @@ def build_mode_recommendations(
             # rear-view mirror. Its stalk and base are cut for the driver's
             # eye, so it reflects with the rest of the cabin.
             mode, reason = core.MODE_MIRROR, "interior mirror: a mirrors row with no twin"
-        elif recommendation_matches(text, WIPER_NAME_PATTERNS) and not inert and not twinned:
-            mode, reason = core.MODE_MIRROR, "wiper parked on the driver's side"
+        elif object_id in front_wipers or (recommendation_matches(text, WIPER_NAME_PATTERNS) and not inert and not twinned):
+            mode, reason = core.MODE_MIRROR, "asymmetric parked front wiper assembly" if object_id in front_wipers else "wiper parked on the driver's side"
         elif slot == "cabin" and cabin and not inert:
             mode, reason = _mode_for_cabin_mesh(
                 context, evidence, object_id, text, center_x, side, lone_stalks
             )
+            cabin_candidate = True
             if mode == core.MODE_MIRROR and twinned:
                 continue
         else:
@@ -640,6 +697,7 @@ def build_mode_recommendations(
             "pair_kind": "",
             "marks": marks,
             "pedal_companion": footrest,
+            "cabin_candidate": cabin_candidate,
             # 2026-09-12: Nitrous bottles explicitly retain Mirror even when
             # their geometry passes a symmetry-based Skip check.
             "keep_reflection": shift_light or recommendation_matches(text, NITROUS_BOTTLE_PATTERNS),
@@ -647,18 +705,51 @@ def build_mode_recommendations(
 
     refine_shapes(context, recommendations, center_x, text_by_id, evidence)
     _suppress_symmetric_reflections(context, recommendations, center_x, evidence)
+    recommendations[:0] = seeds
     _add_move_offsets(
-        context, evidence, recommendations, center_x, side, delta, configs_by_mesh
+        context, evidence, recommendations, center_x, side, delta, configs_by_mesh, **refinement_options
     )
-    skip_trim_with_selector(context, evidence, recommendations)
-    _add_texture_rows(recommendations, text_by_id)
+    skip_trim_with_selector(context, evidence, recommendations, **refinement_options)
+    # 2026-11-05: Names/slots nominate candidates; resolved JBeam ownership
+    # and source surfaces decide which companions must follow them. Run this
+    # before deriving texture and trigger settings so those use the final pose.
+    from .recommendation_assemblies import (
+        assembly_evidence,
+        preserve_supported_pedal_placement,
+        refine_assembly_recommendations,
+        refine_mechanical_steering,
+    )
+    from .recommendation_dependencies import refine_mechanical_dependencies
+    from .recommendation_passive import refine_passive_cabin
+    from .recommendation_placement import (
+        preserve_pedal_clearance,
+        refine_attachments,
+        seed_control_panels,
+    )
+    from .recommendation_station import refine_station_housings
+    assemblies = assembly_evidence(context, config_names)
+    refine_assembly_recommendations(context, available, config_names, recommendations, **refinement_options)
+    refine_mechanical_steering(context, available, recommendations, assemblies, reference, center_x, **refinement_options)
+    refine_mechanical_dependencies(context, available, recommendations, assemblies, reference, center_x, **refinement_options)
+    preserve_supported_pedal_placement(recommendations, assemblies, available, delta, **refinement_options)
+    refine_station_housings(context, available, recommendations, assemblies, reference, delta, **refinement_options)
+    refine_passive_cabin(context, available, config_names, recommendations, evidence, assemblies, center_x, trigger_boxes or (), **refinement_options)
+    seed_control_panels(context, available, recommendations, assemblies, **refinement_options)
+    refine_attachments(context, available, recommendations, assemblies, center_x, evidence, **refinement_options)
+    from .recommendation_cabin import refine_cabin_attachments
+    refine_cabin_attachments(context, available, recommendations, assemblies, evidence, center_x, **refinement_options)
+    preserve_pedal_clearance(context, recommendations, evidence, delta, side, configs_by_mesh, center_x, **refinement_options)
+    _add_texture_rows(recommendations, text_by_id, **refinement_options)
     _add_steering_row(reference, recommendations)
     if trigger_boxes:
         wheel_y = min(
             (c[1] for c in (mesh_center(context, m) for m in steering_ids) if c is not None),
             default=None,
         )
-        _add_trigger_rows(recommendations, trigger_boxes, volume, wheel_y, context, available)
+        from .recommendation_triggers import _position_key, add_trigger_recommendations
+        boxes = trigger_boxes if trigger_keys is None else [box for box in trigger_boxes if _position_key(box) in trigger_keys]
+        if boxes:
+            add_trigger_recommendations(context, available, config_names, recommendations, boxes, volume, wheel_y)
 
     kind_order = {"pair": 0, "equivalent": 1, "single": 2, "texture": 3, "steering": 4, "trigger": 5}
     mode_order = {
@@ -733,6 +824,7 @@ def _add_move_offsets(
     side: int,
     delta: float,
     configs_by_mesh: dict[str, frozenset[str]] | None = None,
+    *, target_ids=None,
 ) -> None:
     """Attach a Move X to the Move rows whose own landing point is not the delta."""
     if delta <= 0.0:
@@ -767,6 +859,8 @@ def _add_move_offsets(
 
     for item in recommendations:
         if item.get("mode") != core.MODE_TRANSLATE:
+            continue
+        if target_ids is not None and item.get("object_id") not in target_ids:
             continue
         if item.get("pedal_companion"):
             continue
@@ -806,6 +900,7 @@ def _add_move_offsets(
 def _add_texture_rows(
     recommendations: list[dict[str, object]],
     text_by_id: dict[str, str],
+    *, target_ids=None,
 ) -> None:
     """Turn on Texture Fix where a reflected mesh carries legible marks.
 
@@ -833,6 +928,8 @@ def _add_texture_rows(
         for key in ("object_id", "source_id"):
             object_id = str(item.get(key) or "")
             if not object_id or object_id in seen:
+                continue
+            if target_ids is not None and object_id not in target_ids:
                 continue
             text = text_by_id.get(object_id, object_id.lower())
             if not marked and not recommendation_matches(text, TEXTURE_GLYPH_PATTERNS):

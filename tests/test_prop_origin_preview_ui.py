@@ -1,5 +1,6 @@
 """2026-11-04: Repaired props report and draw their resolved source geometry."""
 
+from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -35,6 +36,7 @@ def app_with_scene(monkeypatch):
         groups={"switch": [(0, 1, 0, 3), (1, 2, 3, 6)], "switch@@/cab/": [(0, 1, 0, 3)]},
         triangles=np.array([[0, 1, 2], [3, 4, 5]]),
         pick_to_row={}))
+    app.viewer.scene.origin_repaired_meshes = {"switch"}
     return app
 
 
@@ -57,15 +59,26 @@ def test_repair_toggle_invalidates_box_preview_without_config_change(monkeypatch
     app.box_preview_by_id = {}
     app._box_preview_config = None
     app._mesh_scene_config = lambda: "trim"
-    app._refresh_box_preview()
-    assert app.box_preview_by_id["body"]["center"] == (1, 2, 3)
-    app.box_preview_by_id["body"]["center"] = (9, 9, 9)
-    app.conversion["parts"]["switch"] = {"propOriginRepair": True}
-    # 2026-11-04: The geometry seam is stubbed here; the assertion isolates
-    # invalidation from the same config's already-populated fallback cache.
-    app._origin_repaired_preview_entries = Mock(return_value={"body": {"center": (1, 2, 3)}})
-    app._refresh_box_preview()
-    assert app.box_preview_by_id["body"]["center"] == (1, 2, 3)
+    app.worker_queue = Queue()
+    app._refresh_viewer, app._refresh_detail = Mock(), Mock()
+    from beamxp.hand_drive_ui.workflow_tasks import close
+    try:
+        app._refresh_box_preview()
+        _kind, payload = app.worker_queue.get(timeout=3)
+        app._handle_box_preview_done(payload)
+        assert app.box_preview_by_id["body"]["center"] == (1, 2, 3)
+        app.box_preview_by_id["body"]["center"] = (9, 9, 9)
+        app.conversion["parts"]["switch"] = {"propOriginRepair": True}
+        # 2026-11-07: Resolve the repaired fallback on its worker; applying its
+        # completion still invalidates the same-config source-bounds cache.
+        monkeypatch.setattr("beamxp.hand_drive_ui.variant_workflow.repaired_entries",
+                            lambda *_: {"body": {"center": (1, 2, 3)}})
+        app._refresh_box_preview()
+        _kind, payload = app.worker_queue.get(timeout=3)
+        app._handle_box_preview_done(payload)
+        assert app.box_preview_by_id["body"]["center"] == (1, 2, 3)
+    finally:
+        close(app)
 
 
 def test_hidden_collapsed_instance_does_not_shift_visible_center(monkeypatch):
@@ -110,9 +123,10 @@ def test_display_completion_and_layout_toggle_refresh_repaired_detail():
     app._texture_progress_running = False
     app.viewer._origin_detail_trace = None
     BuildAndPreviewMixin._handle_mesh_scene_done(app, (1, "current", SimpleNamespace(result=lambda: scene)))
-    app._update_detail.assert_called_once()
+    app._refresh_detail.assert_called_once()
+    app._update_detail.assert_not_called()
     event, callback = app.viewer.stock_var.trace_add.call_args.args
     assert event == "write"
     callback()
-    app.after_idle.assert_called_once_with(app._update_detail)
+    app.after_idle.assert_called_once_with(app._refresh_detail)
 

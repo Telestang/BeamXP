@@ -5,15 +5,13 @@ import numpy as np
 
 def references_for_config(core, context, conversion, config_name):
     from beamxp.jbeam_structure_visuals import effective_row_text
-    from beamxp.jbeam_structures import _read_graph
+    from beamxp.source_structure_cache import source_visual_rows_for_config
 
     modes = core.active_part_modes(conversion)
     correct = set(core.active_texture_correction_mesh_ids(conversion))
     if not correct:
         return ()
-    selected = core.selected_parts_for_config(context, config_name)
-    positions = core.selected_node_positions_for_config(context, config_name)
-    _, rows, _, _, errors = _read_graph(core, context, selected, positions)
+    positions, (rows, errors) = source_visual_rows_for_config(core, context, config_name)
     if errors:
         return ()
     wheels = [r for r in rows if r.section == "props" and r.effective.get("func") == "steering"

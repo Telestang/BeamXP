@@ -29,6 +29,12 @@ class RecommendationsUIMixin:
             return object_id
         return f"{display} ({object_id})"
 
+    def _part_option_label_map(self, object_ids):
+        # 2026-11-07: A complete candidate/recommendation list needs one label
+        # pass, not one complete-universe scan for every row.
+        return {mesh: display if display == mesh else f"{display} ({mesh})"
+                for mesh, display in self._part_display_label_map(list(object_ids)).items()}
+
     def _name_pair_candidate(self, object_id: str, candidates: list[str]) -> str | None:
         lower_to_id = {candidate.lower(): candidate for candidate in candidates}
         pairs = (
@@ -120,14 +126,12 @@ class RecommendationsUIMixin:
             return None
 
         label_universe = [object_id, *candidates]
-        value_by_label = {
-            self._part_option_label(candidate, label_universe): candidate
-            for candidate in candidates
-        }
+        labels = self._part_option_label_map(label_universe)
+        value_by_label = {labels[candidate]: candidate for candidate in candidates}
         return self._choose_counterpart_modal(
             title="Swap Mesh",
             subject_heading="Mesh",
-            subject_text=self._part_option_label(object_id, label_universe),
+            subject_text=labels[object_id],
             choice_heading="Mirror From",
             value_by_label=value_by_label,
             suggested=suggested or "",
@@ -303,22 +307,23 @@ class RecommendationsUIMixin:
         tree = self.recommendation_tree
         if modal is None or tree is None or not modal.winfo_exists():
             return
-        for item in tree.get_children():
-            tree.delete(item)
         self.recommendation_rows = {}
+        self._recommendation_row_values = {}
         label_universe = sorted({
             str(recommendation.get(key) or "")
             for recommendation in recommendations
             for key in ("object_id", "source_id")
             if recommendation.get(key)
         })
+        labels = self._part_option_label_map(label_universe)
+        trigger_modes = core.trigger_mode_map(self.conversion)
         for index, recommendation in enumerate(recommendations):
             row_id = f"rec_{index}"
             self.recommendation_rows[row_id] = recommendation
             object_id = recommendation["object_id"]
             source_id = recommendation.get("source_id", "")
             kind = str(recommendation.get("kind") or "single")
-            current = self._recommendation_current_label(recommendation)
+            current = self._recommendation_current_label(recommendation, trigger_modes=trigger_modes)
             offset = recommendation.get("offset")
             # A row the evidence could only half answer is offered rather than
             # applied: Select All still takes it, but Apply Selected on a fresh
@@ -327,33 +332,53 @@ class RecommendationsUIMixin:
             label = (
                 str(object_id)
                 if kind == "trigger"
-                else self._part_option_label(object_id, label_universe)
+                else labels[object_id]
             )
-            tree.insert(
-                "",
-                "end",
-                iid=row_id,
-                tags=self._row_tags(index),
-                values=(
+            self._recommendation_row_values[row_id] = (
                     selected,
                     RECOMMENDATION_KIND_LABELS.get(kind, "Transform"),
                     mode_label(recommendation["mode"]),
                     label,
-                    self._part_option_label(source_id, label_universe) if source_id else "",
+                    labels[source_id] if source_id else "",
                     "Y" if recommendation.get("equivalent") else "N",
                     "" if offset is None else f"{float(offset):+.3f}",
                     current,
                     recommendation.get("reason", ""),
-                ),
-            )
+                )
         count = len(recommendations)
+        optional = getattr(context, "_recommendation_optional_summary", {})
+        scope = f"{len(self.resolved_part_ids or self.current_part_ids)} used part(s)"
+        if optional.get("requested"):
+            scope += f" and {optional['requested']} optional part(s)"
+        review = set(optional.get("unresolved", {})) | set(optional.get("conflicts", {}))
+        review_text = f" {len(review)} optional part(s) need manual review." if review else ""
         self.recommendation_status_var.set(
-            f"{count} recommendation(s) found for {len(self.resolved_part_ids or self.current_part_ids)} used part(s)."
+            f"{count} recommendation(s) found across {scope}.{review_text}"
         )
-        state = "normal" if count else "disabled"
-        self.recommendation_select_all_button.configure(state=state)
-        self.recommendation_clear_all_button.configure(state=state)
-        self.apply_recommendations_button.configure(state=state)
+        self._refresh_recommendation_rows()
+
+    def _refresh_recommendation_rows(self):
+        from .table_updates import TreeRowsWriter
+
+        tree, modal = self.recommendation_tree, self.recommendation_modal
+        if tree is None or modal is None or not modal.winfo_exists():
+            return
+        context, seq = self.context, self.recommendation_seq
+        writer = getattr(self, "_recommendation_rows_writer", None)
+        if writer is None or writer.tree is not tree:
+            if writer is not None:
+                writer.cancel()
+            writer = self._recommendation_rows_writer = TreeRowsWriter(self, tree, self._row_tags)
+
+        def completed():
+            state = "normal" if self.recommendation_rows else "disabled"
+            self.recommendation_select_all_button.configure(state=state)
+            self.recommendation_clear_all_button.configure(state=state)
+            self.apply_recommendations_button.configure(state=state)
+
+        writer.submit(((iid, "", values) for iid, values in self._recommendation_row_values.items()),
+                      valid=lambda: self.context is context and self.recommendation_seq == seq
+                      and self.recommendation_tree is tree and modal.winfo_exists(), completed=completed)
 
     def _handle_recommendations_error(self, payload: object) -> None:
         seq, exc = payload
@@ -363,13 +388,13 @@ class RecommendationsUIMixin:
             self.recommendation_status_var.set("Recommendation scan failed.")
         self._show_error("Recommendations failed", str(exc))
 
-    def _recommendation_current_label(self, recommendation: dict[str, object]) -> str:
+    def _recommendation_current_label(self, recommendation: dict[str, object], *, trigger_modes=None) -> str:
         """What this setting is on now, so a row that changes nothing shows it."""
         object_id = str(recommendation["object_id"])
         kind = str(recommendation.get("kind") or "single")
         if kind == "trigger":
             key = recommendation.get("trigger_key")
-            chosen = core.trigger_mode_map(self.conversion)
+            chosen = core.trigger_mode_map(self.conversion) if trigger_modes is None else trigger_modes
             current = chosen.get(tuple(key)) if isinstance(key, (tuple, list)) else None
             return mode_label(current) if current else "(prediction)"
         if kind == "texture":
@@ -395,8 +420,16 @@ class RecommendationsUIMixin:
         column = tree.identify_column(event.x)
         if not item or self._tree_column_name(tree, column) != "apply":
             return None
-        current = str(tree.set(item, "apply"))
-        tree.set(item, "apply", "N" if current == "Y" else "Y")
+        values = self._recommendation_row_values[item]
+        current = str(values[0])
+        value = "N" if current == "Y" else "Y"
+        self._recommendation_row_values[item] = (value, *values[1:])
+        writer = self._recommendation_rows_writer
+        if writer.pending:
+            self._refresh_recommendation_rows()
+        else:
+            writer.invalidate((item,))
+            tree.set(item, "apply", value)
         return "break"
 
     def _set_all_recommendations(self, selected: bool) -> None:
@@ -404,17 +437,18 @@ class RecommendationsUIMixin:
         if tree is None:
             return
         value = "Y" if selected else "N"
-        for item in tree.get_children():
-            tree.set(item, "apply", value)
+        for item, values in self._recommendation_row_values.items():
+            self._recommendation_row_values[item] = (value, *values[1:])
+        self._refresh_recommendation_rows()
 
     def _apply_selected_recommendations(self) -> None:
         if self.context is None or self.recommendation_tree is None:
             return
-        selected_rows = [
-            self.recommendation_rows[item]
-            for item in self.recommendation_tree.get_children()
-            if self.recommendation_tree.set(item, "apply") == "Y"
-        ]
+        order = list(self.recommendation_tree.get_children())
+        present = set(order)
+        order.extend(item for item in self._recommendation_row_values if item not in present)
+        selected_rows = [self.recommendation_rows[item] for item in order
+                         if self._recommendation_row_values.get(item, ("N",))[0] == "Y"]
         if not selected_rows:
             self._show_error("No recommendations selected", "Select at least one recommendation to apply.")
             return
@@ -446,11 +480,18 @@ class RecommendationsUIMixin:
         triggers = 0
         steering = 0
         refused_origins = 0
-        from beamxp import prop_origin_repair
-        automatic_origins = prop_origin_repair.automatic_repairs(core, self.context) if getattr(self, "context", None) is not None else {}
+        # 2026-11-07: Recommendation/table workers already recognize repaired
+        # origins. Applying choices must not parse source geometry on Tk.
+        cached_origins = getattr(getattr(self, "context", None), "_prop_origin_automatic_repairs", None)
+        automatic_origins = cached_origins[1] if cached_origins is not None else {}
         # 2026-09-09: Texture rows follow their transforms so a mesh changed
         # to Mirror in this pass is editable when its texture row is reached.
-        for recommendation in selected_rows:
+        # 2026-11-05: The modal can be sorted independently of the algorithm's
+        # order. Trigger inheritance must read the final applied host settings.
+        ordered_rows = [row for row in selected_rows if row.get("kind") not in {"texture", "trigger"}]
+        ordered_rows.extend(row for row in selected_rows if row.get("kind") == "texture")
+        ordered_rows.extend(row for row in selected_rows if row.get("kind") == "trigger")
+        for recommendation in ordered_rows:
             mode = recommendation["mode"]
             object_id = recommendation["object_id"]
             source_id = recommendation.get("source_id", "")
@@ -459,22 +500,29 @@ class RecommendationsUIMixin:
             if kind == "trigger":
                 key = recommendation.get("trigger_key")
                 if isinstance(key, (tuple, list)) and len(key) == 2:
-                    offset = recommendation.get("offset")
+                    offsets = {axis: recommendation.get("offset" if axis == "X" else "offset" + axis)
+                               for axis in ("X", "Y", "Z")}
                     host = recommendation.get("host_id")
-                    if mode == core.MODE_TRANSLATE and offset is None and host:
-                        # 2026-09-10: Applying a mesh Move without an override
-                        # preserves its hand-authored distance. Its trigger
-                        # must inherit that retained value as well.
-                        offset = self._get_part_setting(str(host), "translateOffset", None)
-                    # 2026-09-10: Trigger offsets intentionally normalize zero
-                    # to absent. A stationary host therefore earns Skip.
-                    if mode == core.MODE_TRANSLATE and offset == 0:
+                    if mode in core.TRIGGER_OFFSET_MODES and host:
+                        host_mode = self._get_part_setting(str(host), "mode", None)
+                        compatible = host_mode == mode or host_mode not in core.MODE_CHOICES
+                        if compatible:
+                            # 2026-11-05: Mesh recommendations preserve unspecified
+                            # manual offsets. A following trigger inherits that
+                            # retained vector, including a Mirror's XYZ correction.
+                            for axis in ("X", "Y", "Z"):
+                                if offsets[axis] is None:
+                                    field = "translateOffset" if axis == "X" else "translateOffset" + axis
+                                    offsets[axis] = self._get_part_setting(str(host), field, None)
+                    if mode == core.MODE_TRANSLATE and offsets["X"] == 0 and not any(offsets[axis] for axis in ("Y", "Z")):
                         mode = core.MODE_SKIP
                     core.set_trigger_mode(self.conversion, str(key[0]), key[1], mode)
-                    # 2026-09-10: A surface-mounted trigger travels by its
-                    # host's override; None clears an earlier override.
-                    if mode == core.MODE_TRANSLATE:
-                        core.set_trigger_offset(self.conversion, str(key[0]), key[1], offset)
+                    if mode in core.TRIGGER_OFFSET_MODES:
+                        # 2026-11-05: Write extras first: an explicit X=0 is
+                        # meaningful when Y/Z moves, and survives normalization
+                        # only after those axes establish the nonzero vector.
+                        for axis in ("Y", "Z", "X"):
+                            core.set_trigger_offset(self.conversion, str(key[0]), key[1], offsets[axis], axis)
                     triggers += 1
                 continue
             if kind == "texture":
@@ -516,9 +564,12 @@ class RecommendationsUIMixin:
                 # pair a previous pass left on the two meshes.
                 self._apply_single_part_mode(object_id, mode)
                 applied += 1
-            offset = recommendation.get("offset")
-            if mode == core.MODE_TRANSLATE and offset is not None:
-                self._part_settings(object_id)["translateOffset"] = float(offset)
+            if mode in {core.MODE_TRANSLATE, core.MODE_MIRROR}:
+                for axis in ("X", "Y", "Z"):
+                    offset = recommendation.get("offset" if axis == "X" else "offset" + axis)
+                    if offset is not None:
+                        field = "translateOffset" if axis == "X" else "translateOffset" + axis
+                        self._part_settings(object_id)[field] = float(offset)
 
         parts_summary = [f"{applied} part setting(s)"]
         if equivalences:

@@ -951,7 +951,8 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
     """
     positions = core.selected_node_positions_for_config(context, config_name)
     inactive_source_rows = []
-    nodes, rows, documents, repeated, unreadable = _read_graph(
+    from beamxp.source_structure_cache import source_graph_for_selection
+    nodes, rows, documents, repeated, unreadable = source_graph_for_selection(
         core, context, selected, positions, inactive_source_rows=inactive_source_rows,
     )
     from beamxp.jbeam_structure_controllers import verified_sound_fields

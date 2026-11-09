@@ -48,6 +48,28 @@ class WorkerHandlersMixin:
     """Dispatch and completion handling for background worker messages."""
 
     def _handle_worker_message(self, kind: str, payload: object) -> None:
+        job = None
+        if kind == "foreground_event":
+            job, kind, payload = payload
+            # 2026-11-07: Changing sources starts a new loading session before
+            # context is replaced. Old work still finishes its captured output,
+            # but cannot release that session's busy state or change its UI.
+            if not job.current(self):
+                if (kind in {"build_success", "preview_success", "error"}
+                        and getattr(self, "_foreground_job", None) is job and not job.finished):
+                    self._foreground_job = None
+                return
+        if kind in {"settings_saved", "config_saved"}:
+            self._handle_file_task_done(kind, payload)
+            return
+        if kind == "config_import_done":
+            self._handle_config_import_done(payload)
+            return
+        if kind in {"vehicle_catalog_done", "model_preview_done", "variant_plates_done",
+                    "box_preview_done", "variant_position_done", "plate_preview_done", "plate_export_done",
+                    "plate_designs_done", "plate_saved"}:
+            getattr(self, f"_handle_{kind}")(payload)
+            return
         if kind == "parts_success":
             self._handle_parts_success(payload)
             return
@@ -72,11 +94,11 @@ class WorkerHandlersMixin:
         if kind == "mesh_scene_done":
             self._handle_mesh_scene_done(payload)
             return
-        if kind == "mesh_scene_progress":
-            self._handle_mesh_scene_progress(payload)
-            return
         if kind == "texture_preparation_done":
             self._handle_texture_preparation_done(payload)
+            return
+        if kind == "conversion_preparation_done":
+            self._handle_conversion_preparation_done(payload)
             return
         if kind == "trigger_data_done":
             self._handle_trigger_data_done(payload)
@@ -94,6 +116,9 @@ class WorkerHandlersMixin:
             self.status_var.set(str(payload))
             return
 
+        if job is not None:
+            job.finished = True
+            self._foreground_preparation_key = None
         self._set_busy(False, complete=kind == "build_success")
         if kind == "build_success":
             result: core.BuildResult = payload
@@ -118,7 +143,8 @@ class WorkerHandlersMixin:
                 )
             concerns = getattr(result, "structure_concerns", None)
             if concerns:
-                self.after_idle(lambda: self._show_structure_concerns(concerns))
+                self.after_idle(lambda: self._show_structure_concerns(concerns)
+                                if job is None or job.current(self, allow_finished=True) else None)
         elif kind == "preview_success":
             self.status_var.set(f"Blender preview launched: {payload}")
         else:
@@ -218,8 +244,15 @@ class WorkerHandlersMixin:
         stage_start, stage_end = _stage_span(stage, stage_total)
         self._advance_progress(stage_start + within * (stage_end - stage_start))
 
+    def _clear_part_loading_status(self) -> None:
+        # 2026-11-08: Counts live in the compact footer detail. Clear only our
+        # loading message so completion cannot erase a newer action/error.
+        status = self.status_var.get()
+        if status == "Preparing part table..." or status.startswith("Resolving used parts for "):
+            self.status_var.set("")
+
     def _handle_parts_success(self, payload: object) -> None:
-        seq, context, reset_view, selected, future = payload
+        seq, context, reset_view, _selected, future = payload
         self.part_refresh_running = False
         should_apply = seq == self.part_refresh_seq and context is self.context
         try:
@@ -236,11 +269,10 @@ class WorkerHandlersMixin:
             return
         self.resolved_part_ids = result
         self._invalidate_slot_usage()
-        core.save_cached_part_ids(context, selected, self.resolved_part_ids)
         self._refresh_parts(reset_view=reset_view)
-        self._update_detail()
+        self._refresh_detail()
         if self.part_table_snapshot_key == self._part_table_snapshot_key():
-            self.status_var.set(f"{len(self.current_part_ids)} used part(s) displayed")
+            self._clear_part_loading_status()
         self._schedule_pending_parts_refresh()
 
     def _handle_part_table_success(self, payload: object) -> None:
@@ -273,8 +305,8 @@ class WorkerHandlersMixin:
         reset_view = self.part_table_pending_reset
         self.part_table_pending_reset = False
         self._refresh_parts(reset_view=reset_view)
-        self._update_detail()
-        self.status_var.set(f"{len(self.current_part_ids)} used part(s) displayed")
+        self._refresh_detail()
+        self._clear_part_loading_status()
         self._schedule_pending_part_table_snapshot()
 
     def _schedule_pending_parts_refresh(self) -> None:

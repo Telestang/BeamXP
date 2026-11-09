@@ -63,6 +63,18 @@ def all_rows(
 
 
 class WindowNetTests(unittest.TestCase):
+    def test_service_doors_behind_cabin_do_not_become_occupant_door_swaps(self):
+        centers = named_cabin()
+        centers.update({"veh_service_door_FL": (.9, 4, .8), "veh_service_door_FR": (-.9, 4, .8)})
+        parts = cabin_parts()
+        for side in ("FL", "FR"):
+            mesh = "veh_service_door_" + side
+            parts[mesh] = part_body(mesh, flexbodies=(mesh,))
+        recs = recommend(centers, parts)
+        for side in ("FL", "FR"):
+            self.assertNotIn("veh_service_door_" + side, recs)
+        self.assertEqual(recs["veh_doorpanel_FL"]["mode"], core.MODE_MIRROR_STRUCTURAL)
+
     def test_net_slot_includes_unnamed_fabric_and_frame(self):
         centers = named_cabin()
         centers.update({"fabric": (.65, 0, 1), "support_frame": (.65, 0, 1)})

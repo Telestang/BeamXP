@@ -60,14 +60,16 @@ class EvidenceRecipe:
         # 2026-10-26: Use the parsed tree, including in-memory edits; extraction
         # paths and timestamps change between builds without changing geometry.
         dae = xml_cache_digest(loaded.tree.getroot())
+        # 2026-11-08: Steering references affect the upstream surgery sweep,
+        # not detection/correction with supplied DomainMasks. Original-face
+        # evidence force-mirrors its topology; final pixel work hashes the
+        # resulting masks, axes, UV/XYZ and evidence instead. Keep references
+        # in sweep_record and preparation_key, where they still affect geometry.
         ignored = {"texture_job_workers", "write_preview_png", "write_debug_overlays",
-                   "enable_glyph_evidence_cache", "enable_decoded_texture_cache", "enable_correction_work_cache"}
+                   "enable_glyph_evidence_cache", "enable_decoded_texture_cache", "enable_correction_work_cache",
+                   "steering_columns"}
         config = {f.name: getattr(context["config"], f.name)
                   for f in fields(context["config"]) if f.name not in ignored}
-        # 2026-11-02: An absent steering reference changes no detection input.
-        # Preserve completed fascia-only records instead of invalidating them.
-        if not config.get("steering_columns"):
-            config.pop("steering_columns", None)
         # 2026-10-29: Encoder choices cannot affect glyphs. Canonical values
         # preserve existing default-quality records while sharing other tiers.
         config["bc7_profile"] = rhd.DEFAULT_RHD_CONFIG.bc7_profile

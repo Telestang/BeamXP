@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+from .file_tasks import save_settings
 from .prop_origin_preview import (
     preview_identity,
     repaired_entries,
-    repaired_meshes,
     scene_entry,
 )
 from .shared import *
@@ -13,15 +13,14 @@ class VariantWorkflowMixin:
     """Variant table state, output selection, hand detection, and box-preview positioning."""
 
     def _refresh_variants(self) -> None:
+        if schedule := getattr(self, "_schedule_conversion_preparation", None):
+            schedule()
         if self.context is None:
             return
         self._close_tree_combo_editor()
-        keep = set(self.variant_tree.selection())
-        previous_order = list(self.variant_tree.get_children(""))
-        for item in self.variant_tree.get_children():
-            self.variant_tree.delete(item)
+        context = self.context
         variants = self.conversion.setdefault("variants", {})
-        row_index = 0
+        rows = []
         for config_name, variant in sorted(self.context.variants.items()):
             settings = variants.setdefault(
                 config_name,
@@ -46,38 +45,73 @@ class VariantWorkflowMixin:
                 if build_mode in {core.BUILD_CONVERTED, core.BUILD_BOTH}
                 else "—"
             )
-            self.variant_tree.insert(
-                "",
-                "end",
-                iid=config_name,
-                tags=self._row_tags(row_index),
-                values=(
+            rows.append((config_name, "", (
                     BUILD_LABELS[build_mode],
                     variant.display_name or config_name,
                     stock_hand,
                     self._variant_plate_label(config_name, settings),
                     str(settings.get("registration") or "").strip() or "Default",
-                    plate_generator.plate_part_label_for_config(
-                        self.context,
+                    self._plate_part_label_for_ui(
                         config_name,
                         "front",
                         settings.get("frontPlate"),
                     ),
-                    plate_generator.plate_part_label_for_config(
-                        self.context,
+                    self._plate_part_label_for_ui(
                         config_name,
                         "rear",
                         settings.get("rearPlate"),
                     ),
-                ),
-            )
-            row_index += 1
-        self._restore_tree_order(self.variant_tree, previous_order)
-        visible_keep = [item for item in keep if self.variant_tree.exists(item)]
-        if visible_keep:
-            self.variant_tree.selection_set(visible_keep)
+                )))
+        from .table_updates import TreeRowsWriter
+
+        writer = getattr(self, "_variant_rows_writer", None)
+        if writer is None:
+            writer = self._variant_rows_writer = TreeRowsWriter(self, self.variant_tree, self._row_tags)
+        # 2026-11-07: Plate metadata and handedness arrive independently. Keep
+        # existing rows/selection and yield while applying only changed cells.
+        writer.submit(rows, valid=lambda: self.context is context)
         self._refresh_plate_summary()
         self._refresh_preview_outputs()
+
+    def _request_variant_plate_metadata(self):
+        from .variant_metadata import prepare_plate_choices, signature
+        from .workflow_tasks import submit
+
+        context = self.context
+        snapshot = {"variants": {name: dict(settings) for name, settings in
+                                 self.conversion.get("variants", {}).items() if isinstance(settings, dict)}}
+        key = id(context), signature(context, snapshot)
+        submit(self, "variant_plates_done", key,
+               lambda check: prepare_plate_choices(context, snapshot, check, publish=False))
+
+    def _plate_part_choices_for_ui(self, config, side):
+        choices = getattr(self.context, "_ui_plate_choices", {}).get((config, side))
+        if choices is None:
+            self._request_variant_plate_metadata()
+            return ()
+        return choices
+
+    def _plate_part_label_for_ui(self, config, side, value):
+        value = plate_generator.normalized_plate_part_choice(value)
+        label = getattr(self.context, "_ui_plate_labels", {}).get((config, side, value))
+        if label is None:
+            self._request_variant_plate_metadata()
+            return "Loading..."
+        return label
+
+    def _handle_variant_plates_done(self, payload):
+        from .workflow_tasks import current
+
+        request, future = payload
+        if not current(self, "variant_plates_done", request) or request.key[0] != id(self.context):
+            return
+        try:
+            choices, labels = future.result()
+        except Exception as exc:
+            self.status_var.set(f"Plate options could not be loaded: {exc}")
+            return
+        self.context._ui_plate_choices, self.context._ui_plate_labels = choices, labels
+        self._refresh_variants()
 
     def _variant_plate_label(self, config_name: str, settings: dict[str, object]) -> str:
         binding = plate_generator.normalized_plate_binding(settings.get("plate"), variant=True)
@@ -87,7 +121,8 @@ class VariantWorkflowMixin:
 
     def _refresh_plate_summary(self) -> None:
         if hasattr(self, "plate_summary_var"):
-            self.plate_summary_var.set(plate_generator.plate_summary_label(self.conversion))
+            self.plate_summary_var.set(plate_generator.plate_summary_label(
+                self.conversion, records=getattr(self, "_plate_design_records", {})))
 
     def _detected_hand_for_ui(self, config_name: str) -> str:
         return self.variant_detected_hands.get(config_name, "..." if not self.variant_detection_complete else core.HAND_UNKNOWN)
@@ -207,6 +242,8 @@ class VariantWorkflowMixin:
             self.preview_output_var.set("")
             return
         current = self.preview_output_var.get()
+        if current != INACTIVE_LABEL:
+            self._explicit_inactive_context = None
         choices, outputs = self._output_config_sources_for_ui()
         # 2026-11-03: A browse view, not a generated configuration/output.
         values = sorted(choices)
@@ -215,10 +252,17 @@ class VariantWorkflowMixin:
         self.preview_output_to_config = choices
         self.preview_output_to_output = outputs
         self.preview_output_combo.configure(values=values)
-        if current in choices:
+        # 2026-11-07: Handedness detection can initially leave only Inactive.
+        # Once configs arrive, replace that automatic fallback with the first
+        # config; retain Inactive only when explicitly selected in this session.
+        automatic_inactive = (current == INACTIVE_LABEL and bool(outputs)
+                              and getattr(self, "_explicit_inactive_context", None) is not self.context)
+        if current in choices and not automatic_inactive:
             selected = current
         else:
             selected = self._cached_preview_output(choices, outputs)
+            if automatic_inactive or (selected == INACTIVE_LABEL and outputs):
+                selected = values[0]
             tree_selection = self.variant_tree.selection()
             if tree_selection:
                 config_name = tree_selection[0]
@@ -290,7 +334,7 @@ class VariantWorkflowMixin:
             if not isinstance(cache, dict):
                 cache = self.settings["previewOutputByVehicle"] = {}
             cache[key] = {"view": "inactive"}
-            core.save_app_settings(self.settings)
+            save_settings(self)
             return
         config = self.preview_output_to_config.get(display_label)
         output = self.preview_output_to_output.get(display_label)
@@ -301,10 +345,11 @@ class VariantWorkflowMixin:
             cache = {}
             self.settings["previewOutputByVehicle"] = cache
         cache[key] = {"output": output, "config": config}
-        core.save_app_settings(self.settings)
+        save_settings(self)
 
     def _preview_output_selected(self) -> None:
         self.preview_output_hover = None
+        self._explicit_inactive_context = self.context if self.preview_output_var.get() == INACTIVE_LABEL else None
         self._remember_preview_output()
         self._schedule_mesh_scene(immediate=True)
         # The detail line's position and the box viewer both show the previewed
@@ -476,9 +521,14 @@ class VariantWorkflowMixin:
         mesh_id = self._part_row_mesh_id(object_id) if hasattr(self, "_part_row_mesh_id") else object_id
         # 2026-11-04: A repaired prop's displayed surface can differ from the
         # resolver's stored pivot. Keep this UI-only lookup on the live view.
-        if mesh_id in repaired_meshes(core, self.context, getattr(self, "conversion", {})):
-            viewer = getattr(self, "viewer", None)
-            scene = getattr(viewer, "scene", None)
+        viewer = getattr(self, "viewer", None)
+        scene = getattr(viewer, "scene", None)
+        snapshot = getattr(self, "part_table_snapshot", None) or {}
+        repairs = (getattr(scene, "origin_repaired_meshes", set())
+                   | set(snapshot.get("automatic_repairs", {}))
+                   | {mesh for mesh, settings in getattr(self, "conversion", {}).get("parts", {}).items()
+                      if isinstance(settings, dict) and settings.get("propOriginRepair") is True})
+        if mesh_id in repairs:
             if scene is not None:
                 side_ref = self._part_row_side_ref(object_id) if hasattr(self, "_part_row_side_ref") else object_id
                 names = next(([name] for name in (side_ref, object_id) if name in scene.groups), [])
@@ -507,14 +557,8 @@ class VariantWorkflowMixin:
             return (tuple(float(value) for value in centre), varies)
         # No geometry (prop-only rows with no mesh in the DAE): fall back to
         # the resolved pivot rather than showing nothing.
-        config = self._mesh_scene_config()
-        if config is not None and config in self.context.variants:
-            try:
-                resolved = core.resolved_mesh_positions_for_config(self.context, config).get(object_id)
-            except Exception:
-                resolved = None
-            if resolved is not None:
-                return (resolved.position, varies)
+        # 2026-11-07: The table/scene workers supply resolved positions. A
+        # temporarily missing row must not invoke the resolver from selection.
         return ((obj.x, obj.y, obj.z), varies)
 
     def _refresh_box_preview(self, *, force: bool = False) -> None:
@@ -529,26 +573,53 @@ class VariantWorkflowMixin:
             self._box_preview_config = None
             return
         config = self._mesh_scene_config()
-        key = preview_identity(core, self.context, getattr(self, "conversion", {}), config)
-        if not force and key == getattr(self, "_box_preview_key", None) and self.box_preview_by_id:
+        if self.viewer_supports_scene:
+            # 2026-11-07: GPU scene completion owns placed bounds. Even the
+            # origin identity can read source ZIPs, so no resolver runs here.
+            if not self.box_preview_by_id:
+                self.box_preview_by_id.update(self.context.preview_by_id)
             return
-        # 2026-10-27: The scene worker supplies these entries after a Config
-        # change; resolving them here blocks Tk before progress can be drawn.
-        if self.viewer_supports_scene and getattr(self, "_preview_geometry_pending", False):
+        from .workflow_tasks import submit
+
+        conversion = json.loads(json.dumps(self.conversion, default=str))
+        explicit = tuple(sorted(mesh for mesh, settings in conversion.get("parts", {}).items()
+                                if isinstance(settings, dict) and settings.get("propOriginRepair") is True))
+        key = id(self.context), config, explicit
+        if not force and key == getattr(self, "_box_preview_request_key", None):
             return
-        self._box_preview_config = config
-        self._box_preview_key = key
-        self.box_preview_by_id.clear()
-        if config is None or config not in self.context.variants:
+        self._box_preview_request_key = key
+        if not self.box_preview_by_id:
             self.box_preview_by_id.update(self.context.preview_by_id)
+        submit(self, "box_preview_done", key, self._box_preview_worker, self.context, conversion, config)
+
+    @staticmethod
+    def _box_preview_worker(check, context, conversion, config):
+        check()
+        identity = preview_identity(core, context, conversion, config)
+        entries = (core.preview_entries_for_config(context, config) if config in context.variants
+                   else dict(context.preview_by_id))
+        check()
+        if config in context.variants:
+            entries = repaired_entries(core, context, conversion, config, entries)
+        return identity, entries
+
+    def _handle_box_preview_done(self, payload):
+        from .workflow_tasks import current
+
+        request, future = payload
+        if (not current(self, "box_preview_done", request) or request.key[0] != id(self.context)
+                or request.key[1] != self._mesh_scene_config()):
             return
         try:
-            entries = core.preview_entries_for_config(self.context, config)
-            if not self.viewer_supports_scene:
-                entries = self._origin_repaired_preview_entries(entries, config)
-            self.box_preview_by_id.update(entries)
+            identity, entries = future.result()
+            self._box_preview_key = identity
         except Exception:
-            self.box_preview_by_id.update(self.context.preview_by_id)
+            entries = self.context.preview_by_id
+        self._box_preview_config = request.key[1]
+        self.box_preview_by_id.clear()
+        self.box_preview_by_id.update(entries)
+        self._refresh_viewer(reset=False)
+        self._refresh_detail()
 
     def _origin_repaired_preview_entries(self, entries, config):
         return repaired_entries(core, self.context, self.conversion, config, entries)
@@ -560,15 +631,27 @@ class VariantWorkflowMixin:
         quoting pivots here would contradict it."""
         if self.context is None:
             return ""
-        baked = (self.context.preview_by_id.get(object_id) or {}).get("center")
-        obj = self.context.objects.get(object_id)
+        key = id(self.context), object_id
+        cache = getattr(self, "_variant_position_notes", {})
+        if key in cache:
+            return cache[key]
+        from .workflow_tasks import submit
+
+        submit(self, "variant_position_done", key, self._variant_position_worker, self.context, object_id)
+        return ""
+
+    @staticmethod
+    def _variant_position_worker(check, context, object_id):
+        baked = (context.preview_by_id.get(object_id) or {}).get("center")
+        obj = context.objects.get(object_id)
         if baked is None or obj is None:
             return ""
         representative = (obj.x, obj.y, obj.z)
         by_position: dict[tuple[float, ...], list[str]] = {}
-        for config_name in sorted(self.context.variants):
+        for config_name in sorted(context.variants):
+            check()
             try:
-                resolved = core.resolved_mesh_positions_for_config(self.context, config_name)
+                resolved = core.resolved_mesh_positions_for_config(context, config_name)
             except Exception:
                 continue
             entry = resolved.get(object_id)
@@ -588,3 +671,19 @@ class VariantWorkflowMixin:
         parts = [f"x {key[0]:.4f} y {key[1]:.4f} ({len(cfgs)} trims)" for key, cfgs in shown]
         more = "" if len(by_position) <= 3 else f", +{len(by_position) - 3} more"
         return f" | * varies by trim: {'; '.join(parts)}{more}"
+
+    def _handle_variant_position_done(self, payload):
+        from .workflow_tasks import current
+
+        request, future = payload
+        if not current(self, "variant_position_done", request) or request.key[0] != id(self.context):
+            return
+        try:
+            note = future.result()
+        except Exception:
+            note = ""
+        notes = getattr(self, "_variant_position_notes", None)
+        if notes is None or any(key[0] != id(self.context) for key in notes):
+            self._variant_position_notes = notes = {}
+        notes[request.key] = note
+        self._refresh_detail()

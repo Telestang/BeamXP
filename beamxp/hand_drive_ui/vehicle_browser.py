@@ -4,6 +4,7 @@ import io
 
 from beamxp.core import inventory as vehicle_inventory
 
+from .file_tasks import save_settings
 from .shared import *
 
 # Thumbnail box beside the Model dropdown. Previews are landscape, so the
@@ -92,20 +93,20 @@ class VehicleBrowserMixin:
         if not path:
             return
         self.settings["gameVehiclesFolder"] = path
-        core.save_app_settings(self.settings)
+        save_settings(self)
         self._refresh_folder_buttons()
         self._start_inventory_scan()
 
     def _browse_mods_folder_and_rescan(self) -> None:
         self._browse_mods_folder()
         self.settings["modsFolder"] = self.mods_folder_var.get().strip()
-        core.save_app_settings(self.settings)
+        save_settings(self)
         self._refresh_folder_buttons()
         self._start_inventory_scan()
 
     def _on_include_automation_toggled(self) -> None:
         self.settings["includeAutomationVehicles"] = bool(self.include_automation_var.get())
-        core.save_app_settings(self.settings)
+        save_settings(self)
         self._start_inventory_scan()
 
     # ----- scanning --------------------------------------------------------
@@ -324,23 +325,60 @@ class VehicleBrowserMixin:
         return None
 
     def _preview_photo_for(self, label: str):
+        from .workflow_tasks import submit
+
         if not label or label == RECENT_SEPARATOR:
             return None
-        if label in self.preview_photo_cache:
-            return self.preview_photo_cache[label]
-        photo = None
-        blob = self._preview_bytes_for_label(label)
-        if blob:
-            try:
-                from PIL import Image, ImageTk
+        entry = self.model_entries.get(label)
+        if entry is None:
+            return None
+        key = (label, self.inventory_scan_seq, entry)
+        if key in self.preview_photo_cache:
+            return self.preview_photo_cache[key]
+        listing = self._listing_for_label(label)
+        stock = next((item for item in self.vehicle_listings
+                      if not item.is_mod and item.vehicle_id == entry[1]), None)
+        # 2026-11-07: ZIP decompression and PIL decoding run independently of
+        # hover polling. Only creating the small Tk image stays on Tk.
+        submit(self, "model_preview_done", key, self._model_preview_worker,
+               listing, entry, stock, thumbnail=True)
+        return None
 
-                image = Image.open(io.BytesIO(blob))
-                image.thumbnail(PREVIEW_THUMB_SIZE)
-                photo = ImageTk.PhotoImage(image.convert("RGB"))
-            except Exception:
-                photo = None
-        self.preview_photo_cache[label] = photo
-        return photo
+    @staticmethod
+    def _model_preview_worker(check, listing, entry, stock):
+        from PIL import Image
+
+        blob = (vehicle_inventory.read_preview_image_bytes(listing) if listing is not None
+                else vehicle_inventory.read_preview_bytes_for_vehicle(*entry))
+        check()
+        if blob is None and stock is not None:
+            blob = vehicle_inventory.read_preview_image_bytes(stock)
+        if blob is None:
+            return None
+        with Image.open(io.BytesIO(blob)) as image:
+            image.thumbnail(PREVIEW_THUMB_SIZE)
+            return image.convert("RGB")
+
+    def _handle_model_preview_done(self, payload):
+        from .workflow_tasks import current
+
+        request, future = payload
+        if not current(self, "model_preview_done", request):
+            return
+        label, scan, entry = request.key
+        if scan != self.inventory_scan_seq or self.model_entries.get(label) != entry:
+            return
+        try:
+            image = future.result()
+            from PIL import ImageTk
+
+            photo = ImageTk.PhotoImage(image) if image is not None else None
+        except Exception:
+            photo = None
+        self.preview_photo_cache[request.key] = photo
+        if label == (self.model_preview_hover or self.vehicle_var.get()):
+            self.model_preview_label.configure(image=photo or "", text="" if photo else "no\npreview")
+            self.model_preview_photo = photo
 
     # ----- highlight-before-commit hover ----------------------------------
 

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from beamxp import prop_origin_repair
-
 from .shared import *
 
 
@@ -48,7 +46,7 @@ class PartEditingMixin:
             disabled_message = "Replace Source needs another part that fits this slot"
             if not self._replace_source_candidate_ids(object_id, item):
                 disabled.add(replace_label)
-            if (object_id in prop_origin_repair.automatic_repairs(core, self.context)
+            if (object_id in self._automatic_repairs_for_ui()
                     or self._get_part_setting(object_id, "propOriginRepair", False)):
                 disabled.update({mode_label(core.MODE_MIRROR_STRUCTURAL), replace_label})
                 disabled_message = "Swap Mesh and Replace Source are unavailable for this mesh"
@@ -80,10 +78,8 @@ class PartEditingMixin:
                     return "break"
                 current = self._swap_source_label(object_id)
                 label_universe = [object_id, *candidates]
-                value_by_label = {
-                    self._part_option_label(candidate, label_universe): candidate
-                    for candidate in candidates
-                }
+                labels = self._part_option_label_map(label_universe)
+                value_by_label = {labels[candidate]: candidate for candidate in candidates}
                 label_by_value = {value: label for label, value in value_by_label.items()}
                 self._edit_tree_combo(
                     self.part_tree,
@@ -413,8 +409,8 @@ class PartEditingMixin:
         entry.bind("<Escape>", cancel)
 
     def _get_variant_setting(self, config_name: str, key: str, default: object) -> object:
-        variants = self.conversion.setdefault("variants", {})
-        settings = variants.setdefault(config_name, {})
+        variants = self.conversion.get("variants", {})
+        settings = variants.get(config_name, {}) if isinstance(variants, dict) else {}
         if not isinstance(settings, dict):
             return default
         return settings.get(key, default)
@@ -430,8 +426,9 @@ class PartEditingMixin:
 
     def _get_part_setting(self, object_id: str, key: str, default: object) -> object:
         object_id = self._part_row_mesh_id(object_id)
-        parts = self.conversion.setdefault("parts", {})
-        settings = parts.setdefault(object_id, {})
+        # 2026-11-08: A preview read must not change scene/preparation keys.
+        parts = self.conversion.get("parts", {})
+        settings = parts.get(object_id, {}) if isinstance(parts, dict) else {}
         if not isinstance(settings, dict):
             return default
         return settings.get(key, default)
@@ -440,21 +437,34 @@ class PartEditingMixin:
         parts = self.conversion.get("parts", {})
         if not isinstance(parts, dict):
             return
-        for object_id in object_ids:
-            mesh_id = self._part_row_mesh_id(object_id)
-            row_ids = [
-                row_id
-                for row_id in self.part_tree.get_children()
-                if row_id == object_id or self._part_row_mesh_id(row_id) == mesh_id
-            ]
-            if not row_ids:
-                continue
+        rows = self._part_cell_rows(object_ids)
+        if self._defer_part_cell_rows(rows):
+            return
+        for row_id, mesh_id in rows:
             settings = parts.get(mesh_id)
             if not isinstance(settings, dict):
                 settings = {}
-            for row_id in row_ids:
-                self.part_tree.set(row_id, "visible", yn_label(settings.get("viewerVisible", True)))
-                self.part_tree.set(row_id, "solo", yn_label(settings.get("viewerSolo")))
+            self.part_tree.set(row_id, "visible", yn_label(settings.get("viewerVisible", True)))
+            self.part_tree.set(row_id, "solo", yn_label(settings.get("viewerSolo")))
+
+    def _part_cell_rows(self, object_ids):
+        mesh_ids = {self._part_row_mesh_id(object_id) for object_id in object_ids}
+        return [(row_id, mesh_id) for row_id in self.part_tree.get_children()
+                if (mesh_id := self._part_row_mesh_id(row_id)) in mesh_ids]
+
+    def _defer_part_cell_rows(self, rows):
+        writer = getattr(self, "_part_rows_writer", None)
+        if writer is None:
+            return False
+        writer.invalidate(row_id for row_id, _ in rows)
+        if writer.pending or len(rows) > writer.batch:
+            snapshot = self._current_part_table_snapshot()
+            if snapshot is not None:
+                # 2026-11-07: Replace pending values before they can overwrite a
+                # later visibility/texture edit; large selections also yield.
+                self._apply_part_table_snapshot(snapshot, refresh_related=False)
+                return True
+        return False
 
     @staticmethod
     def _texture_correction_display(
@@ -490,23 +500,17 @@ class PartEditingMixin:
         parts = self.conversion.get("parts", {})
         if not isinstance(parts, dict):
             return
-        for object_id in object_ids:
-            mesh_id = self._part_row_mesh_id(object_id)
-            row_ids = [
-                row_id
-                for row_id in self.part_tree.get_children()
-                if row_id == object_id or self._part_row_mesh_id(row_id) == mesh_id
-            ]
+        rows = self._part_cell_rows(object_ids)
+        if self._defer_part_cell_rows(rows):
+            return
+        for row_id, mesh_id in rows:
             settings = parts.get(mesh_id)
             mode = str(settings.get("mode", core.MODE_SKIP)) if isinstance(settings, dict) else core.MODE_SKIP
-            for row_id in row_ids:
-                self.part_tree.set(
-                    row_id,
-                    "textureCorrection",
-                    self._texture_correction_display(
-                        mode, settings, self._part_child_override(row_id)
-                    ),
-                )
+            self.part_tree.set(
+                row_id,
+                "textureCorrection",
+                self._texture_correction_display(mode, settings, self._part_child_override(row_id)),
+            )
 
     def _toggle_part_bool(self, object_id: str, key: str, *, default: bool = False) -> None:
         object_id = self._part_row_mesh_id(object_id)
@@ -537,14 +541,13 @@ class PartEditingMixin:
         enabled = not bool(settings.get(core.PART_TEXTURE_CORRECTION_KEY))
         settings[core.PART_TEXTURE_CORRECTION_KEY] = enabled
         self._refresh_part_texture_correction_cells([object_id])
-        self._refresh_derived_output_summary()
         self._update_detail()
         self.status_var.set(
             f"{self._part_display_name(object_id)} texture correction {'enabled' if enabled else 'disabled'}"
         )
 
     def _prop_origin_repair_blocks_pair(self, *object_ids: str) -> bool:
-        automatic = prop_origin_repair.automatic_repairs(core, self.context)
+        automatic = self._automatic_repairs_for_ui()
         if not any(mesh in automatic or self._get_part_setting(mesh, "propOriginRepair", False) for mesh in object_ids):
             return False
         self.status_var.set("Swap Mesh and Replace Source are unavailable for this mesh")
@@ -556,10 +559,19 @@ class PartEditingMixin:
         if mode in {core.MODE_MIRROR_STRUCTURAL, core.MODE_REPLACE_SOURCE}:
             return self._prop_origin_repair_blocks_pair(object_id)
         if (not self._get_part_setting(object_id, "propOriginRepair", False)
-                and object_id not in prop_origin_repair.automatic_repairs(core, self.context)):
+                and object_id not in self._automatic_repairs_for_ui()):
             return False
         self.status_var.set(f"{mode_label(mode)} is unavailable for this mesh")
         return True
+
+    def _automatic_repairs_for_ui(self):
+        # 2026-11-07: Geometry recognition and archive stamps are prepared by
+        # the table/scene workers. Editing consumes their source-context result.
+        cached = getattr(self.context, "_prop_origin_automatic_repairs", None)
+        if cached is not None:
+            return cached[1]
+        snapshot = getattr(self, "part_table_snapshot", None)
+        return snapshot.get("automatic_repairs", {}) if isinstance(snapshot, dict) else {}
 
     def _toggle_include_children(self, object_id: str) -> None:
         object_id = self._part_row_mesh_id(object_id)
@@ -662,7 +674,8 @@ class PartEditingMixin:
             settings = self._part_settings(object_id)
             settings["viewerVisible"] = object_id in active_ids
             settings["viewerSolo"] = False
-        self._refresh_parts()
+        # 2026-11-08: Visibility changes only the mesh cells and preview.
+        self._refresh_part_viewer_cells(object_ids)
         self._refresh_viewer()
         self._update_detail()
         self.status_var.set(f"Showing {len(active_ids & set(object_ids))} active mesh(es) for the previewed trim")
@@ -670,16 +683,17 @@ class PartEditingMixin:
     def _clear_part_solo(self) -> None:
         if self.context is None:
             return
-        cleared = 0
+        cleared = []
         for object_id in self._preview_base_part_ids():
             settings = self._part_settings(object_id)
             if settings.get("viewerSolo"):
                 settings["viewerSolo"] = False
-                cleared += 1
-        self._refresh_parts()
+                cleared.append(object_id)
+        if cleared:
+            self._refresh_part_viewer_cells(cleared)
         self._refresh_viewer()
         self._update_detail()
-        self.status_var.set(f"Cleared {cleared} solo flag(s)")
+        self.status_var.set(f"Cleared {len(cleared)} solo flag(s)")
 
     def _toggle_selected_parts_visibility_shortcut(self, event: tk.Event) -> str | None:
         focus = self.focus_get()
@@ -737,7 +751,6 @@ class PartEditingMixin:
             settings = self._part_settings(mesh)
             settings[core.PART_TEXTURE_CORRECTION_KEY] = not bool(settings.get(core.PART_TEXTURE_CORRECTION_KEY))
         self._refresh_part_texture_correction_cells(targets)
-        self._refresh_derived_output_summary()
         self._update_detail()
         self.status_var.set(f"Toggled texture correction for {len(targets)} selected mesh(es)")
         return "break"
@@ -819,34 +832,11 @@ class PartEditingMixin:
     def _slot_def_for_part_row(self, row_id: str) -> core.SlotDef | None:
         if self.context is None:
             return None
-        row = getattr(self, "part_instance_rows", {}).get(row_id)
-        if not isinstance(row, dict):
-            return None
-        slot_id = str(row.get("slot_id") or "")
-        slot_path = str(row.get("slot_path") or "")
-        if not slot_id or slot_id == "main" or not slot_path:
-            return None
-        config_name = self._mesh_scene_config()
-        if config_name is None:
-            return None
-        try:
-            selected = core.selected_parts_for_config(self.context, config_name)
-        except Exception:
-            return None
-        selected_by_path = selected.get("selected_by_path", {})
-        if not isinstance(selected_by_path, dict):
-            return None
-        parent_path = "/"
-        stripped = slot_path.strip("/")
-        if "/" in stripped:
-            parent_path = "/" + stripped.rsplit("/", 1)[0] + "/"
-        parent_part = str(selected_by_path.get(parent_path) or "")
-        found = core.part_body_for_context(self.context, parent_part) if parent_part else None
-        if found is not None:
-            for slot_def in core.extract_slot_defs(found[0]):
-                if slot_def.slot_type == slot_id:
-                    return slot_def
-        return core.SlotDef(slot_id, str(row.get("part_id") or ""), allow_types=(slot_id,))
+        snapshot = self._current_part_table_snapshot()
+        if snapshot is not None:
+            return snapshot.get("replacement_slots", {}).get(row_id)
+        self._schedule_part_table_snapshot()
+        return None
 
     def _replace_source_candidate_ids(self, object_id: str, row_id: str | None = None) -> list[str]:
         if self.context is None:
@@ -859,29 +849,12 @@ class PartEditingMixin:
             ),
             "",
         )
-        slot_def = self._slot_def_for_part_row(row_id)
-        row = getattr(self, "part_instance_rows", {}).get(row_id, {})
-        current_part = str(row.get("part_id") or "")
-        if slot_def is None:
+        snapshot = self._current_part_table_snapshot()
+        if snapshot is None:
+            self._schedule_part_table_snapshot()
             return []
-        candidate_meshes: set[str] = set()
-        seen: set[str] = set()
-        for candidate_part, (candidate_body, _filename) in self.context.part_body_index.items():
-            if candidate_part == current_part:
-                continue
-            if not core.part_fits_slot(
-                core.transform_helpers.extract_part_slot_types(candidate_body),
-                slot_def,
-            ):
-                continue
-            for mesh_id in core.transform_helpers.extract_part_mesh_names(candidate_body):
-                if mesh_id == object_id or mesh_id in seen:
-                    continue
-                obj = self.context.objects.get(mesh_id)
-                if obj is None or not obj.dae_path:
-                    continue
-                candidate_meshes.add(mesh_id)
-                seen.add(mesh_id)
+        candidate_meshes = set(snapshot.get("replacement_candidates", {}).get(row_id, ()))
+        candidate_meshes.discard(object_id)
         candidates = self._matching_replacement_meshes(object_id, candidate_meshes)
         candidates.sort(key=lambda item: self._part_display_name(item).lower())
         return candidates
@@ -1123,7 +1096,7 @@ class PartEditingMixin:
         settings["mode"] = mode
         settings["mirrorSource"] = None
         settings["includeChildren"] = False
-        self._refresh_parts()
+        self._refresh_part_transform_cells([object_id])
         self._update_detail()
 
     def _set_part_offset(self, object_id: str, value: str, axis: str = "X") -> None:
