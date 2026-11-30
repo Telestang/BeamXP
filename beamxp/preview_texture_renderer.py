@@ -10,6 +10,7 @@ from threading import Event
 import numpy as np
 
 from beamxp.core.texture_cache import decoded_texture_cache
+from beamxp.preview_display_uv import display_reflections
 from beamxp.preview_layers import bind_layers, gpu_keys
 from beamxp.preview_materials import enabled, normalise
 from beamxp.preview_texture_budget import (
@@ -66,11 +67,13 @@ class TextureRenderer:
         self._batch_meshes = []
         self._pending_uploads = {}
         self._draw_plan_signatures = {}
+        self._display_uv_geometry = {}
         self.pending_meshes = frozenset()
         self.pending_count = self.draw_count = 0
 
     def clear_scene(self):
         self.cancel_uploads()
+        self._display_uv_geometry.clear()
         for resource in (*self.vaos, *self.pick_vaos, self.ibo):
             if resource is not None:
                 resource.release()
@@ -95,6 +98,7 @@ class TextureRenderer:
 
     def create_scene(self, scene, converted, stock):
         self.scene = scene
+        self._display_uv_geometry.clear()
         self.ibo = self.ctx.buffer(reserve=4)
         self.vaos = tuple(self.ctx.vertex_array(self.owner.prog, layout, index_buffer=self.ibo) for layout in (converted, stock))
         self.rebuild()
@@ -105,8 +109,14 @@ class TextureRenderer:
         # for material batches containing a mesh that actually moved.
         previous = self.scene
         self.scene = scene
+        for key in list(self._display_uv_geometry):
+            if key[0].mesh in changed_meshes:
+                del self._display_uv_geometry[key]
         if previous.surfaces == scene.surfaces and self._bound_scene is previous:
             self._bound_scene = scene
+            if any(s.mesh in changed_meshes and (m.get("layers") or {}).get("display_slots") for s, m in self.matches):
+                self.rebuild()
+                return
             for index, (points, meshes) in enumerate(zip(self._batch_points, self._batch_meshes)):
                 if meshes & changed_meshes:
                     centers = tuple(vertices[points].mean(axis=0) for vertices in (scene.verts_converted, scene.verts_stock))
@@ -301,6 +311,7 @@ class TextureRenderer:
                     pending[t0:t1] = True
         covered = np.zeros_like(visible)
         groups, plans_by_group, meshes_by_group = {}, {}, {}
+        reflections = display_reflections(scene, self.matches, self._display_uv_geometry)
         for surface, material in self.matches:
             keys = (material["key"], material.get("stock_key", material["key"]))
             if any(key not in self.resident for stock in (False, True) for key in gpu_keys(material, stock)):
@@ -317,7 +328,10 @@ class TextureRenderer:
             plate_surfaces = (None, None)
             if surface.first in scene.plate_winding:
                 plate_surfaces = tuple(surface.first if cull else None for cull in _plate_culling(material))
-            identity = (keys, material["cutoff"], material["translucent"], signature, plate_surfaces)
+            reflection = reflections.get(surface)
+            identity = (keys, material["cutoff"], material["translucent"], signature, plate_surfaces, reflection)
+            if reflection:
+                plans = ({**plans[0], "display_reflection": reflection}, plans[1])
             plans_by_group[identity] = plans
             groups.setdefault(identity, []).append(indices)
             meshes_by_group.setdefault(identity, set()).add(surface.mesh)
@@ -332,7 +346,7 @@ class TextureRenderer:
         self.batches = []
         self._batch_points, self._batch_meshes = [], []
         for identity, indices in groups.items():
-            key, cutoff, translucent, _signature, plate_surfaces = identity
+            key, cutoff, translucent, _signature, plate_surfaces, _reflection = identity
             triangles = scene.triangles[np.concatenate(indices)]
             points = triangles.reshape(-1)
             centers = tuple(vertices[points].mean(axis=0) for vertices in (scene.verts_converted, scene.verts_stock))

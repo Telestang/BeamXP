@@ -41,7 +41,19 @@ def appearance_inputs(context, config_name, selected, source_selected, pc, conve
     config = info(context.variants[config_name].info_path)
     result = {"model": model, "config": config, "pc": {key: pc[key] for key in ("paints", "colors") if key in pc},
               "skins": skins(selected), "stock_skins": skins(source_selected)}
+    from beamxp.preview_displays import selected_displays
     from beamxp.preview_vehicle_state import selected_custom_values, selected_glow_maps
+    result["displays"] = selected_displays(context, selected)
+    result["stock_displays"] = (result["displays"] if selected == source_selected
+                               else selected_displays(context, source_selected))
+    if result["displays"] or result["stock_displays"]:
+        from beamxp.core.constants import default_beamng_vehicles_dir
+        from beamxp.preview_display_browser import DISPLAY_VERSION, browser_path
+
+        game = default_beamng_vehicles_dir()
+        files = [browser_path(), game.parents[1] / "Bin64" / "BeamNG.drive.x64.exe" if game else None]
+        result["display_environment"] = [DISPLAY_VERSION, [(str(path), path.stat().st_mtime_ns)
+                                         for path in files if path and path.is_file()]]
     result["glow_maps"] = selected_glow_maps(context, selected)
     result["stock_glow_maps"] = selected_glow_maps(context, source_selected)
     result["custom_electrics"] = selected_custom_values(context, selected)
@@ -146,7 +158,7 @@ def resolve_appearance(inputs, archives, check=lambda: None):
     # then colors.lua/paints.lua applies explicit saved-PC paints last.
     defaults_rgb = defaults(config, defaults(model, colour([1., 1., 1., 1.]))[0])
 
-    def view(skins, glow_maps, custom_values):
+    def view(skins, glow_maps, custom_values, displays):
         colors = list(defaults_rgb)
         suffixes = {}
         for skin in skins:
@@ -169,8 +181,13 @@ def resolve_appearance(inputs, archives, check=lambda: None):
             result["state_values"] = {state: resolved_state_values(state, custom_values) for state in RENDER_STATES[1:]}
         if "plates" in inputs:
             result["plates"] = inputs["plates"]
+        if displays:
+            result["displays"] = displays
+            result["display_environment"] = inputs.get("display_environment")
         return result
 
-    return {"converted": view(inputs.get("skins", ()), inputs.get("glow_maps"), inputs.get("custom_electrics", [])),
+    return {"converted": view(inputs.get("skins", ()), inputs.get("glow_maps"), inputs.get("custom_electrics", []),
+                              inputs.get("displays")),
             "stock": view(inputs.get("stock_skins", inputs.get("skins", ())), inputs.get("stock_glow_maps", inputs.get("glow_maps")),
-                          inputs.get("stock_custom_electrics", inputs.get("custom_electrics", [])))}
+                          inputs.get("stock_custom_electrics", inputs.get("custom_electrics", [])),
+                          inputs.get("stock_displays", inputs.get("displays")))}

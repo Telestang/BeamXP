@@ -54,6 +54,7 @@ def test_non_comparable_opacity_does_not_discard_ordinary_marks(masked_material,
         material['activeLayers'] = 2
     assert visibility.visible_region_indices(archive, candidates, 'colour.png', [(0, 0, 8, 8)],
                                              [None], (16, 16), rhd.DEFAULT_RHD_CONFIG) == [0]
+    assert visibility.decal_opacity_member(archive, ('main.materials.json', 'decal')) is None
 
 
 def test_opacity_resolution_is_matched_before_checking_ink(masked_material):
@@ -70,3 +71,22 @@ def test_unreadable_visibility_is_not_silently_treated_as_no_glyphs(masked_mater
     with pytest.raises(FileNotFoundError):
         visibility.visible_region_indices(archive, candidates, 'colour.png', [(0, 0, 8, 8)],
                                           [None], (16, 16), rhd.DEFAULT_RHD_CONFIG)
+
+
+def test_independent_marks_respect_final_rigid_faces_islands_and_donation_routes():
+    boxes = tuple((x, 4, 4, 4) for x in (2, 8, 14, 20))
+    marks = rhd.SharedLayerRegionEvidence(
+        (32, 16), boxes, (None,) * 4, (np.ones((4, 4), bool),) * 4,
+        target_stage_keys=('baseColorMap',), independent_opacity=True)
+    ledger = rhd.SharedLayerRegionLedger({'opacity': marks})
+    mirror = np.ones((16, 32), bool)
+    rigid = np.zeros_like(mirror)
+    rigid[4, 8] = True
+    masks = rhd.DomainMasks(mirror & ~rigid, rigid, 0, 0, 0, 1)
+    flipped = np.zeros_like(mirror)
+    flipped[7, 17] = True
+    def donated(stage):
+        return [box for box, _, _ in visibility.independent_marks(
+            ledger, 'other', (stage,), masks, flipped, [boxes[0]], rhd.DEFAULT_RHD_CONFIG)]
+    assert donated('baseColorMap') == [boxes[-1]]
+    assert donated('normalMap') == []

@@ -6,6 +6,68 @@ import numpy as np
 from PIL import Image
 
 
+def decal_opacity_member(archive, layer_scope):
+    """2026-11-30: A single aligned visibility mask can carry independent lettering."""
+    from beamxp.preview_map_specs import MAP_SPECS, stages
+    from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+
+    material = next((r.source_material for r in getattr(archive, 'materials', ())
+                     if (r.materials_member, r.key) == layer_scope), {})
+    if not _uses_visibility(material):
+        return None
+    try:
+        layers = stages(material)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if len(layers) != 1:
+        return None
+    stage = layers[0]
+    opacity = stage.get('opacityMap')
+    # 2026-11-30: defaultMat.hlsl/processLayers samples opacityMap.x and blends
+    # successive layers. Ardente's upholstery maps select layers of paint.
+    # A single mask can describe the decal only when its recipients share UV0.
+    if not isinstance(opacity, str) or not opacity.strip() or opacity.lstrip().startswith('@'):
+        return None
+    if str(stage.get('animFlags') or 0) not in {'0', '0.0'}:
+        return None
+    for names, uv, _ in MAP_SPECS:
+        if any(stage.get(name) for name in names) and (
+                str(stage.get(uv) or 0) not in {'0', '0.0'} or 'detail' in names[0].lower()):
+            return None
+    return rhd.resolve_archive_texture_member(archive, opacity, layer_scope[0])
+
+
+def _uses_visibility(material):
+    translucent = str(material.get('translucent', False)).lower() in {'true', '1'}
+    alpha_test = str(material.get('alphaTest', False)).lower() in {'true', '1'}
+    return alpha_test or (translucent and material.get('translucentBlendOp') != 'None')
+
+
+def independent_marks(ledger, member, stage_keys, masks, flipped_islands, ordinary_boxes, config):
+    """2026-11-30: Recheck decal ownership at the final layer's scale after mesh surgery."""
+    from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+    from mesh_segmentation_transform.surgery_glyphs import evidence_detection
+
+    for source, evidence in ledger.layers.items():
+        if not evidence.independent_opacity or not evidence.regions:
+            continue
+        if (source != member.lower() and evidence.target_stage_keys is not None
+                and not set(stage_keys).intersection(evidence.target_stage_keys)):
+            continue
+        scoped = evidence_detection(evidence, masks.mirror, config)
+        boxes, rotations, inks = scoped.regions, scoped.rotations, scoped.masks
+        if evidence.size != masks.mirror.shape[::-1]:
+            boxes, rotations, _, inks = rhd.deduplicate_region_detections(
+                boxes, rotations, inks, preserve_disjoint_marks=True)
+        for box, rotation, ink in zip(boxes, rotations, inks):
+            x, y, w, h = box
+            window = np.s_[y:y + h, x:x + w]
+            if flipped_islands[window].any() or masks.rigid[window].any():
+                continue
+            if not any(rhd._rectangles_overlap(box, other) for other in ordinary_boxes):
+                yield box, rotation, ink
+
+
 def visibility_sources(archive, candidates, texture_member):
     """2026-11-22: Only compare directly aligned, single-layer opacity maps."""
     from beamxp.preview_map_specs import MAP_SPECS, stages
@@ -21,9 +83,7 @@ def visibility_sources(archive, candidates, texture_member):
             continue
         checked.add(key)
         material = records.get(key[:2], {})
-        translucent = str(material.get('translucent', False)).lower() in {'true', '1'}
-        alpha_test = str(material.get('alphaTest', False)).lower() in {'true', '1'}
-        if not alpha_test and (not translucent or material.get('translucentBlendOp') == 'None'):
+        if not _uses_visibility(material):
             return ()
         layers = stages(material)
         if len(layers) != 1:

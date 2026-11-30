@@ -1,6 +1,7 @@
 """2026-10-28: Real GL lighting maps, normal packing, layering and state reuse."""
 
 import struct
+from copy import copy
 
 import numpy as np
 import pytest
@@ -36,6 +37,31 @@ def draw(renderer, materials, stock=True):
     renderer.textures.rebuild()
     assert renderer.textures.fallback_count == 0
     return np.asarray(renderer.render(200, 200, **CAMERA, show_stock=stock, show_textures=True)).astype(float)
+
+
+def test_display_reads_the_same_way_on_both_layouts(textured_renderer):
+    renderer, _ = textured_renderer
+    scene = renderer.textures.scene
+    scene.normals_stock = scene.normals_converted = np.tile(np.array([0., -1., 0.], np.float32), (4, 1))
+    scene.uvs1 = scene.uvs.copy()
+    renderer.upload_scene(scene)
+    pixels = np.zeros((16, 32, 4), np.uint8)
+    pixels[:, :16, 0] = pixels[:, 16:, 1] = pixels[:, :, 3] = 255
+    descriptor = material({"baseColorFactor": [0, 0, 0, 1], "emissiveMap": "@display",
+                           "emissiveFactor": [1, 1, 1]}, {"@display": pixels})
+    source = draw(renderer, [descriptor])
+    reversed_view = draw(renderer, [descriptor], stock=False)
+    assert abs(source[100, 70, 0] - reversed_view[100, 70, 0]) > 100
+    descriptor["recipe"]["maps"]["@display"]["display"] = True
+    descriptor["layers"] = descriptor["stock_layers"] = layer_plan(descriptor["recipe"])
+    fixed = draw(renderer, [descriptor], stock=False)
+    np.testing.assert_allclose(fixed[100, [70, 130], :3], source[100, [70, 130], :3], atol=4)
+
+    relocated = copy(scene)
+    relocated.verts_converted = scene.verts_stock.copy()
+    assert renderer._update_scene_buffers(relocated)
+    moved = draw(renderer, [descriptor], stock=False)
+    np.testing.assert_allclose(moved[100, [70, 130], :3], source[100, [70, 130], :3], atol=4)
 
 
 def test_pbr_spare_stages_do_not_cover_the_textured_engine(textured_renderer):

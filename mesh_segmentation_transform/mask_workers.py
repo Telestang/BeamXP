@@ -82,7 +82,8 @@ def source_masks(requests, loaded, config, sweeps, progress, check=None):
 
 
 def measure_domains(jobs, member, size, loaded, config, sweep_cache, memo,
-                    compatibility_cache, force_mirrored_part_keys, log, fallback_parts=frozenset()):
+                    compatibility_cache, force_mirrored_part_keys, log, fallback_parts=frozenset(),
+                    decal_parts=frozenset()):
     """2026-11-12: Measure each mesh/material before greedy sharing.
 
     Pooling unrelated uses first lets a rigid surface erase another mesh's
@@ -115,8 +116,8 @@ def measure_domains(jobs, member, size, loaded, config, sweep_cache, memo,
     # even when their UVs could otherwise share a correction safely.
     policies = {}
     for job, masks in measured:
-        fallback = (job.material, (job.materials_member, job.material_key), job.part.key) in fallback_parts
-        policies.setdefault(fallback, []).append((job, masks))
+        key = (job.material, (job.materials_member, job.material_key), job.part.key)
+        policies.setdefault((key in fallback_parts, key in decal_parts), []).append((job, masks))
     groups = [group for policy in policies.values()
               for group in rhd.group_shareable_jobs(policy, compatibility_cache)]
     for group in groups:
@@ -176,7 +177,8 @@ def prepare_domains(bindings, archive, loaded, config, sweeps, forced, progress,
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
 
     memo, compatibility = MaskMemo(), {}
-    fallback_parts = {key[1:] for key in (evidence or {}) if len(key) == 4}
+    fallback_parts = {key[1:] for key, value in (evidence or {}).items() if len(key) == 4 and value.opacity_fallback}
+    decal_parts = {key[1:] for key, value in (evidence or {}).items() if len(key) == 4 and value.independent_opacity}
     inputs = []
     for member, entries in bindings.items():
         jobs, size, error = [], None, None
@@ -201,7 +203,7 @@ def prepare_domains(bindings, archive, loaded, config, sweeps, forced, progress,
         if error is None and jobs:
             try:
                 merged, skips = measure_domains(jobs, member, size, loaded, config,
-                                                sweeps, memo, compatibility, forced, lines.append, fallback_parts)
+                                                sweeps, memo, compatibility, forced, lines.append, fallback_parts, decal_parts)
             except Exception as exc:
                 error = exc
         with lock:

@@ -6309,6 +6309,9 @@ class SharedLayerRegionEvidence:
     # 2026-10-26: Keep transient evidence failures eligible for a fresh attempt
     # on the next build, even when the current correction can continue.
     cacheable: bool = True
+    # 2026-11-30: Independent decal marks retain their own stencil on every
+    # recipient. They cannot authorise a whole-island flip over existing paint.
+    independent_opacity: bool = False
 
     def __setstate__(self, state) -> None:
         # 2026-10-26: Older worker/capture pickles predate optional evidence
@@ -6408,7 +6411,7 @@ class SharedLayerRegionLedger:
         )
 
         for source_member, evidence in self.layers.items():
-            if source_member == member_key or not evidence.regions:
+            if source_member == member_key or not evidence.regions or evidence.independent_opacity:
                 continue
             if evidence.target_stage_keys is not None and not set(stage_keys).intersection(
                 evidence.target_stage_keys
@@ -8127,6 +8130,16 @@ def _ordinary_layer_evidence_for_opacity_fallback(
         max(size[0] for size in sizes.values()), max(size[1] for size in sizes.values())
     )
     ledger = SharedLayerRegionLedger()
+    layer_scopes = {(binding.dae_material, binding.materials_member, binding.material_key)
+                    for _, binding in candidates}
+    decal_member = None
+    if len(layer_scopes) == 1:
+        from mesh_segmentation_transform.glyph_visibility import decal_opacity_member
+
+        material, materials_member, material_key = next(iter(layer_scopes))
+        layer_scope = (materials_member, material_key)
+        decal_member = decal_opacity_member(archive, layer_scope)
+    decal_masks = None
     for member, bindings in sources.items():
         size = sizes[member]
         scoped_masks = masks
@@ -8139,6 +8152,8 @@ def _ordinary_layer_evidence_for_opacity_fallback(
                 mirrored_xyz=masks.mirrored_xyz,
                 island_triangle_groups=masks.island_triangle_groups,
             )
+        if member == decal_member:
+            decal_masks = scoped_masks
         build_rhd_texture(
             archive, loaded, member, output_directory, config, mser_config, relief_mser_config,
             part_scope=list({part.key: part for part, _ in bindings}.values()),
@@ -8150,6 +8165,18 @@ def _ordinary_layer_evidence_for_opacity_fallback(
             shared_layer_regions=ledger, detect_only=True, require_glyph_detection=True,
             opacity_fallback=False, log=log,
         )
+    if (decal_masks is not None and ledger.layers[decal_member.lower()].opacity_sources == (decal_member,)
+            and any(e.regions for e in ledger.layers.values()) and all(e.cacheable for e in ledger.layers.values())):
+        from mesh_segmentation_transform.surgery_glyphs import (
+            independent_opacity_evidence,
+        )
+
+        context = {"archive": archive, "loaded": loaded, "config": config, "session": detection_session,
+                   "mser_config": mser_config, "relief_mser_config": relief_mser_config}
+        parts = list({p.key: p for p, _ in sources[decal_member]}.values())
+        marks = independent_opacity_evidence(context, output_directory, decal_member, parts, material,
+                                            layer_scope, decal_masks, ledger.layers.values())
+        ledger.record_evidence(decal_member, marks)
     return ledger
 
 
@@ -8245,6 +8272,8 @@ def build_rhd_texture(
     pixel_sink=None,
     log=print,
     progress: ProgressCallback | None = None,
+    *,
+    decal_visibility: bool = False,
 ) -> RhdTextureResult | None:
     """Run the whole correction and write the PNG and DDS outputs.
 
@@ -8278,6 +8307,8 @@ def build_rhd_texture(
     first. Group prepasses pass False for their ordinary checks, then True only
     when every check succeeded and none accepted a glyph. Prepared evidence
     retains that decision through later domain changes and worker hand-offs.
+    2026-11-30: A directly aligned decal can also contribute independent
+    opacity marks. Their detector reads the shader's red visibility channel.
     """
     started = time.perf_counter()
     phase_timings: list[dict[str, object]] = []
@@ -8496,6 +8527,8 @@ def build_rhd_texture(
     if prepared_evidence is not None:
         opacity_fallback = prepared_evidence.opacity_fallback
         opacity_sources = prepared_evidence.opacity_sources
+        if prepared_evidence.independent_opacity and shared_layer_regions is None:
+            shared_layer_regions = SharedLayerRegionLedger()
 
     # 2026-09-02: one topology pass per texture job, shared by every layer --
     # they are all maps of the same material on the same charts, so the seams
@@ -8974,7 +9007,7 @@ def build_rhd_texture(
                 direct_normal_edge_data.edge_response,
             )
         return detect_layer_regions(
-            rgba_detection_bgr(rgba),
+            np.repeat(rgb[:, :, :1], 3, axis=2) if decal_visibility else rgba_detection_bgr(rgba),
             mirror_mask,
             domain_mask,
             layer_detection_config,
@@ -9380,6 +9413,10 @@ def build_rhd_texture(
                 detect_only=True,
             )
             return None
+        if evidence.independent_opacity and full_domain_region is None:
+            # 2026-11-30: Plan the ordinary geometry and stencils first. The
+            # decal's disjoint marks are considered below on surviving faces.
+            mirrored_regions, mirrored_rotations, mirrored_masks = [], [], []
         (
             mirrored_regions,
             mirrored_rotations,
@@ -9433,6 +9470,17 @@ def build_rhd_texture(
             )
             flips = chart_preserving_flips(flips, masks, config, flipped_islands)
     label_image = components[1] if flips else None
+    independent_regions = set()
+    if shared_layer_regions is not None and full_domain_region is None:
+        from mesh_segmentation_transform.glyph_visibility import independent_marks
+
+        for box, rotation, ink in independent_marks(
+                shared_layer_regions, texture_member, layer_stage_keys, masks,
+                flipped_islands, tuple(mirrored_regions), config):
+            independent_regions.add(box)
+            mirrored_regions.append(box)
+            mirrored_rotations.append(rotation)
+            mirrored_masks.append(ink)
     # The plan is recorded as it is applied, so every other map of the material
     # can be turned over by exactly the same steps in exactly the same order.
     steps: list[FlipStep] = []
@@ -9474,7 +9522,8 @@ def build_rhd_texture(
         if x1 <= x0 or y1 <= y0:
             continue
         already_flipped = flipped_islands[y0:y1, x0:x1]
-        if authoritative_mask_regions and region_mask is not None:
+        opacity_region = authoritative_mask_regions or (x, y, w, h) in independent_regions
+        if opacity_region and region_mask is not None:
             # 2026-10-22: padding can straddle another chart. Measure the
             # authored mark so an island correction cannot be followed by a
             # second flip merely because its empty rectangle is mostly outside.
@@ -9500,7 +9549,7 @@ def build_rhd_texture(
         # 2,397 painted texels lacked a partner.  A detector that reports its
         # texels answers that question directly.
         writable = domain_mask
-        if region_mask is not None:
+        if region_mask is not None and not opacity_region:
             if region_texels is None:
                 region_texels = np.zeros(mirror_mask.shape, dtype=bool)
             if paint_region_mask(region_texels, (x, y, w, h), region_mask):
@@ -9547,7 +9596,7 @@ def build_rhd_texture(
                     f"atlas, only {partner_share:.0%} of it has a partner; "
                     f"flipping the region box on {axis} instead")
                 rotation, rotated_axis = None, None
-        if config.enable_skewed_region_filter and not authoritative_mask_regions:
+        if config.enable_skewed_region_filter and not opacity_region:
             if cached_skew_frames is None:
                 with timed("skew frames"):
                     cached_skew_frames = domain_skew_frames(masks, (width, height))
@@ -9572,7 +9621,7 @@ def build_rhd_texture(
         # and keep their original content.  Measured on both axes so the
         # report says whether the other one would have fared better; the
         # surface still decides which is applied.
-        if authoritative_mask_regions:
+        if opacity_region:
             # 2026-10-22: preserve the complete opacity component, including
             # faint bleed beyond the UV footprint. Its support and reflected
             # destination constrain the write; empty padding does not grant
@@ -9591,7 +9640,7 @@ def build_rhd_texture(
                 )
             stencil = STENCIL_MIRROR
         if (
-            not authoritative_mask_regions
+            not opacity_region
             and exchangeable < config.min_region_exchangeable
         ):
             other = "vertical" if axis == "horizontal" else "horizontal"
@@ -9926,6 +9975,7 @@ def build_rhd_texture(
         "detection": detection_reports,
         "detection_enabled": detect,
         "opacity_fallback_used": authoritative_mask_regions,
+        "independent_opacity_marks": len(independent_regions),
         "detection_authority": (
             "policy_excluded"
             if not detect
@@ -10972,7 +11022,7 @@ def _record_texture_task_layer_evidence(
             )
             scoped = (
                 replace(evidence, size=(width, height), regions=(full_domain,),
-                        rotations=(None,), masks=(None,))
+                        rotations=(None,), masks=(None,), independent_opacity=False)
                 if full_domain is not None
                 else evidence_for_domain(evidence, task.masks.mirror, context["config"])
             )

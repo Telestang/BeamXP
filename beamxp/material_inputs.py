@@ -1,7 +1,8 @@
 """2026-11-12: Reuse immutable map inputs within one material preparation."""
 
+import json
 import weakref
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
 from threading import Lock
 
 import numpy as np
@@ -51,6 +52,23 @@ class MaterialInputs:
 
         path = assets.extract_archive_member(self.archive, member)
         return path, normal_encoding(path)
+
+    def display(self, spec, check):
+        from beamxp.preview_display_browser import display_pixels
+
+        def load():
+            try:
+                return display_pixels(spec, self.archive, self.cache, check), None, False
+            except CancelledError:
+                raise
+            except (FileNotFoundError, ValueError) as exc:
+                return None, str(exc), False
+            except Exception as exc:
+                # 2026-11-30: A browser startup or transport failure is transient.
+                # Report an error so the source-material cache retries this frame.
+                return None, str(exc), True
+
+        return self._once(('display', json.dumps(spec, sort_keys=True)), load)
 
     def get(self, member, override):
         identity = ("pixels", override.key) if isinstance(override, PixelReference) else ("path", str(override))

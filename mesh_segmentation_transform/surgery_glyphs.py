@@ -44,7 +44,12 @@ def evidence_for_scope(evidence, member, material, layer_scope, parts):
 
     ledger = rhd.SharedLayerRegionLedger()
     for index, value in enumerate(values.values()):
-        ledger.record_evidence(str(index), replace(value, target_stage_keys=None))
+        # 2026-11-30: Compatible meshes share a policy. Union their local ink
+        # here before the ledger distinguishes ordinary and decal donors.
+        ledger.record_evidence(str(index), replace(
+            value, target_stage_keys=None, independent_opacity=False,
+            opacity_fallback=value.opacity_fallback or value.independent_opacity,
+        ))
     regions, rotations, _sources, _added, masks = ledger.combined(
         '0', first.size, list(first.regions), list(first.rotations), list(first.masks),
     )
@@ -52,20 +57,52 @@ def evidence_for_scope(evidence, member, material, layer_scope, parts):
                    cacheable=all(value.cacheable for value in values.values()))
 
 
-def _empty_part_fallback(tasks, ledger, context, output_directory):
-    """2026-11-18: An unrelated atlas user cannot suppress a mesh's fallback."""
+def independent_opacity_evidence(context, output, member, parts, material, layer_scope, masks, ordinary):
+    """2026-11-30: Reserve ordinary correction rectangles before accepting decal ink."""
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+
+    ledger = rhd.SharedLayerRegionLedger()
+    rhd.build_rhd_texture(
+        context["archive"], context["loaded"], member, output, context["config"],
+        context["mser_config"], context["relief_mser_config"], part_scope=parts,
+        material_scope=(material,), material_layer_scope=(layer_scope,), masks=masks,
+        detection_session=context["session"], shared_layer_regions=ledger,
+        detect_only=True, require_glyph_detection=True, opacity_fallback=True,
+        decal_visibility=True, log=lambda _line: None,
+    )
+    marks = ledger.layers[member.lower()]
+    reserved = {rhd._scale_detection_box(box, layer.size, marks.size)
+                for layer in ordinary for box in layer.regions}
+    keep = [i for i, (box, ink) in enumerate(zip(marks.regions, marks.masks))
+            if ink is not None and ink.any() and not any(
+                rhd._rectangles_overlap(box, other) for other in reserved)]
+    return replace(marks, regions=tuple(marks.regions[i] for i in keep),
+                   rotations=tuple(marks.rotations[i] for i in keep),
+                   masks=tuple(marks.masks[i] for i in keep),
+                   opacity_fallback=False, independent_opacity=True)
+
+
+def _part_opacity_evidence(tasks, ledger, context, output_directory):
+    """2026-11-30: Resolve empty meshes and independent decal marks in their own UVs."""
+    from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+    from mesh_segmentation_transform.glyph_visibility import decal_opacity_member
 
     sources = [task for task in tasks if ledger.layers[task.member.lower()].opacity_sources]
     if not sources or any(e.opacity_fallback for e in ledger.layers.values()):
         return []
     config, loaded = context["config"], context["loaded"]
     parts = {part.key: part for task in sources for part in task.part_scope}
-    if len(parts) < 2:
+    first = sources[0]
+    member = decal_opacity_member(context["archive"], first.material_layer_scope)
+    decal = next((task for task in sources if task.member == member
+                  and ledger.layers[task.member.lower()].opacity_sources == (member,)), None)
+    if len(parts) < 2 and decal is None:
         return []
     domains = {}
 
     def masks_for(task, scope):
+        if len(task.part_scope) == 1:
+            return task.masks
         size = task.masks.mirror.shape[::-1]
         key = (tuple(p.key for p in scope), task.symbols, size)
         if key not in domains:
@@ -75,31 +112,38 @@ def _empty_part_fallback(tasks, ledger, context, output_directory):
             )
         return domains[key]
 
-    empty = []
+    results = []
     for part in parts.values():
         if check := context.get("cancel_check"):
             check()
         # 2026-11-18: Inspect every ordinary layer before allowing opacity;
         # accepted ink on this mesh retains the existing ordinary-first rule.
-        found = False
+        ordinary = []
         for task in tasks:
             if part.key not in {p.key for p in task.part_scope}:
                 continue
             evidence = ledger.layers[task.member.lower()]
-            if evidence.regions and evidence_detection(
-                evidence, masks_for(task, [part]).mirror, config,
-            ).regions:
-                found = True
-                break
-        if not found:
-            empty.append(part)
-        # 2026-11-18: Full-resolution masks are needed only while checking this
-        # mesh; retaining every atlas user's arrays would multiply peak memory.
-        domains.clear()
-    if not empty:
-        return []
-    results = []
-    for part in empty:
+            if not evidence.regions:
+                continue
+            domain = masks_for(task, [part]).mirror
+            if decal is None:
+                if evidence_detection(evidence, domain, config).regions:
+                    ordinary.append(evidence)
+                    break
+            else:
+                scoped = evidence_for_domain(evidence, domain, config)
+                if scoped.regions:
+                    ordinary.append(scoped)
+        if ordinary:
+            if decal is not None and part in decal.part_scope:
+                marks = independent_opacity_evidence(
+                    context, output_directory, member, [part], decal.material,
+                    decal.material_layer_scope, masks_for(decal, [part]), ordinary)
+                if marks.regions or not marks.cacheable:
+                    key = evidence_key(member, decal.material, decal.material_layer_scope)
+                    results.append(((*key, part.key), marks))
+            domains.clear()
+            continue
         # 2026-11-22: Combining unrelated atlas users changes the coalesced
         # charts and can discard whole label groups. Keep mesh domains intact;
         # the existing detection session reuses identical pixels/UV domains.
@@ -235,9 +279,8 @@ def _detect_group(tasks, output_directory, context, *, log=None):
             continue
         completed.append(task)
 
-    # 2026-10-22: opacity is a fallback for this material and exact part scope,
-    # never an additional donor alongside resolved ordinary glyphs. A failed
-    # ordinary check is not evidence of absence and must not enable fallback.
+    # 2026-11-30: An empty material uses the original opacity fallback. Mixed
+    # visibility decals can supplement only independent, separately owned marks.
     part_keys = {part.key for task in sources for part in task.part_scope}
     if (len(part_keys) <= 1 and len(completed) == len(sources)
             and not any(e.regions for e in ledger.layers.values())):
@@ -263,9 +306,7 @@ def _detect_group(tasks, output_directory, context, *, log=None):
     if (len(completed) == len(sources)
             and all(task.member.lower() in ledger.layers for task in completed)
             and all(e.cacheable for e in ledger.layers.values())):
-        # 2026-11-18: Preserve ordinary evidence for its owners and record a
-        # separate choice for empty meshes, never merge opacity into their marks.
-        results.extend(_empty_part_fallback(completed, ledger, context, output_directory))
+        results.extend(_part_opacity_evidence(completed, ledger, context, output_directory))
     return results
 
 

@@ -1,6 +1,7 @@
 Pillow>=10.0.0
 numpy>=1.24
 moderngl>=5.10
+websocket-client>=1.8,<2
 scipy>=1.13
 opencv-python>=4.12,<5
 ispc_texcomp>=1.0.1

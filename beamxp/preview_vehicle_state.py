@@ -111,14 +111,14 @@ def selected_glow_maps(context, selection):
 
 def state_values(state):
     # 2026-10-28: electrics.lua/updateGFX: lightsState 0/1/2 is off/low/high;
-    # ignitionLevel 2 means ignition on. The engine is stationary and stopped.
+    # ignitionLevel 2 means ignition on.
     # Sidelights is an inspection preset: parking/position-lamp requests with
     # both beam requests zero (the stock controller has no separate detent).
-    ignition = int(state != "Ignition off")
+    ignition = int(state not in ("Ignition off", "Untextured"))
     lights = 2 if state == "High beam" else int(state == "Headlights")
     side = int(state in ("Sidelights", "Headlights", "High beam"))
     return {"ignitionLevel": ignition * 2, "ignition": ignition, "electrics": ignition,
-            "engineRunning": 0, "running": 0, "rpm": 0, "wheelspeed": 0, "airspeed": 0,
+            "engineRunning": ignition, "running": ignition, "rpm": 800 * ignition, "wheelspeed": 0, "airspeed": 0,
             "lights": lights, "lights_state": lights, "lowbeam": int(lights == 1), "highbeam": int(lights == 2),
             "lowhighbeam": side, "parking": int(state == "Sidelights"), "parkinglights": side,
             "lowhighbeam_signal_L": side, "lowhighbeam_signal_R": side,

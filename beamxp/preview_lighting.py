@@ -9,6 +9,7 @@ LAYER_SHADER = """
 uniform int layer_count;
 uniform bool layer_pbr, layer_opaque, use_map_array;
 uniform float emission_scale;
+uniform vec2 display_reflection;
 uniform sampler2DArray map_array;
 uniform int map_ids[80], map_uvs[80], map_srgb[80];
 uniform vec4 paint_colors[3], paint_surface[3];
@@ -36,7 +37,11 @@ LAYER_SHADER += """
     return vec4(1);
 }
 vec2 map_uv(int layer, int channel) {
-    return map_uvs[layer * 20 + channel] > 0 ? v_uv1 : v_uv;
+    int selector = map_uvs[layer * 20 + channel];
+    bool second = (selector & 1) != 0;
+    vec2 uv = second ? v_uv1 : v_uv;
+    if (selector >= 2) uv.x = (second ? display_reflection.y : display_reflection.x) - uv.x;
+    return uv;
 }
 vec4 read_map(int layer, int channel, vec4 fallback) {
     int index = map_ids[layer * 20 + channel];

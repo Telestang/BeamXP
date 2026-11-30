@@ -133,15 +133,46 @@ class OpacityFallbackTests(unittest.TestCase):
     def correct_prepared(self):
         evidence = pickle.loads(pickle.dumps(self.prepare()))
         for task in self.tasks:
-            task.prepared_evidence = evidence[surgery.evidence_key(
-                task.member, task.material, task.material_layer_scope,
-            )]
+            task.prepared_evidence = surgery.evidence_for_scope(
+                evidence, task.member, task.material, task.material_layer_scope, task.part_scope)
         self.events.clear()
         self.context["session"] = rhd.ProductionDetectionSession()
         outcomes = rhd._run_texture_correction_task_group(tuple(self.tasks), self.directory, self.context)
         self.assertFalse(self.events)
         self.assertTrue(all(o.error is None for o in outcomes), [o.error for o in outcomes])
         return outcomes
+
+    def test_visibility_decal_adds_only_separate_marks_and_preserves_ordinary_stencil(self):
+        self.config = replace(self.config, min_island_area_px=128 * 128)
+        self.context['config'] = self.config
+        material = self.context['archive'].materials[0].source_material
+        material.update(alphaTest=True, version=1.5)
+        self.success = 'colour'
+        rgba = np.zeros((128, 128, 4), np.uint8)
+        rgba[:, :, 1:] = 255
+        rgba[8:16, 8:16, 0] = 255
+        rgba[24:32, 24:27, 0] = 255
+        Image.fromarray(rgba).save(self.directory / 'opacity.png')
+
+        def opacity(image, *_args, **_kwargs):
+            self.assertTrue(np.array_equal(image[:, :, 0], image[:, :, 1]))
+            self.assertEqual(image[0, 0, 0], 0)
+            return rhd.RegionDetection(source='opacity', detected=2,
+                                       regions=[(9, 9, 8, 8), (24, 24, 8, 8)],
+                                       rotations=[None, None], masks=[image[9:17, 9:17, 0] > 0,
+                                                                      image[24:32, 24:32, 0] > 0])
+
+        with patch.object(rhd, 'detect_flip_regions_by_uv_island', side_effect=opacity):
+            outcomes = self.correct_prepared()
+            standalone = rhd.build_rhd_texture(
+                self.context['archive'], self.context['loaded'], 'opacity.png', self.directory,
+                self.config, part_scope=[self.part], masks=self.tasks[0].masks)
+        for report in (outcomes[0].result.report, outcomes[1].result.report, standalone.report):
+            self.assertFalse(report['opacity_fallback_used'])
+            self.assertEqual(report['independent_opacity_marks'], 1)
+            self.assertEqual([(s['x'], s['stencil']) for s in report['in_place_flips']],
+                             [(8, 'mirror'), (24, 'region')])
+        self.assertEqual(outcomes[0].result.report['in_place_flips'], standalone.report['in_place_flips'])
 
     def test_standalone_opacity_checks_normal_sibling_and_preserves_ordinary_rules(self):
         self.success = "normal"

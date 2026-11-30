@@ -1458,7 +1458,9 @@ class GLRenderer:
                 return False
             ranges = {name: self._different_ranges(getattr(previous, name), getattr(scene, name))
                       for name, _ in fields}
-            moved = self._coalesced_ranges((*ranges["verts_converted"], *ranges["verts_stock"]))
+            # 2026-11-30: Display handedness can change when corrected UVs or
+            # normals arrive on a surface whose vertices stayed in place.
+            moved = self._coalesced_ranges(span for name, _ in fields if name != "color_ids" for span in ranges[name])
             meshes = {name for name, spans in scene.groups.items()
                       if any(v0 < end and start < v1 for _, _, v0, v1 in spans for start, end in moved)}
         for name, buffer in fields:

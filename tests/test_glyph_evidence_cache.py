@@ -100,9 +100,21 @@ class EvidenceStorageTests(unittest.TestCase):
         ledger.record_evidence("colour", sample_evidence())
         self.assertFalse(ledger.layers["colour"].cacheable)
 
+    def test_per_mesh_decal_stencil_survives_persistent_cache(self):
+        evidence = replace(sample_evidence(), opacity_fallback=False, independent_opacity=True)
+        source = ('opacity.dds', 'decal', ('file', 'decal'), 'dashboard')
+        with tempfile.TemporaryDirectory() as directory:
+            cache = caching.GlyphEvidenceCache(Path(directory))
+            self.assertTrue(cache.save('a' * 64, [(source, evidence)]))
+            [(key, restored)] = cache.load('a' * 64)
+        self.assertEqual(key, source)
+        self.assertEqual(replace(restored, masks=()), replace(evidence, masks=()))
+        np.testing.assert_array_equal(restored.masks[0], evidence.masks[0])
+
     def test_old_worker_record_gets_defaults_before_domain_restriction(self):
         evidence = sample_evidence()
-        old_state = [getattr(evidence, name) for name in evidence.__dataclass_fields__ if name != "cacheable"]
+        old_state = [evidence.size, evidence.regions, evidence.rotations, evidence.masks,
+                     evidence.target_stage_keys, evidence.opacity_sources, evidence.opacity_fallback]
         restored = rhd.SharedLayerRegionEvidence.__new__(rhd.SharedLayerRegionEvidence)
         restored.__setstate__(old_state)
         scoped = surgery.evidence_for_domain(restored, np.ones((32, 64), dtype=bool), rhd.DEFAULT_RHD_CONFIG)

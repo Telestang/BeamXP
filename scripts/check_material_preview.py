@@ -20,6 +20,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--asset-archive", type=Path, action="append", default=[])
     parser.add_argument("--correct", nargs="*", default=[])
+    parser.add_argument("--expect-display", action="append", default=[], metavar="MATERIAL",
+                        help="Require an authored display on this material in both ignition-on layouts")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     os.environ["BEAMXP_DATA_DIR"] = str((args.output / "data").resolve())
@@ -86,6 +88,14 @@ def main():
             missing = [s.material for s, m in renderer.textures.matches if
                        any(key not in renderer.textures.resident for stock in (False, True) for key in gpu_keys(m, stock))]
             assert not missing, missing
+            if args.expect_display and state == "Ignition on":
+                for plan in ("stock_layers", "layers"):
+                    displayed = {s.material.casefold() for s, m in renderer.textures.matches
+                                 if m[plan].get("display_slots")}
+                    absent = {name.casefold() for name in args.expect_display} - displayed
+                    assert not absent, f"{plan} has no rendered display on {sorted(absent)}"
+                renderer.render(1000, 700, **camera, show_stock=False, show_textures=True).save(
+                    args.output / "Ignition on converted.png")
             reports.append({"state": state, "uploads": len(uploads), "reused": len(common),
                             "matched_surfaces": len(renderer.textures.matches), "total_surfaces": len(scene.surfaces),
                             "map_channels": dict(channels), "gpu_bytes": renderer.textures.bytes})

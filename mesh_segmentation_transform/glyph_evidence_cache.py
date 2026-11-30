@@ -22,7 +22,7 @@ from beamxp.core.xml_cache import xml_cache_digest
 # changing detection/domain rules, so their version remains valid.
 # 2026-11-18: Preserve per-mesh opacity fallback alongside ordinary evidence;
 # invalidate prepared pixels and preview bundles that used atlas-wide suppression.
-CACHE_VERSION = 4  # 2026-11-22: Hidden paint cannot suppress opacity glyph fallback.
+CACHE_VERSION = 5  # 2026-11-30: Preserve disjoint marks on single-layer visibility decals.
 DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 
 
@@ -166,6 +166,7 @@ class GlyphEvidenceCache:
                         tuple(entry["size"]), regions, rotations, masks,
                         None if entry["targets"] is None else tuple(entry["targets"]),
                         tuple(entry["opacity_sources"]), entry["opacity_fallback"],
+                        independent_opacity=entry["independent_opacity"],
                     )))
             try:
                 path.touch()
@@ -191,7 +192,8 @@ class GlyphEvidenceCache:
                 masks.append(name)
             layers.append({"source": source, "size": evidence.size, "regions": evidence.regions,
                            "rotations": evidence.rotations, "masks": masks, "targets": evidence.target_stage_keys,
-                           "opacity_sources": evidence.opacity_sources, "opacity_fallback": evidence.opacity_fallback})
+                           "opacity_sources": evidence.opacity_sources, "opacity_fallback": evidence.opacity_fallback,
+                           "independent_opacity": evidence.independent_opacity})
         arrays["manifest"] = np.frombuffer(json.dumps({
             "version": CACHE_VERSION, "key": key, "layers": layers,
         }, separators=(",", ":")).encode(), dtype=np.uint8)

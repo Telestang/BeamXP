@@ -143,6 +143,7 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
         override_scopes.setdefault(key[:-1], {})[key[-1]] = path
     prepared, descriptors, requests = {}, [], []
     inputs, batch = MaterialInputs(archive, cache), MaterialBatch()
+    runtime_refs = {}
     dependencies = [set() for _part in parts]
     for part_index, part in enumerate(parts):
         groups = list(assets._material_alias_groups_for_part(loaded, part))
@@ -209,9 +210,19 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
                 overrides = {**override_scopes.get(scope, {}), **override_scopes.get((*scope, alias), {})}
                 override_ids = tuple(sorted((texture, ("pixels", path.key) if isinstance(path, PixelReference)
                                              else ("path", str(path))) for texture, path in overrides.items()))
+                if id(record) not in runtime_refs:
+                    runtime_refs[id(record)] = tuple(ref for ref in references(record.source_material) if ref.startswith("@"))
+                powered = state != "Ignition off"
+                display_inputs = {}
+                for ref in runtime_refs[id(record)]:
+                    if spec := view.get("displays", {}).get(ref.lower()):
+                        if powered and spec["controller"] not in ("gauges/analogOdometer", "beamNavigator"):
+                            spec = {**spec, "running": True}
+                        display_inputs[ref] = spec if powered or spec["controller"] == "gauges/analogOdometer" else None
                 identity = (record.archive_index, record.materials_member, record.key, override_ids, colors,
                             json.dumps(view.get("paint_surface"), sort_keys=True),
-                            side, scale, json.dumps(view.get("plates"), sort_keys=True))
+                            side, scale, json.dumps(view.get("plates"), sort_keys=True),
+                            json.dumps(display_inputs, sort_keys=True) if display_inputs else None)
                 if identity in prepared:
                     dependencies[part_index].add(prepared[identity])
                     return prepared[identity]
@@ -230,16 +241,26 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
                             if cached is not None:
                                 return cached
                         if str(reference).startswith("@"):
-                            with inputs.runtime_lock:
-                                pixels = plate_pixels(reference, side, view.get("plates", {}), archive, cache, check)
+                            if reference in display_inputs:
+                                spec = display_inputs[reference]
+                                pixels = None
+                                if spec is None:
+                                    pixels = np.array([[[0, 0, 0, 255]]], np.uint8)
+                                else:
+                                    pixels, reason, retry = inputs.display(spec, check)
+                                    notices = errors if retry else warnings
+                                    if reason and notices is not None:
+                                        notices.append(f"{alias}: display {reference} unavailable ({reason})")
+                            else:
+                                with inputs.runtime_lock:
+                                    pixels = plate_pixels(reference, side, view.get("plates", {}), archive, cache, check)
                             if pixels is None and not str(reference).startswith("@licenseplate-"):
-                                if warnings is not None:
+                                if warnings is not None and reference not in display_inputs:
                                     message = f"{alias}: game-generated texture unavailable: {reference}"
                                     if message not in warnings:
                                         warnings.append(message)
-                                # 2026-10-28: HTML/Lua render targets need the game.
-                                # Missing emissive content must not become a white
-                                # glowing screen through the map's neutral fallback.
+                                # 2026-11-30: An unavailable runtime colour/emissive
+                                # input needs black instead of the neutral white map.
                                 from beamxp.preview_map_specs import stages
                                 color_fields = ("baseColorMap", "diffuseMap", "colorMap", "emissiveMap")
                                 if any(stage.get(field) == reference for stage in stages(record.source_material) for field in color_fields):
@@ -247,6 +268,8 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
                             if pixels is not None:
                                 maps[str(reference)] = {"member": str(reference), "key": cache.store_pixels(pixels),
                                                         "size": (pixels.shape[1], pixels.shape[0])}
+                                if display_inputs.get(reference) and pixels.shape[:2] != (1, 1):
+                                    maps[str(reference)]["display"] = True
                             return pixels
                         member = assets.resolve_archive_texture_member(archive, str(reference), record.materials_member)
                         if member is None:
@@ -372,6 +395,8 @@ def corrected_materials(source_materials, bundles, cache):
                 for layer in correction["layers"]:
                     scope = (source["source_zip"], source["dae_member"], node, *layer)
                     corrected_maps.setdefault(scope, {})[correction["member"]] = correction["key"]
+    if not corrected_maps:
+        return []
     result = []
     for material in source_materials:
         recipe = material.get("recipe")

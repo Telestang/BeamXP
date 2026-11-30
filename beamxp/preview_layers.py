@@ -18,7 +18,7 @@ def layer_plan(recipe):
 
     material = recipe["material"]
     pbr = float(material.get("version") or 0) >= 1.5
-    layers, sizes = [], {}
+    layers, sizes, display_slots = [], {}, []
     for stage in stages(material):
         maps, uv, formats = [], [], []
         for names, selector, linear in MAP_SPECS:
@@ -28,6 +28,8 @@ def layer_plan(recipe):
             maps.append(key)
             uv.append(int(stage.get(selector) or 0))
             formats.append(item.get("normal_encoding", 0) if item else 0)
+            if item and item.get("display"):
+                display_slots.append((len(layers), len(maps) - 1, int(uv[-1] > 0)))
             if key and "size" in item:
                 sizes[key] = item["size"]
         if not stage and layers:
@@ -66,6 +68,7 @@ def layer_plan(recipe):
     keys = tuple(dict.fromkeys(key for layer in layers for key in layer["maps"] if key))
     array = "array:" + hashlib.sha256(json.dumps(keys).encode()).hexdigest() if len(keys) > SAMPLERS else None
     return {"layers": layers, "sizes": sizes, "pbr": pbr, "keys": keys, "array": array,
+            **({"display_slots": display_slots} if display_slots else {}),
             "emission_scale": recipe.get("emission_scale", 1.),
             "paints": recipe.get("paints") or [[1., 1., 1., 1.]] * 3,
             "paint_surface": recipe.get("paint_surface") or [[.5, 0., 0., .1]] * 3,
@@ -119,7 +122,13 @@ def bind_layers(program, plan, resident):
             resident[key][0].use(location=unit)
     indices = {key: i for i, key in enumerate(keys)}
     array("map_ids", [indices.get(key, -1) for layer in plan["layers"] for key in layer["maps"]], np.int32)
-    array("map_uvs", [channel for layer in plan["layers"] for channel in layer["uv"]], np.int32)
+    selectors = [int(channel > 0) for layer in plan["layers"] for channel in layer["uv"]]
+    if axes := plan.get("display_reflection"):
+        value("display_reflection", tuple(axis or 0. for axis in axes))
+        for layer, channel, uv in plan["display_slots"]:
+            if axes[uv] is not None:
+                selectors[layer * 20 + channel] += 2
+    array("map_uvs", selectors, np.int32)
     array("map_srgb", [int(not key.startswith("linear:")) for key in keys], np.int32)
     for name in ("factor", "surface", "coat", "emission", "detail", "misc", "flags", "flags2", "specular", "formats"):
         array(f"layer_{name}", [layer[name] for layer in plan["layers"]], np.int32 if name == "formats" else np.float32)
