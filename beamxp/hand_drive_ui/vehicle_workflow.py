@@ -214,6 +214,10 @@ class VehicleWorkflowMixin:
             if getattr(self, "_closing", False) or seq != getattr(self, "vehicle_load_seq", seq):
                 raise CancelledError()
 
+        def progress(message):
+            check()
+            self.worker_queue.put(("vehicle_load_progress", (seq, message)))
+
         try:
             check()
             # 2026-11-14: A rapid reopen must read the last queued edit. Wait
@@ -228,7 +232,7 @@ class VehicleWorkflowMixin:
                 save_future.result()
             check()
             context = core.load_vehicle_context(source_zip, vehicle_id, use_cache=not force_reload,
-                                                cancel_check=check)
+                                                cancel_check=check, on_progress=progress)
             check()
             plate_generator.prepare_native_plate_designs(context, mods_folder)
             check()
@@ -243,7 +247,7 @@ class VehicleWorkflowMixin:
             # Tk completion handler or each subsequent table refresh.
             context._ui_cached_variant_hands = core.load_cached_variant_hands(context, conversion) or {}
             from .variant_metadata import prepare_plate_choices
-            prepare_plate_choices(context, conversion)
+            prepare_plate_choices(context, conversion, check)
             recommendations = []
             if not loaded:
                 # 2026-09-09: Prepare fresh projects across every trim; saved
@@ -381,6 +385,11 @@ class VehicleWorkflowMixin:
         # A vehicle load drives the same progress bar a build does, so it goes
         # through _set_busy, which restates the buttons on its way out.
         self._set_busy(busy)
+
+    def _handle_vehicle_load_progress(self, payload: object) -> None:
+        seq, message = payload
+        if seq == self.vehicle_load_seq and getattr(self, "_closing", False) is not True:
+            self.status_var.set(message)
 
     def _handle_vehicle_load_ready(self, payload: object) -> None:
         self._handle_vehicle_load_success(payload, analysing=True)

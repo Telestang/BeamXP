@@ -6,6 +6,7 @@ Original source lines 4256-4884. Import the public orchestration module
 
 from __future__ import annotations
 
+import hashlib
 import json
 from beamxp.translation_offsets import add_offset
 import re
@@ -61,6 +62,8 @@ from beamxp.core.files import (
     read_json_file,
     safe_id,
     safe_project_segment,
+    shape_member_key,
+    shape_member_suffix,
     vehicle_ids_in_zip,
     vehicle_prefix,
     write_bytes_file,
@@ -149,25 +152,36 @@ def generated_dae_output_path(
     dae_path: str,
 ) -> Path:
     source_rel = zip_member_path(dae_path)
-    if source_rel.suffix.lower() == ".cdae":
-        source_rel = source_rel.with_suffix(".dae")
+    suffix = shape_member_suffix(source_rel.name)
+    is_dts = suffix.endswith(".dts")
+    output_suffix = source_rel.suffix
+    if suffix == ".cdae":
+        output_suffix = ".dae"
+    elif is_dts:
+        output_suffix = suffix + ".dae"
+    source_stem = source_rel.name[:-len(suffix)] if suffix else source_rel.stem
     vehicle_rel = zip_member_path(context.vehicle_path)
     try:
         local_rel = source_rel.relative_to(vehicle_rel)
         target_parent = output_vehicle_dir / local_rel.parent
-        return target_parent / f"{local_rel.stem}_handdrive{local_rel.suffix}"
+        return target_parent / f"{source_stem}_handdrive{output_suffix}"
     except ValueError:
         pass
 
-    flattened_source = source_rel.with_suffix("")
+    flattened_source = source_rel.parent / source_stem
     if (
         len(source_rel.parts) >= 2
         and source_rel.parts[0].lower() == "vehicles"
         and source_rel.parts[1].lower() == "common"
     ):
-        flattened_source = Path("common", *source_rel.parts[2:]).with_suffix("")
+        flattened_source = Path("common", *flattened_source.parts[2:])
     target_stem = safe_id("_".join(flattened_source.parts))
-    return output_vehicle_dir / f"{target_stem}_handdrive{source_rel.suffix}"
+    if is_dts:
+        # 2026-11-30: Flattened paths can share a basename with each other and
+        # model-local sources. Preserve the member identity in the exported name.
+        digest = hashlib.sha256(shape_member_key(dae_path).encode("utf-8")).hexdigest()[:16]
+        return output_vehicle_dir / f"{target_stem}_{digest}_handdrive.shared{output_suffix}"
+    return output_vehicle_dir / f"{target_stem}_handdrive{output_suffix}"
 
 
 def source_object_position(

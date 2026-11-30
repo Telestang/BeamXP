@@ -64,6 +64,7 @@ from beamxp.core.files import (
     clean_dir,
     common_zip_candidates,
     direct_vehicle_files,
+    dts_workspace_name,
     fs_path,
     list_vehicle_files,
     load_jbeam_texts,
@@ -476,6 +477,8 @@ def _copy_file_if_changed(source: Path, target: Path) -> bool:
 
 
 def _texture_correction_output_stem(source_zip: Path, dae_path: str) -> str:
+    if dae_path.lower().endswith(".dts"):
+        return dts_workspace_name(source_zip, dae_path)
     normalised_dae_path = dae_path.replace("\\", "/")
     stem = f"{source_zip.stem}_{Path(normalised_dae_path).stem}"
     return safe_project_segment(stem) or "texture_correction"

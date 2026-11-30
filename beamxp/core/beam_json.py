@@ -161,22 +161,30 @@ def read_archive_pc(archive: zipfile.ZipFile, pc_path: str) -> dict[str, object]
     return pc
 
 
+def read_info(archive: zipfile.ZipFile, info_path: str) -> dict[str, object]:
+    return parse_beamng_json(
+        archive.read(info_path).decode("utf-8", errors="replace"),
+        label=info_path,
+    )
+
+
 def load_info(source_zip: Path, info_path: str) -> dict[str, object]:
-    with zipfile.ZipFile(source_zip) as zf:
-        return parse_beamng_json(
-            zf.read(info_path).decode("utf-8", errors="replace"),
-            label=info_path,
-        )
+    with zipfile.ZipFile(source_zip) as archive:
+        return read_info(archive, info_path)
 
 
-def info_path_for_config(source_zip: Path, vehicle_id: str, config_name: str) -> str | None:
+def config_info_member(names: set[str], vehicle_id: str, config_name: str) -> str | None:
     candidates = [
         f"{vehicle_prefix(vehicle_id)}/info_{config_name}.json",
         f"{vehicle_prefix(vehicle_id)}/{config_name}.json",
     ]
+    return next((candidate for candidate in candidates if candidate in names), None)
+
+
+def info_path_for_config(source_zip: Path, vehicle_id: str, config_name: str) -> str | None:
     with zipfile.ZipFile(source_zip) as zf:
         names = {name.replace("\\", "/") for name in zf.namelist()}
-    return next((candidate for candidate in candidates if candidate in names), None)
+    return config_info_member(names, vehicle_id, config_name)
 
 
 def humanize_config_key(value: str) -> str:
@@ -309,11 +317,11 @@ def display_name_from_localization_key(
     return display or None
 
 
-def display_name_for(source_zip: Path, info_path: str | None, config_name: str) -> str:
+def display_name_for(source_zip: Path, info_path: str | None, config_name: str, *, archive=None) -> str:
     if info_path is None:
         return config_name
     try:
-        info = load_info(source_zip, info_path)
+        info = read_info(archive, info_path) if archive is not None else load_info(source_zip, info_path)
     except Exception:
         return config_name
     for key in ("Configuration", "Name", "name", "configuration"):

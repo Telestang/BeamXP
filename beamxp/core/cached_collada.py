@@ -174,6 +174,8 @@ def _write_geometry(geometry, instance, shape, materials):
         faces, index = _faces(primitive, indices, len(verts))
         attrib = {}
         if index is not None:
+            if index >= len(materials):
+                raise ValueError("Compiled draw primitive references a missing material")
             symbol = materials[index]+'-material'
             attrib['material'] = symbol
             if index not in bound:
@@ -250,6 +252,10 @@ def _shape_tree(stream, check):
         materials.append(stream.unpack())
         for _ in range(6):
             stream.skip()
+    return collada_tree(nodes, objects, rotations, translations, names, meshes, materials, check)
+
+
+def collada_tree(nodes, objects, rotations, translations, names, meshes, materials, check):
     root = ET.Element('COLLADA', xmlns='http://www.collada.org/2005/11/COLLADASchema', version='1.4.1')
     asset = ET.SubElement(root, 'asset')
     for tag in ('created', 'modified'):

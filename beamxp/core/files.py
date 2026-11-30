@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -13,6 +14,8 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from beamxp.core.constants import APP_SETTINGS_PATH, PROJECTS_DIR
+
+SHAPE_SUFFIXES = (".dae", ".cdae", ".dts", ".cached.dts")
 
 
 @dataclass(frozen=True)
@@ -54,7 +57,7 @@ def is_convertible_vehicle(entry: VehicleCatalogEntry) -> bool:
     return entry.config_count > 0
 
 
-def _direct_zip_files(names: list[str], vehicle_id: str, suffix: str) -> list[str]:
+def direct_vehicle_members(names: Iterable[str], vehicle_id: str, suffix: str) -> list[str]:
     prefix = f"vehicles/{vehicle_id}/"
     wanted = suffix.lower()
     out: list[str] = []
@@ -225,7 +228,8 @@ def _tile_preview_member(
     return next((candidate for candidate in candidates if candidate in names_set), "")
 
 
-def vehicle_catalog_entries_in_zip(source_zip: Path) -> list[VehicleCatalogEntry]:
+def vehicle_catalog_entries_in_zip(source_zip: Path, *, cancel_check=None) -> list[VehicleCatalogEntry]:
+    check = cancel_check or (lambda: None)
     vehicles: dict[str, set[str]] = {}
     with zipfile.ZipFile(source_zip) as zf:
         names = [name.replace("\\", "/") for name in zf.namelist()]
@@ -236,41 +240,33 @@ def vehicle_catalog_entries_in_zip(source_zip: Path) -> list[VehicleCatalogEntry
                 continue
             vehicle_id, rest = match.groups()
             suffix = Path(rest).suffix.lower()
-            if suffix in {".dae", ".cdae", ".pc", ".jbeam"}:
+            if suffix in SHAPE_SUFFIXES or suffix in {".pc", ".jbeam"}:
                 vehicles.setdefault(vehicle_id, set()).add(suffix)
 
         entries: list[VehicleCatalogEntry] = []
         for source_vehicle_id in sorted(vehicles):
+            check()
             suffixes = vehicles[source_vehicle_id]
-            if suffixes.isdisjoint({".dae", ".cdae"}) or suffixes.isdisjoint({".pc", ".jbeam"}):
+            if suffixes.isdisjoint(SHAPE_SUFFIXES) or suffixes.isdisjoint({".pc", ".jbeam"}):
                 continue
 
-            from beamxp.core.beam_json import load_info
+            from beamxp.core.beam_json import config_info_member, read_info
 
             model_info: dict[str, object] = {}
             model_info_path = f"vehicles/{source_vehicle_id}/info.json"
             if model_info_path in names_set:
                 try:
-                    model_info = load_info(source_zip, model_info_path)
+                    model_info = read_info(zf, model_info_path)
                 except Exception:
                     model_info = {}
             vehicle_type = str(model_info.get("Type") or "").strip()
             translations = _selector_translations(source_zip)
 
-            pc_paths = _direct_zip_files(names, source_vehicle_id, ".pc")
+            pc_paths = direct_vehicle_members(names, source_vehicle_id, ".pc")
             config_names_all = [Path(pc_path).stem for pc_path in pc_paths]
             clusters: dict[str, list[str]] = {}
             cluster_defaults: dict[str, str] = {}
             default_pc = str(model_info.get("default_pc") or "")
-
-            def _config_info_member(config_name: str) -> str | None:
-                for candidate in (
-                    f"vehicles/{source_vehicle_id}/info_{config_name}.json",
-                    f"vehicles/{source_vehicle_id}/{config_name}.json",
-                ):
-                    if candidate in names_set:
-                        return candidate
-                return None
 
             # useSubCluster is a model-level opt-in that a config may override.
             # Parsing every config's info json to find out costs seconds across a
@@ -279,7 +275,8 @@ def vehicle_catalog_entries_in_zip(source_zip: Path) -> list[VehicleCatalogEntry
             splits = bool(model_info.get("useSubCluster"))
             if not splits:
                 for config_name in config_names_all:
-                    member = _config_info_member(config_name)
+                    check()
+                    member = config_info_member(names_set, source_vehicle_id, config_name)
                     if member is None:
                         continue
                     try:
@@ -291,11 +288,12 @@ def vehicle_catalog_entries_in_zip(source_zip: Path) -> list[VehicleCatalogEntry
 
             if splits:
                 for config_name in config_names_all:
-                    member = _config_info_member(config_name)
+                    check()
+                    member = config_info_member(names_set, source_vehicle_id, config_name)
                     config_info: dict[str, object] = {}
                     if member is not None:
                         try:
-                            config_info = load_info(source_zip, member)
+                            config_info = read_info(zf, member)
                         except Exception:
                             config_info = {}
                     cluster = _config_cluster_name(model_info, config_info, translations)
@@ -457,16 +455,43 @@ def vehicle_prefix(vehicle_id: str) -> str:
     return f"vehicles/{vehicle_id}"
 
 
+def shape_member_suffix(name: str) -> str:
+    """Recognize a BeamNG shape, including both segments of a cached DTS suffix."""
+    lower = name.lower()
+    if lower.endswith(".cached.dts"):
+        return ".cached.dts"
+    _, dot, ext = lower.rpartition(".")
+    suffix = dot + ext
+    return suffix if suffix in SHAPE_SUFFIXES else ""
+
+
+def shape_member_key(name: str) -> str:
+    """Return the virtual path by which source archives shadow one another."""
+    portable = name.replace("\\", "/").casefold()
+    # 2026-11-30: BeamNG loads .dts and .cached.dts as independent shapes
+    # beside a same-stem DAE. compileMeshes.lua pairs only DAE with CDAE.
+    return portable[:-5] + ".dae" if portable.endswith(".cdae") else portable
+
+
+def dts_workspace_name(source_zip: Path, member: str) -> str:
+    """Disambiguate decoded DTS files and texture jobs in local workspaces."""
+    key = shape_member_key(member)
+    identity = str(source_zip.resolve()) + "\0" + key
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    return f"{safe_project_segment(Path(key).stem)[:64]}~{digest}"
+
+
 def collada_members(names: Iterable[str]) -> dict[str, str]:
-    """Choose the authored or compiled member for each shape in one archive."""
+    """Choose one physical file for each virtual shape in an archive."""
     shapes = {}
     for name in names:
-        stem, dot, suffix = name.replace("\\", "/").casefold().rpartition(".")
-        if not dot or suffix not in {"dae", "cdae"}:
+        suffix = shape_member_suffix(name)
+        if not suffix:
             continue
-        previous = shapes.get(stem)
-        if previous is None or (suffix == "dae" and previous.casefold().endswith(".cdae")):
-            shapes[stem] = name
+        key = shape_member_key(name)
+        previous = shapes.get(key)
+        if previous is None or (suffix == ".dae" and previous.lower().endswith(".cdae")):
+            shapes[key] = name
     return shapes
 
 
@@ -493,18 +518,8 @@ def list_vehicle_files(source_zip: Path, vehicle_id: str, suffix: str) -> list[s
 
 
 def direct_vehicle_files(source_zip: Path, vehicle_id: str, suffix: str) -> list[str]:
-    prefix = f"{vehicle_prefix(vehicle_id)}/"
-    wanted = suffix.lower()
     with zipfile.ZipFile(source_zip) as zf:
-        out = []
-        for name in zf.namelist():
-            clean = name.replace("\\", "/")
-            if not clean.startswith(prefix) or Path(clean).suffix.lower() != wanted:
-                continue
-            if "/" in clean[len(prefix) :]:
-                continue
-            out.append(clean)
-    return sorted(out)
+        return direct_vehicle_members(zf.namelist(), vehicle_id, suffix)
 
 
 _game_common_zips_cache: list[Path] | None = None

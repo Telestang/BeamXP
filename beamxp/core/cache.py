@@ -45,7 +45,8 @@ from beamxp.core.models import VehicleContext
 # 2026-11-18: 23 retains nested component tables in expression scopes.
 # 2026-11-30: Older inventories can omit recoverable meshes from common DAEs.
 # 2026-11-30: 25 inventories CDAE-only vehicle and common shapes.
-CONTEXT_CACHE_VERSION = 25
+# 2026-11-30: 26 includes vehicle and shared DTS shapes in existing inventories.
+CONTEXT_CACHE_VERSION = 26
 HAND_DETECTION_CACHE_VERSION = 1
 # Bump when the mesh numbering or the flexbody/prop role split changes shape or
 # meaning, so an existing project stops reusing what the old rule produced.

@@ -88,6 +88,9 @@ class WorkerHandlersMixin:
         if kind == "parts_success":
             self._handle_parts_success(payload)
             return
+        if kind == "vehicle_load_progress":
+            self._handle_vehicle_load_progress(payload)
+            return
         if kind == "vehicle_load_ready":
             self._handle_vehicle_load_ready(payload)
             return

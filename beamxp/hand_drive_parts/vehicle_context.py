@@ -7,11 +7,13 @@ Original source lines 2576-3208. Import the public orchestration module
 from __future__ import annotations
 
 import re
+import time
 import zipfile
 from pathlib import Path
 from beamxp import transform_helpers
 from beamxp.core import cache as context_cache
 from beamxp.core.beam_json import (
+    config_info_member,
     add_missing_json_commas,
     display_name_for,
     info_path_for_config,
@@ -19,6 +21,7 @@ from beamxp.core.beam_json import (
     load_info,
     load_pc,
     parse_beamng_json,
+    read_archive_pc,
     strip_json_comments,
     zip_json_by_name as _zip_json_by_name,
 )
@@ -62,6 +65,7 @@ from beamxp.core.files import (
     clean_dir,
     common_zip_candidates,
     direct_vehicle_files,
+    direct_vehicle_members,
     fs_path,
     list_vehicle_files,
     load_jbeam_texts,
@@ -71,6 +75,7 @@ from beamxp.core.files import (
     safe_id,
     safe_project_segment,
     vehicle_catalog_entry_for_id,
+    vehicle_catalog_entries_in_zip,
     vehicle_ids_in_zip,
     vehicle_prefix,
     vehicle_shape_members,
@@ -180,21 +185,26 @@ def load_vehicle_context(
     *,
     use_cache: bool = True,
     cancel_check=None,
+    on_progress=None,
 ) -> VehicleContext:
     check = cancel_check or (lambda: None)
     check()
     source_zip = Path(source_zip)
-    vehicle_ids = vehicle_ids_in_zip(source_zip)
-    if not vehicle_ids:
-        raise RuntimeError(f"No BeamNG vehicles with DAE or CDAE geometry and PC or JBeam files found in {source_zip}")
-    selected_vehicle_id = vehicle_id or vehicle_ids[0]
-    entry = vehicle_catalog_entry_for_id(source_zip, selected_vehicle_id)
+    if on_progress:
+        on_progress(f"Reading vehicle catalogue in {source_zip.name}")
+    entries = vehicle_catalog_entries_in_zip(source_zip, cancel_check=check)
+    if not entries:
+        raise RuntimeError(f"No BeamNG vehicles with DAE, CDAE or DTS geometry and PC or JBeam files found in {source_zip}")
+    selected_vehicle_id = vehicle_id or entries[0].vehicle_id
+    entry = next((item for item in entries if item.vehicle_id.lower() == selected_vehicle_id.lower()), None)
     if entry is None:
         raise RuntimeError(f"Vehicle {selected_vehicle_id!r} not found in {source_zip}")
     source_vehicle_id = entry.source_vehicle_id
     check()
 
     if use_cache:
+        if on_progress:
+            on_progress(f"Checking saved mesh data for {selected_vehicle_id}")
         cached = load_cached_vehicle_context(source_zip, selected_vehicle_id)
         check()
         if cached is not None:
@@ -209,12 +219,14 @@ def load_vehicle_context(
     with zipfile.ZipFile(source_zip) as archive:
         dae_paths = vehicle_shape_members(archive, source_vehicle_id, root_first=True)
     if not dae_paths:
-        raise RuntimeError(f"No DAE or CDAE files found for vehicles/{source_vehicle_id}")
+        raise RuntimeError(f"No DAE, CDAE or DTS files found for vehicles/{source_vehicle_id}")
 
     objects: dict[str, DaeObject] = {}
     preview_by_id: dict[str, dict[str, object]] = {}
-    for dae_path in dae_paths:
+    for index, dae_path in enumerate(dae_paths, 1):
         check()
+        if on_progress:
+            on_progress(f"Reading mesh {index} of {len(dae_paths)} · {Path(dae_path).name}")
         # Parse once and feed both helpers; each used to re-parse the file.
         tree = parse_dae(source_zip, dae_path, cancel_check=check)
         for object_id, obj in dae_objects_from_tree(
@@ -225,24 +237,33 @@ def load_vehicle_context(
             preview_by_id.setdefault(object_id, preview)
 
     variants: dict[str, VariantInfo] = {}
+    if on_progress:
+        on_progress(f"Reading configuration names for {source_vehicle_id}")
+    pc_cache = {}
     allowed_configs = set(entry.config_names)
-    for pc_path in direct_vehicle_files(source_zip, source_vehicle_id, ".pc"):
-        check()
-        config_name = Path(pc_path).stem
-        if allowed_configs and config_name not in allowed_configs:
-            continue
-        info_path = info_path_for_config(source_zip, source_vehicle_id, config_name)
-        display_name = display_name_for(source_zip, info_path, config_name)
-        variants[config_name] = VariantInfo(
-            name=config_name,
-            pc_path=pc_path,
-            info_path=info_path,
-            display_name=display_name,
-        )
+    with zipfile.ZipFile(source_zip) as archive:
+        members = {name.replace("\\", "/") for name in archive.namelist()}
+        for pc_path in direct_vehicle_members(members, source_vehicle_id, ".pc"):
+            check()
+            config_name = Path(pc_path).stem
+            if allowed_configs and config_name not in allowed_configs:
+                continue
+            info_path = config_info_member(members, source_vehicle_id, config_name)
+            pc_cache[pc_path] = read_archive_pc(archive, pc_path)
+            variants[config_name] = VariantInfo(
+                name=config_name,
+                pc_path=pc_path,
+                info_path=info_path,
+                display_name=display_name_for(source_zip, info_path, config_name, archive=archive),
+            )
 
+    if on_progress:
+        on_progress("Reading JBeam parts and node positions")
     jbeam_texts, part_body_index, node_positions = load_resolver_inputs(
         source_zip, source_vehicle_id, cancel_check=check,
     )
+    if on_progress:
+        on_progress("Finding shared meshes referenced by the JBeam parts")
     common_objects, common_previews, common_daes = load_common_dae_objects(
         source_zip,
         referenced_mesh_names(part_body_index),
@@ -298,10 +319,11 @@ def load_vehicle_context(
         jbeam_positioned_flexbodies=positioned_flexbodies,
         mesh_pivots=mesh_pivots,
         mesh_authored_centers=mesh_authored_centers,
+        pc_cache=pc_cache,
     )
     # Resolving positions needs a finished context (variants, part index,
     # pivots), so it runs here rather than inline above.
-    representative, variant_dependent = representative_mesh_positions(context, cancel_check=check)
+    representative, variant_dependent = representative_mesh_positions(context, cancel_check=check, on_progress=on_progress)
     apply_resolved_mesh_positions(
         context.objects,
         context.preview_by_id,
@@ -311,6 +333,8 @@ def load_vehicle_context(
     )
     context.variant_dependent_meshes = variant_dependent
     check()
+    if on_progress:
+        on_progress(f"Saving mesh and configuration data for {source_vehicle_id}")
     save_vehicle_context_cache(context)
     context.loaded_from_cache = False
     return context
@@ -831,7 +855,7 @@ def preview_entries_for_config(
 
 def representative_mesh_positions(
     context: VehicleContext,
-    *, cancel_check=None,
+    *, cancel_check=None, on_progress=None,
 ) -> tuple[dict[str, ResolvedMeshPosition], set[str]]:
     """One position per mesh for callers with no trim in hand, plus the set of
     meshes for which that position is only a representative.
@@ -846,23 +870,46 @@ def representative_mesh_positions(
     grp_steerwheel_hub are authored at the origin and positioned entirely by
     their jbeam row, so pivots would report x=0 and collapse the conversion
     delta computed from the steering reference."""
-    grouped: dict[str, dict[tuple[float, ...], list[str]]] = {}
-    entries: dict[str, dict[tuple[float, ...], ResolvedMeshPosition]] = {}
-    for config_name in sorted(context.variants):
+    grouped: dict[str, dict[tuple[float, ...], tuple[int, ResolvedMeshPosition]]] = {}
+    total = len(context.variants)
+    # 2026-11-30: A Dacia trim retains about 194 KB serialized across these
+    # five caches. Bound this scan's warm trims and preserve callers' entries.
+    warm_trim_limit = 32
+    trim_caches = (context.selected_parts_cache, context.mesh_roles_cache, context.node_groups_cache,
+                   context.selected_node_positions_cache, context.resolved_positions_cache)
+    if total > warm_trim_limit:
+        from beamxp.source_analysis_inputs import source_analysis_inputs
+
+        source_analysis_inputs(context)
+    next_update = 0.0
+    for index, config_name in enumerate(sorted(context.variants), 1):
         if cancel_check is not None:
             cancel_check()
-        for mesh, entry in resolved_mesh_positions_for_config(context, config_name).items():
+        if on_progress:
+            now = time.monotonic()
+            if now >= next_update or index == total:
+                on_progress(f"Resolving mesh positions for configuration {index:,} of {total:,} · {config_name}")
+                next_update = now + 0.5
+        transient = [cache for cache in trim_caches if config_name not in cache] if index > warm_trim_limit else ()
+        try:
+            positions = resolved_mesh_positions_for_config(context, config_name)
+        finally:
+            for cache in transient:
+                cache.pop(config_name, None)
+        for mesh, entry in positions.items():
             key = tuple(round(value, 6) for value in entry.position)
-            grouped.setdefault(mesh, {}).setdefault(key, []).append(config_name)
-            entries.setdefault(mesh, {}).setdefault(key, entry)
+            groups = grouped.setdefault(mesh, {})
+            count, first_entry = groups.get(key, (0, entry))
+            groups[key] = count + 1, first_entry
 
     representative: dict[str, ResolvedMeshPosition] = {}
     variant_dependent: set[str] = set()
     for mesh, groups in grouped.items():
         if len(groups) > 1:
             variant_dependent.add(mesh)
-        winner = min(groups, key=lambda key: (-len(groups[key]), min(groups[key])))
-        representative[mesh] = entries[mesh][winner]
+        # 2026-11-30: Groups were inserted in alphabetical trim order, so
+        # max's first-on-tie rule keeps the earliest trim's actual matrix.
+        representative[mesh] = max(groups.values(), key=lambda vote: vote[0])[1]
     return representative, variant_dependent
 
 

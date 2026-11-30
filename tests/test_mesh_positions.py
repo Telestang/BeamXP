@@ -107,6 +107,23 @@ class ResolvedPositionTests(unittest.TestCase):
         self.assertNotAlmostEqual(long_y, 3.8475, places=3)
         self.assertNotAlmostEqual(short_y, 3.8475, places=3)
 
+    def test_large_sweep_counts_every_trim_and_preserves_existing_cache_entries(self) -> None:
+        context = self.context
+        for index in range(40):
+            name = f"trim-{index:02d}"
+            context.variants[name] = core.VariantInfo(name, f"{name}.pc", None, name)
+            template = "short_trim" if index >= 19 else "long_trim"
+            context.selected_parts_cache[name] = context.selected_parts_cache[template]
+            context.mesh_roles_cache[name] = context.mesh_roles_cache[template]
+        cached = core.resolved_mesh_positions_for_config(context, "trim-39")
+        representative, dependent = core.representative_mesh_positions(context)
+        self.assertAlmostEqual(representative["hitch"].position[1], 3.67)
+        self.assertIn("hitch", dependent)
+        self.assertIs(cached, context.resolved_positions_cache["trim-39"])
+        self.assertIn("trim-38", context.selected_parts_cache)
+        self.assertNotIn("trim-38", context.resolved_positions_cache)
+        self.assertNotIn("trim-38", context.selected_node_positions_cache)
+
     def test_mesh_is_flagged_variant_dependent(self) -> None:
         _representative, variant_dependent = core.representative_mesh_positions(self.context)
         self.assertIn("hitch", variant_dependent)

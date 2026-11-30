@@ -1984,6 +1984,11 @@ def flexbody_row_matrix(
     rot = vector_from_row(row, "rot", variables) or (0.0, 0.0, 0.0)
     scale = vector_from_row(row, "scale", variables) or (1.0, 1.0, 1.0)
     matrix = translation_matrix(pos)
+    # 2026-11-30: With no rotation the scaled basis is diagonal. This is
+    # the common case during a multi-config placement scan.
+    if rot == (0.0, 0.0, 0.0) and all(map(math.isfinite, (*pos, *scale))):
+        matrix[0][0], matrix[1][1], matrix[2][2] = scale
+        return matrix
     # Game flexbody rot euler is "+Z +X +Y intrinsic" (meshs.lua) with the
     # sequence listed innermost-first: Z is applied to the mesh first, then X,
     # then Y, i.e. v = pos + Ry*Rx*Rz*(scale*v). Ground truth: the sunburst2

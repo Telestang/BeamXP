@@ -1,9 +1,11 @@
-"""Resolve an archived COLLADA source consistently for discovery, preview and export."""
+"""Resolve archived BeamNG geometry to COLLADA for discovery, preview and export."""
 
 import hashlib
+import io
 import json
 import logging
 import os
+import struct
 import subprocess
 import threading
 import time
@@ -21,7 +23,8 @@ from beamxp.core.constants import APP_SETTINGS_PATH, USER_DATA_DIR
 from beamxp.core.files import beamng_game_common_zips
 from beamxp.core.temporary_work import temporary_directory
 
-RECOVERY_VERSION = 1
+# 2026-11-30: A companion named .cdae may contain a legacy v26 binary.
+RECOVERY_VERSION = 2
 CACHE_DIR = USER_DATA_DIR / 'cache' / 'recovered_shapes'
 _READ_ERRORS = (ET.ParseError, expat.ExpatError, LookupError, zipfile.BadZipFile, zlib.error, EOFError)
 _CHUNK = 1024 * 1024
@@ -111,12 +114,50 @@ def _game_executable():
     raise ValueError("No readable companion CDAE or installed BeamNG importer was found")
 
 
+def _compile_with_game(executable, current, source_path, check, candidate_path=None):
+    # 2026-11-30: ge/extensions/util/worker.lua uses compileCollada for its
+    # native shape importer. The profile contains only the isolated mesh inputs.
+    paths = {'source': source_path, 'candidate': candidate_path}
+    (current / 'paths.json').write_text(json.dumps(paths), encoding='utf-8')
+    check()
+    (current / 'compile.lua').write_text(
+        """core_jobsystem.create(function(job)
+  job.sleep(0.1)
+  local paths = jsonReadFile('/paths.json')
+  local code = compileCollada(paths.source, '/shape.cdae', '', false)
+  local proof
+  if code == 0 and type(paths.candidate) == 'string' and FS:fileExists(paths.candidate) then
+    proof = compileCollada(paths.candidate, '/proof.cdae', '', false)
+  end
+  jsonWriteFile('/result.json', {code=code, proof=proof})
+  Engine.requestShutdown()
+end)
+""", encoding='utf-8')
+    args = [str(executable), '-headless', '-noui', '-nosfx', '-userpath', str(current.parent),
+            '-lua', "dofile('/compile.lua')"]
+    with subprocess.Popen(args, cwd=executable.parent.parent, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as proc:
+        try:
+            deadline = time.monotonic() + 120
+            while proc.poll() is None:
+                check()
+                if time.monotonic() > deadline:
+                    raise ValueError("BeamNG timed out importing the source mesh")
+                time.sleep(.1)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    result = current / 'result.json'
+    status = json.loads(result.read_bytes()) if result.is_file() else {}
+    if status.get('code') != 0 or not (current / 'shape.cdae').is_file():
+        raise ValueError("BeamNG could not import the source mesh")
+    return _read_compiled(current / 'shape.cdae'), status.get('proof')
+
+
 def _import_source(archive, member, work, output, check):
     from beamxp.core.cached_collada import shape_body, write_collada
 
-    # 2026-11-30: ge/extensions/util/worker.lua uses compileCollada to import
-    # uncached source shapes. Run that importer against a private DAE and profile.
-    # Only the DAE enters the profile; mod scripts are never mounted or executed.
     executable = _game_executable()
     current = work / 'current'
     current.mkdir()
@@ -128,44 +169,9 @@ def _import_source(archive, member, work, output, check):
     with archive.open(member) as source, authored.open('wb') as private:
         _copy(source, private, check)
     candidate = current / 'candidate' / filename
-    has_candidate = _xml_candidate(authored, candidate, check)
-    paths = {'source': '/authored/' + filename, 'candidate': '/candidate/' + filename}
-    (current / 'paths.json').write_text(json.dumps(paths), encoding='utf-8')
-    check()
-    (current / 'compile.lua').write_text(
-        """core_jobsystem.create(function(job)
-  job.sleep(0.1)
-  local paths = jsonReadFile('/paths.json')
-  local code = compileCollada(paths.source, '/shape.cdae', '', false)
-  local proof
-  if code == 0 and FS:fileExists(paths.candidate) then
-    proof = compileCollada(paths.candidate, '/proof.cdae', '', false)
-  end
-  jsonWriteFile('/result.json', {code=code, proof=proof})
-  Engine.requestShutdown()
-end)
-""", encoding='utf-8')
-    args = [str(executable), '-headless', '-noui', '-nosfx', '-userpath', str(work),
-            '-lua', "dofile('/compile.lua')"]
-    with subprocess.Popen(args, cwd=executable.parent.parent, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as proc:
-        try:
-            deadline = time.monotonic() + 120
-            while proc.poll() is None:
-                check()
-                if time.monotonic() > deadline:
-                    raise ValueError("BeamNG timed out importing the COLLADA source")
-                time.sleep(.1)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-    result = current / 'result.json'
-    status = json.loads(result.read_bytes()) if result.is_file() else {}
-    if status.get('code') != 0:
-        raise ValueError("BeamNG could not import the source mesh")
-    compiled = _read_compiled(current / 'shape.cdae')
-    if has_candidate and status.get('proof') == 0:
+    candidate_path = '/candidate/' + filename if _xml_candidate(authored, candidate, check) else None
+    compiled, proof = _compile_with_game(executable, current, '/authored/' + filename, check, candidate_path)
+    if candidate_path is not None and proof == 0:
         digest = hashlib.sha256(shape_body(compiled)).digest()
         if digest == hashlib.sha256(shape_body(_read_compiled(current / 'proof.cdae'))).digest():
             os.replace(candidate, output)
@@ -173,33 +179,88 @@ end)
     write_collada(compiled, output, check)
 
 
-def _decode_compiled(archive, member, output, check):
+def _import_dts(archive, member, work, output, check):
     from beamxp.core.cached_collada import MAX_BODY, write_collada
 
     if archive.getinfo(member).file_size > MAX_BODY:
         raise ValueError("Compiled shape exceeds the supported size")
     check()
-    write_collada(archive.read(member), output, check)
+    executable = _game_executable()
+    # 2026-11-30: The native compiler accepts legacy Torque geometry with a
+    # .dts input name, including binaries originally published under .cdae.
+    with temporary_directory(dir=work) as profile:
+        current = profile / 'current'
+        current.mkdir()
+        with archive.open(member) as source, (current / 'input.dts').open('wb') as private:
+            _copy(source, private, check)
+        compiled, _ = _compile_with_game(executable, current, '/input.dts', check)
+        write_collada(compiled, output, check)
+
+
+def _compiled_format(prefix, file_size):
+    """Select the binary reader, or defer a packed legacy shape to BeamNG."""
+    from beamxp.core.cached_collada import MAX_BODY
+
+    if file_size > MAX_BODY:
+        raise ValueError("Compiled shape exceeds the supported size")
+    # 2026-11-30: BeamNG shape files carry the format version in the low byte
+    # of the first word. Both .dts and .cdae occur with either layout.
+    if len(prefix) < 4:
+        raise ValueError("Incomplete CDAE/DTS header")
+    if prefix[0] == 26:
+        from beamxp.core import cached_dts
+
+        return cached_dts
+    if prefix[0] == 31:
+        from beamxp.core import cached_collada
+
+        return cached_collada
+    # 2026-11-30: Torque TSShape::read uses three contiguous packed buffers
+    # (offsets in 32-bit words) in legacy versions from 19 onwards.
+    if 19 <= prefix[0] < 31 and len(prefix) >= 16:
+        words, start16, start8 = struct.unpack_from('<III', prefix, 4)
+        if 0 < start16 <= start8 <= words and 16 + 4 * words + 4 <= file_size:
+            return None
+    raise ValueError(f"Unsupported compiled shape version {prefix[0]}")
+
+
+def compiled_alias_candidates(archive, member):
+    info = archive.getinfo(member)
+    with archive.open(info) as source:
+        decoder = _compiled_format(source.peek(16), info.file_size)
+        return decoder.compiled_alias_candidates(source, info.file_size) if decoder else None
+
+
+def _decode_compiled(archive, member, output, check, work):
+    info = archive.getinfo(member)
+    with archive.open(info) as source, io.BytesIO() as data:
+        decoder = _compiled_format(source.peek(16), info.file_size)
+        if decoder:
+            _copy(source, data, check)
+            decoder.write_collada(data.getvalue(), output, check)
+            return
+    _import_dts(archive, member, work, output, check)
 
 
 def _resolve(archive, member, work, output, check):
-    if member.lower().endswith('.cdae'):
-        _decode_compiled(archive, member, output, check)
+    if member.lower().endswith(('.cdae', '.dts')):
+        _decode_compiled(archive, member, output, check, work)
         return
-    # 2026-11-30: ge/extensions/util/compileMeshes.lua:work derives the
-    # compiled path by replacing the source's extension in the same directory.
-    sibling = PurePosixPath(member).with_suffix('.cdae').as_posix().casefold()
-    name = next((i for i in archive.infolist() if i.filename.casefold() == sibling), None)
-    if name is None:
+    # 2026-11-30: compileMeshes.lua:work derives this companion from the DAE.
+    # Same-stem DTS files can supply independent flexbodies in the same vehicle.
+    stem = member.replace('\\', '/').rsplit('.', 1)[0].casefold()
+    sibling = next((name for name in archive.namelist()
+                    if name.replace('\\', '/').casefold() == stem + '.cdae'), None)
+    if sibling is None:
         _import_source(archive, member, work, output, check)
         return
     try:
-        _decode_compiled(archive, name.filename, output, check)
+        _decode_compiled(archive, sibling, output, check, work)
     except (ValueError, zipfile.BadZipFile, zlib.error, EOFError) as exc:
         try:
             _import_source(archive, member, work, output, check)
         except (ValueError, OSError, zipfile.BadZipFile, zlib.error, EOFError) as native:
-            raise ValueError(f"{name.filename}: {exc}. Authored mesh: {native}") from native
+            raise ValueError(f"{sibling}: {exc}. Authored mesh: {native}") from native
 
 
 def _prune(keep):
@@ -242,7 +303,7 @@ def _prepared_source(archive, member, key, check):
     try:
         return (CACHE_DIR / (key + '.dae')).open('rb')
     except FileNotFoundError:
-        if member.lower().endswith('.cdae'):
+        if member.lower().endswith(('.cdae', '.dts')):
             return _recover(archive, member, key, None, check)
         return None
 

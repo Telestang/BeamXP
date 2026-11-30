@@ -996,7 +996,7 @@ def scan_vehicle_archive(
         )
     )
     if not dae_members:
-        raise ValueError("The archive contains no DAE or CDAE files.")
+        raise ValueError("The archive contains no DAE, CDAE or DTS files.")
 
     return VehicleArchive(
         path=ordered_paths[0],
@@ -1033,14 +1033,17 @@ def scan_vehicle_archive(
 def extract_archive_member(archive: VehicleArchive, member: str) -> Path:
     """Extract one indexed member into the archive's temporary workspace."""
     from beamxp.core.archive_extraction import extract_member
+    from beamxp.core.files import shape_member_suffix
 
     normalised = _normalise_archive_member(member)
     actual = archive.member_by_lower.get(normalised.lower())
     if actual is None:
         raise FileNotFoundError(f"ZIP member not found: {member}")
     target = archive.workspace.joinpath(*PurePosixPath(actual).parts)
-    if actual.lower().endswith('.cdae'):
-        target = (archive.workspace / '.beamxp-compiled' / PurePosixPath(actual)).with_suffix('.dae')
+    suffix = shape_member_suffix(actual)
+    if suffix and suffix != '.dae':
+        directory = '.beamxp-compiled' if suffix == '.cdae' else '.beamxp-dts'
+        target = (archive.workspace / directory / PurePosixPath(actual)).with_suffix('.dae')
     target.resolve().relative_to(archive.workspace.resolve())
     source_zip = archive.member_source_zips.get(actual, archive.path)
     return extract_member(source_zip, actual, target, archive.workspace)

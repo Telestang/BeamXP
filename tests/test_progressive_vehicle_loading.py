@@ -93,6 +93,7 @@ def test_stages_keep_rows_preview_choice_camera_and_busy_state_until_complete():
 def test_stale_and_shutdown_stages_cannot_change_current_ui(closing, sequence):
     app, payload = presentation_app()
     app._closing, app.vehicle_load_seq, app._vehicle_analysis_seq = closing, sequence, 7
+    VehicleWorkflowMixin._handle_vehicle_load_progress(app, (7, "Loading old mesh"))
     VehicleWorkflowMixin._handle_vehicle_load_ready(app, payload)
     VehicleWorkflowMixin._handle_vehicle_load_recommendations(app, (7, [], None))
     VehicleWorkflowMixin._handle_vehicle_load_success(app, payload)
@@ -101,6 +102,7 @@ def test_stale_and_shutdown_stages_cannot_change_current_ui(closing, sequence):
     app._apply_recommendations.assert_not_called()
     app._set_load_busy.assert_not_called()
     app._show_error.assert_not_called()
+    app.status_var.set.assert_not_called()
 
 
 def test_analysis_failure_keeps_loaded_vehicle_and_releases_editing():
@@ -114,7 +116,7 @@ def test_analysis_failure_keeps_loaded_vehicle_and_releases_editing():
     app.status_var.set.assert_called_with("Vehicle loaded; recommendation analysis failed")
 
 
-@pytest.mark.parametrize("kind", ["vehicle_load_ready", "vehicle_load_recommendations", "part_table_progress"])
+@pytest.mark.parametrize("kind", ["vehicle_load_progress", "vehicle_load_ready", "vehicle_load_recommendations", "part_table_progress"])
 def test_dispatch_of_load_stage_does_not_finish_the_foreground_job(kind):
     app = Mock()
     WorkerHandlersMixin._handle_worker_message(app, kind, "stage")

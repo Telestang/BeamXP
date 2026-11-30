@@ -237,6 +237,53 @@ def test_unusable_companion_retries_the_authored_mesh(tmp_path, monkeypatch):
     assert parse_dae(path, MEMBER).getroot().tag == 'recovered'
 
 
+def test_recovery_keeps_same_stem_dts_independent_of_authored_shape(tmp_path, monkeypatch):
+    shared = 'vehicles/common/controls/panel'
+    path = tmp_path / 'vehicle.zip'
+    with zipfile.ZipFile(path, 'w') as archive:
+        archive.writestr(MEMBER, b'<broken')
+        archive.writestr(MEMBER[:-4] + '.cdae', b'bad')
+        archive.writestr(MEMBER[:-4] + '.CACHED.DTS', compiled_shape(name='local_panel'))
+        archive.writestr(shared + '.cdae', b'bad')
+        archive.writestr(shared + '.dts', compiled_shape(name='shared_panel'))
+    def native(archive, member, work, output, check):
+        assert member == MEMBER
+        cached_collada.write_collada(compiled_shape(name='authored'), output, check)
+    monkeypatch.setattr(shape_source, '_import_source', native)
+    assert parse_dae(path, MEMBER).find('.//{*}node[@name="authored"]') is not None
+    assert parse_dae(path, MEMBER[:-4] + '.CACHED.DTS').find('.//{*}node[@name="local_panel"]') is not None
+    found, _, _ = load_common_dae_objects([path], {'shared_panel'}, {})
+    assert 'shared_panel' in found
+
+
+def test_other_legacy_dts_uses_native_compiler_for_lookup_and_extraction(tmp_path, monkeypatch):
+    member = 'vehicles/common/wheel.cached.dts'
+    source = tmp_path / 'library.zip'
+    with zipfile.ZipFile(source, 'w') as archive:
+        archive.writestr(member, struct.pack('<5I', 25, 1, 1, 1, 0) + bytes(4))
+    def native(archive, selected, work, output, check):
+        assert selected == member
+        cached_collada.write_collada(compiled_shape(name='wheel'), output, check)
+    compiler = Mock(side_effect=native)
+    monkeypatch.setattr(shape_source, '_import_dts', compiler)
+    found, _, _ = load_common_dae_objects([source], {'wheel'}, {})
+    assert 'wheel' in found
+    assert extract_member(source, member, tmp_path / 'wheel.dae', tmp_path).exists()
+    compiler.assert_called_once()
+
+
+def test_shared_lookup_respects_dts_virtual_paths_across_mounts(tmp_path):
+    mod, stock = tmp_path / 'mod.zip', tmp_path / 'stock.zip'
+    wheel = 'vehicles/common/wheels/alloy.dts'
+    with zipfile.ZipFile(mod, 'w') as archive:
+        archive.writestr(wheel, compiled_shape(name='mod_wheel'))
+    with zipfile.ZipFile(stock, 'w') as archive:
+        archive.writestr(wheel.upper(), compiled_shape(name='hidden_wheel'))
+        archive.writestr(wheel[:-4] + '.cached.dts', compiled_shape(name='other_wheel'))
+    objects, _, _ = load_common_dae_objects([mod, stock], {'mod_wheel', 'hidden_wheel', 'other_wheel'}, {})
+    assert set(objects) == {'mod_wheel', 'other_wheel'}
+
+
 @pytest.mark.parametrize('mode,expected', [
     (1, [[0, 2, 1], [2, 3, 1]]),
     (2, [[0, 2, 1], [0, 3, 2]]),
@@ -272,14 +319,17 @@ def test_native_importer_decides_which_malformed_sources_can_load(tmp_path):
 
 @installed_trucks
 def test_compiled_truck_body_matches_authored_triangle_corners():
-    from scipy.spatial import cKDTree
-
     with zipfile.ZipFile(os.environ['BEAMXP_TEST_TRUCK_ARCHIVE']) as stock:
         stem = 'vehicles/us_semi/cargobox/cargobox'
         authored = geometry_from_root(ET.fromstring(stock.read(stem + '.dae')))
         recovered = io.BytesIO()
         cached_collada.write_collada(stock.read(stem + '.cdae'), recovered)
     shape = geometry_from_root(ET.fromstring(recovered.getvalue()))
+    assert_same_triangle_corners(authored, shape)
+
+
+def assert_same_triangle_corners(authored, shape):
+    from scipy.spatial import cKDTree
 
     def material_corners(scene, node):
         (world, gid), = scene.nodes[node]

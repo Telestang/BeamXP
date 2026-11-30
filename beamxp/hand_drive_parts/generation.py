@@ -2878,11 +2878,14 @@ def preview_node_names(obj: DaeObject) -> list[str]:
 
 def extract_preview_dae(zip_path: Path, dae_path: str, cache_dir: Path, *, cancel_check=None) -> Path:
     from beamxp.core.archive_extraction import extract_member
+    from beamxp.core.files import dts_workspace_name
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{Path(zip_path).stem}__{dae_path}")
     if not stem.lower().endswith(".dae"):
         stem += ".dae"
+    if dae_path.lower().endswith(".dts"):
+        stem = dts_workspace_name(zip_path, dae_path) + ".dae"
     target = cache_dir / stem
     return extract_member(zip_path, dae_path, target, cache_dir, check=cancel_check or (lambda: None))
 

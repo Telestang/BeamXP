@@ -45,7 +45,7 @@ import numpy as np
 
 from beamxp import transform_helpers
 from beamxp.core import shape_source
-from beamxp.core.files import vehicle_shape_members
+from beamxp.core.files import shape_member_key, vehicle_shape_members
 
 NS = transform_helpers.NS
 
@@ -431,6 +431,7 @@ def load_common_dae_objects(
     found_objects: dict[str, DaeObject] = {}
     found_previews: dict[str, dict[str, object]] = {}
     found_paths: set[str] = set()
+    mounted = set()
 
     for candidate_zip in zip_candidates:
         check()
@@ -447,15 +448,16 @@ def load_common_dae_objects(
                 check()
                 if not still_missing:
                     break
+                key = shape_member_key(dae_path)
+                if key in mounted:
+                    continue
+                mounted.add(key)
                 try:
                     data = None
-                    if dae_path.lower().endswith('.cdae'):
-                        from beamxp.core.cached_collada import compiled_alias_candidates
-
-                        info = zf.getinfo(dae_path)
-                        with zf.open(info) as source:
-                            if still_missing.isdisjoint(compiled_alias_candidates(source, info.file_size)):
-                                continue
+                    if dae_path.lower().endswith(('.cdae', '.dts')):
+                        aliases = shape_source.compiled_alias_candidates(zf, dae_path)
+                        if aliases is not None and still_missing.isdisjoint(aliases):
+                            continue
                     else:
                         try:
                             data = zf.read(dae_path)

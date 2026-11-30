@@ -2400,6 +2400,7 @@ def _vanilla_plate_mesh_sort_key(item: _VanillaPlateMesh) -> tuple[object, ...]:
 def _vanilla_plate_mesh_catalog(context) -> list[_VanillaPlateMesh]:
     """Discover the shared physical plate meshes from BeamNG's common.zip."""
     from beamxp import hand_drive_core as core
+    from beamxp.core.files import shape_member_suffix
 
     cached = getattr(context, "_bhdc_vanilla_plate_meshes", None)
     if isinstance(cached, list):
@@ -2409,7 +2410,7 @@ def _vanilla_plate_mesh_catalog(context) -> list[_VanillaPlateMesh]:
     for candidate_zip in core.common_zip_candidates(context.source_zip):
         for dae_path in core.common_dae_paths(candidate_zip):
             path_lower = dae_path.lower()
-            if "licenseplate" not in path_lower and not path_lower.endswith(("/empty.dae", "/empty.cdae")):
+            if "licenseplate" not in path_lower and not path_lower.endswith("/empty" + shape_member_suffix(path_lower)):
                 continue
             try:
                 objects = core.list_dae_objects_for_file(candidate_zip, dae_path)
