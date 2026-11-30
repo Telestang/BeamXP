@@ -11,6 +11,7 @@ import numpy as np
 
 from beamxp.conversion_preparation import snapshot_key
 from beamxp.core.artifact_lock import preparation_lock
+from beamxp.core.shape_source import copy_member
 from beamxp.core.temporary_work import temporary_directory
 from beamxp.jbeam_preparation import PreparedStructure, _atomic_write, _stamp
 from beamxp.jbeam_structures import StructurePlan
@@ -37,8 +38,8 @@ def crossing_exhaust(context, mesh, nodes, rows, owner, check):
     obj = context.objects[mesh]
     with temporary_directory() as temporary:
         path = Path(temporary)/'source.dae'
-        with zipfile.ZipFile(obj.dae_source_zip or context.source_zip) as archive:
-            path.write_bytes(archive.read(obj.dae_path))
+        with zipfile.ZipFile(obj.dae_source_zip or context.source_zip) as archive, path.open('wb') as output:
+            copy_member(archive, obj.dae_path, output, check)
         original = load(path, obj.id)
         try:
             loops = ordered_loops(original, nodes[start].position, nodes[finish].position, check)
@@ -212,8 +213,9 @@ def prepare(core, context, conversion, config, *, inputs, authored, check):
                 check()
                 mesh = entry['mesh']; obj = context.objects[mesh]
                 start, finish, evidence = attachment_ends(core, nodes, rows, owner, baseline.plan, provisional.object_modes)
-                with zipfile.ZipFile(obj.dae_source_zip or context.source_zip) as archive:
-                    source = work/'source.dae'; source.write_bytes(archive.read(obj.dae_path))
+                source = work/'source.dae'
+                with zipfile.ZipFile(obj.dae_source_zip or context.source_zip) as archive, source.open('wb') as output:
+                    copy_member(archive, obj.dae_path, output, check)
                 original = load(source, obj.id)
                 result, geometry = construct_outward(original, start, finish, check=check)
                 map_extension(original, result, geometry)

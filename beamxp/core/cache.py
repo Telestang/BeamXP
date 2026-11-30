@@ -43,7 +43,8 @@ from beamxp.core.models import VehicleContext
 # 2026-11-16: 21 includes section node transforms in resolved nodes and meshes.
 # 2026-11-18: 22 includes mesh nodes with an omitted identity transform (GPS).
 # 2026-11-18: 23 retains nested component tables in expression scopes.
-CONTEXT_CACHE_VERSION = 23
+# 2026-11-30: Older inventories can omit recoverable meshes from common DAEs.
+CONTEXT_CACHE_VERSION = 24
 HAND_DETECTION_CACHE_VERSION = 1
 # Bump when the mesh numbering or the flexbody/prop role split changes shape or
 # meaning, so an existing project stops reusing what the old rule produced.

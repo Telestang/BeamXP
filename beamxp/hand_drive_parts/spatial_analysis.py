@@ -1260,11 +1260,13 @@ def mesh_material_symbols(context: VehicleContext) -> dict[str, tuple[str, ...]]
         elif materials:
             symbols[object_id] = tuple(materials)
     if missing and not symbols:
+        from beamxp.core.shape_source import parse_member
+
         try:
             with zipfile.ZipFile(context.source_zip) as zf:
                 for dae_path in context.dae_paths:
                     try:
-                        tree = ET.parse(io.BytesIO(zf.read(dae_path)))
+                        tree = parse_member(zf, dae_path)
                     except Exception:
                         continue
                     for node in tree.getroot().findall(".//c:node", NS):

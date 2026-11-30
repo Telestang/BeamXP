@@ -3865,6 +3865,8 @@ def _sampled_u_centre(context: VehicleContext, symbols: set[str]) -> float | Non
     """
     if not symbols:
         return None
+    from beamxp.core.shape_source import parse_member
+
     wanted = {symbol.lower() for symbol in symbols}
     wanted |= {f"{symbol}-material" for symbol in wanted}
     lowest = highest = None
@@ -3875,8 +3877,7 @@ def _sampled_u_centre(context: VehicleContext, symbols: set[str]) -> float | Non
     with archive:
         for dae_path in context.dae_paths:
             try:
-                with archive.open(dae_path) as handle:
-                    root = ET.parse(handle).getroot()
+                root = parse_member(archive, dae_path).getroot()
             except Exception:
                 continue
             for mesh in root.iter(f"{{{NS['c']}}}mesh"):

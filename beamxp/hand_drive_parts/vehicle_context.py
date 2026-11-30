@@ -216,7 +216,7 @@ def load_vehicle_context(
     for dae_path in dae_paths:
         check()
         # Parse once and feed both helpers; each used to re-parse the file.
-        tree = parse_dae(source_zip, dae_path)
+        tree = parse_dae(source_zip, dae_path, cancel_check=check)
         for object_id, obj in dae_objects_from_tree(
             tree, dae_path, dae_source_zip=source_zip
         ).items():

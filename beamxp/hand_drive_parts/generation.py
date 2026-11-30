@@ -2876,21 +2876,15 @@ def preview_node_names(obj: DaeObject) -> list[str]:
     return node_names
 
 
-def extract_preview_dae(zip_path: Path, dae_path: str, cache_dir: Path) -> Path:
+def extract_preview_dae(zip_path: Path, dae_path: str, cache_dir: Path, *, cancel_check=None) -> Path:
+    from beamxp.core.archive_extraction import extract_member
+
     cache_dir.mkdir(parents=True, exist_ok=True)
     stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{Path(zip_path).stem}__{dae_path}")
     if not stem.lower().endswith(".dae"):
         stem += ".dae"
     target = cache_dir / stem
-    try:
-        if target.exists() and target.stat().st_mtime_ns >= Path(zip_path).stat().st_mtime_ns:
-            return target
-    except OSError:
-        pass
-    with zipfile.ZipFile(zip_path) as zf:
-        data = zf.read(dae_path)
-    target.write_bytes(data)
-    return target
+    return extract_member(zip_path, dae_path, target, cache_dir, check=cancel_check or (lambda: None))
 
 
 def _skipped_preview_meshes(skipped, instances):
@@ -3882,7 +3876,8 @@ def full_vehicle_preview_payload(
 
     cache_dir = context.project_dir / "blender_preview" / "dae_cache"
     for entry in dae_entries:
-        entry["path"] = str(extract_preview_dae(Path(str(entry["zip"])), str(entry["dae_path"]), cache_dir))
+        entry["path"] = str(extract_preview_dae(Path(str(entry["zip"])), str(entry["dae_path"]),
+                                                cache_dir, cancel_check=cancel_check))
 
     output_name = config_name if target_hand is None else variant_output_name(config_name, target_hand)
     from beamxp.preview_appearance import appearance_inputs

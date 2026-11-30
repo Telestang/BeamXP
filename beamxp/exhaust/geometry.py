@@ -11,6 +11,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
 
 from beamxp.core.artifact_lock import preparation_lock
+from beamxp.core.shape_source import copy_member
 from beamxp.core.temporary_work import temporary_directory
 
 from .mesh_io import load, write_dae
@@ -83,7 +84,8 @@ def prepare_geometry(context, mesh_id, flow_start, flow_finish, check=lambda: No
             with temporary_directory(dir=folder) as temporary:
                 work = Path(temporary)
                 source = work/'source.dae'
-                source.write_bytes(z.read(obj.dae_path))
+                with source.open('wb') as output:
+                    copy_member(z, obj.dae_path, output, check)
                 original = load(source, obj.id)
                 inlet_seed, outlet_seed = oriented_seeds(original, np.array(flow_start), np.array(flow_finish))
                 inlet, outlet, bridge, centers, selection = select_splice(

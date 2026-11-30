@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import re
 import zipfile
+import zlib
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -43,6 +44,7 @@ from xml.etree import ElementTree as ET
 import numpy as np
 
 from beamxp import transform_helpers
+from beamxp.core import shape_source
 
 NS = transform_helpers.NS
 
@@ -104,9 +106,9 @@ def _portable_source_images(root: ET.Element, archive: zipfile.ZipFile, dae_path
         source.text = quote("/" + resolved if resolved else name, safe="/")
 
 
-def parse_dae(source_zip: Path, dae_path: str, *, portable_images: bool = False) -> ET.ElementTree:
-    with zipfile.ZipFile(source_zip) as zf, zf.open(dae_path) as fh:
-        tree = ET.parse(fh)
+def parse_dae(source_zip: Path, dae_path: str, *, portable_images: bool = False, cancel_check=None) -> ET.ElementTree:
+    with zipfile.ZipFile(source_zip) as zf:
+        tree = shape_source.parse_member(zf, dae_path, cancel_check or (lambda: None))
         if portable_images:
             _portable_source_images(tree.getroot(), zf, dae_path)
         return tree
@@ -454,16 +456,18 @@ def load_common_dae_objects(
                     break
                 try:
                     data = zf.read(dae_path)
-                except Exception:
-                    continue
-                if still_missing.isdisjoint(dae_alias_candidates(data)):
+                except (zipfile.BadZipFile, EOFError, zlib.error):
+                    data = None
+                if data is not None and still_missing.isdisjoint(dae_alias_candidates(data)):
                     continue
 
                 try:
-                    tree = ET.ElementTree(ET.fromstring(data))
+                    tree = shape_source.parse_member(zf, dae_path, check, data=data)
                     file_objects = dae_objects_from_tree(
                         tree, dae_path, dae_source_zip=candidate_zip
                     )
+                except CancelledError:
+                    raise
                 except Exception:
                     continue
                 matched_ids = sorted(

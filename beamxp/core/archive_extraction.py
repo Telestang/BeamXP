@@ -24,16 +24,21 @@ def _members(source, stamp):
         return {entry.filename: (entry.CRC, entry.file_size) for entry in archive.infolist()}
 
 
-def extract_member(source, member, target, workspace):
+def extract_member(source, member, target, workspace, *, check=lambda: None):
     source, target, workspace = Path(source), Path(target), Path(workspace)
     target.resolve().relative_to(workspace.resolve())
     source = source.resolve()
     key = hashlib.sha256(str(target.resolve()).casefold().encode()).hexdigest()
     directory = workspace / ".beamxp-extraction"
     manifest = directory / f"{key}.json"
-    with preparation_lock(directory, key):
+    with preparation_lock(directory, key, check):
         source_stamp = _stamp(source)
-        if stock_name(member):
+        is_dae = member.lower().endswith('.dae')
+        if is_dae:
+            from beamxp.core import shape_source
+
+            identity = [3, shape_source.RECOVERY_VERSION, str(source), member, list(source_stamp)]
+        elif stock_name(member):
             identity = [2, str(source), member, racing_checksums(source)[member]]
         else:
             crc, size = _members(source, source_stamp)[member]
@@ -47,13 +52,17 @@ def extract_member(source, member, target, workspace):
         target.parent.mkdir(parents=True, exist_ok=True)
         pending = None
         try:
-            with (zipfile.ZipFile(source) as archive, archive.open(member) as handle,
+            with (zipfile.ZipFile(source) as archive,
                   tempfile.NamedTemporaryFile(dir=target.parent, prefix=".bx-", suffix=".pending",
                                               delete=False) as output):
                 pending = Path(output.name)
-                shutil.copyfileobj(handle, output, length=1024 * 1024)
+                if is_dae:
+                    shape_source.copy_member(archive, member, output, check)
+                else:
+                    with archive.open(member) as handle:
+                        shutil.copyfileobj(handle, output, length=1024 * 1024)
             if _stamp(source) != source_stamp:
-                raise RuntimeError("Texture source archive changed during extraction")
+                raise RuntimeError("Source archive changed during extraction")
             os.replace(pending, target)
             record = {"source": identity, "file": list(_stamp(target))}
             # 2026-11-09: A missing/interrupted manifest means re-extract, never
