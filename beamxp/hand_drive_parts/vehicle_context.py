@@ -7,6 +7,7 @@ Original source lines 2576-3208. Import the public orchestration module
 from __future__ import annotations
 
 import re
+import zipfile
 from pathlib import Path
 from beamxp import transform_helpers
 from beamxp.core import cache as context_cache
@@ -72,6 +73,7 @@ from beamxp.core.files import (
     vehicle_catalog_entry_for_id,
     vehicle_ids_in_zip,
     vehicle_prefix,
+    vehicle_shape_members,
     write_bytes_file,
     write_text_file,
     write_xml_tree,
@@ -184,7 +186,7 @@ def load_vehicle_context(
     source_zip = Path(source_zip)
     vehicle_ids = vehicle_ids_in_zip(source_zip)
     if not vehicle_ids:
-        raise RuntimeError(f"No BeamNG vehicles with DAE/PC/JBeam files found in {source_zip}")
+        raise RuntimeError(f"No BeamNG vehicles with DAE or CDAE geometry and PC or JBeam files found in {source_zip}")
     selected_vehicle_id = vehicle_id or vehicle_ids[0]
     entry = vehicle_catalog_entry_for_id(source_zip, selected_vehicle_id)
     if entry is None:
@@ -204,12 +206,10 @@ def load_vehicle_context(
     # Upfit bodies live under e.g. vehicles/us_semi/tanker/tanker.dae; without
     # the subdir DAEs those meshes (tanker, cargobox, dump, flatbed, ...) have no
     # geometry and vanish from the preview.
-    dae_paths = direct_vehicle_files(source_zip, source_vehicle_id, ".dae")
-    for path in list_vehicle_files(source_zip, source_vehicle_id, ".dae"):
-        if path not in dae_paths:
-            dae_paths.append(path)
+    with zipfile.ZipFile(source_zip) as archive:
+        dae_paths = vehicle_shape_members(archive, source_vehicle_id, root_first=True)
     if not dae_paths:
-        raise RuntimeError(f"No DAE files found for vehicles/{source_vehicle_id}")
+        raise RuntimeError(f"No DAE or CDAE files found for vehicles/{source_vehicle_id}")
 
     objects: dict[str, DaeObject] = {}
     preview_by_id: dict[str, dict[str, object]] = {}

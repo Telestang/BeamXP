@@ -1,8 +1,11 @@
 import io
+import json
 import os
+import shutil
 import struct
 import zipfile
 from concurrent.futures import CancelledError, ThreadPoolExecutor
+from copy import copy
 from pathlib import Path
 from unittest.mock import Mock
 from xml.etree import ElementTree as ET
@@ -11,10 +14,12 @@ import msgpack
 import numpy as np
 import pytest
 import zstandard
+from PIL import Image
 
 from beamxp.core import cached_collada, shape_source
 from beamxp.core.archive_extraction import extract_member
-from beamxp.core.dae import parse_dae
+from beamxp.core.dae import load_common_dae_objects, parse_dae
+from beamxp.core.files import vehicle_catalog_entries_in_zip, vehicle_shape_members
 from beamxp.mesh_preview import geometry_from_root
 
 MEMBER = 'vehicles/fixture/cab/assembly.dae'
@@ -91,6 +96,89 @@ def test_healthy_source_is_copied_verbatim_then_supersedes_cached_repair(tmp_pat
     write_archive(path, valid, b'invalid compiled shape')
     parse_dae(path, MEMBER)
     assert extract_member(path, MEMBER, target, tmp_path).read_bytes() == valid
+
+
+def test_compiled_only_model_is_selectable_and_mixed_shapes_keep_authored_precedence(tmp_path):
+    path = tmp_path / 'model.zip'
+    with zipfile.ZipFile(path, 'w') as z:
+        z.writestr('vehicles/fixture/standard.pc', '{}')
+        z.writestr('vehicles/fixture/body.CDAE', compiled_shape())
+        z.writestr('vehicles/fixture/cab/trim.cdae', compiled_shape())
+    assert [e.vehicle_id for e in vehicle_catalog_entries_in_zip(path)] == ['fixture']
+    with zipfile.ZipFile(path, 'a') as z:
+        z.writestr('vehicles/fixture/cab/TRIM.dae', '<COLLADA/>')
+        z.writestr('vehicles/fixture/a/TRIM.DAE', '<COLLADA/>')
+        z.writestr('vehicles/fixture/a/trim.CDAE', compiled_shape())
+        z.writestr('vehicles/other/body.dae', '<COLLADA/>')
+        assert vehicle_shape_members(z, 'fixture', root_first=True) == [
+            'vehicles/fixture/body.CDAE', 'vehicles/fixture/a/TRIM.DAE', 'vehicles/fixture/cab/TRIM.dae']
+
+
+@pytest.mark.parametrize('compressed', [False, True])
+def test_shared_compiled_meshes_decode_only_matching_shapes_and_reuse_geometry(tmp_path, monkeypatch, compressed):
+    path = tmp_path / 'common.zip'
+    member = 'vehicles/common/parts/mounted.CDAE'
+    with zipfile.ZipFile(path, 'w') as z:
+        z.writestr('vehicles/common/parts/irrelevant.cdae', compiled_shape(name='other', compress=compressed))
+        z.writestr(member, compiled_shape(name='shared_switch', compress=compressed))
+    decode = Mock(wraps=shape_source._decode_compiled)
+    monkeypatch.setattr(shape_source, '_decode_compiled', decode)
+    monkeypatch.setattr(shape_source, '_import_source', Mock(side_effect=AssertionError('native fallback')))
+    objects, preview, paths = load_common_dae_objects([path], {'shared_switch'}, {})
+    assert paths == [member] and 'shared_switch' in preview
+    assert objects['shared_switch'].dae_path == member and objects['shared_switch'].dae_source_zip == path
+    assert parse_dae(path, member).find('.//{*}node[@name="shared_switch"]') is not None
+    output = extract_member(path, member, tmp_path / 'shared.dae', tmp_path)
+    assert 'shared_switch' in geometry_from_root(ET.parse(output).getroot()).nodes
+    assert [args.args[1] for args in decode.call_args_list] == [member]
+
+
+@pytest.mark.parametrize('compiled,error', [(b'bad', 'Incomplete CDAE'), (compiled_shape(sequences=1), 'Animated')])
+def test_unreadable_compiled_only_member_identifies_shape_without_importing_binary(tmp_path, monkeypatch, compiled, error):
+    member = 'vehicles/car/cab.CDAE'
+    path = tmp_path / 'source.zip'
+    with zipfile.ZipFile(path, 'w') as z:
+        z.writestr(member, compiled)
+    monkeypatch.setattr(shape_source, '_import_source', Mock(side_effect=AssertionError('native fallback')))
+    with pytest.raises(ValueError, match=error) as failure:
+        parse_dae(path, member)
+    assert member in str(failure.value)
+    assert not list(shape_source.CACHE_DIR.glob('*.dae'))
+
+
+def test_texture_pipeline_reads_compiled_only_shapes_and_respects_mount_order(tmp_path):
+    from mesh_segmentation_transform import beamxp_transform_sym_mesh_POC as assets
+
+    path, dependency = tmp_path / 'mod.zip', tmp_path / 'common.zip'
+    compiled = MEMBER[:-4] + '.CDAE'
+    texture = 'vehicles/fixture/cab/panel.png'
+    png = io.BytesIO()
+    Image.new('RGB', (2, 2), (10, 80, 170)).save(png, format='PNG')
+    with zipfile.ZipFile(path, 'w') as z:
+        z.writestr(compiled, compiled_shape(name='mod_switch'))
+        z.writestr(texture, png.getvalue())
+        z.writestr('vehicles/fixture/cab/main.materials.json', json.dumps({
+            'instrument': {'class': 'Material', 'mapTo': 'instrument', 'Stages': [{'baseColorMap': '/' + texture}]}
+        }))
+    with zipfile.ZipFile(dependency, 'w') as z:
+        z.writestr(MEMBER, '<COLLADA/>')
+    for mounts in ([], [dependency]):
+        scanned = assets.scan_vehicle_archive(path, tmp_path / 'assets', mounts)
+        assert scanned.dae_members == (compiled,)
+        local = assets.extract_archive_member(scanned, compiled)
+        assert local.suffix == '.dae'
+        loaded = assets.load_dae(local)
+        switch = next(part for part in loaded.parts if part.node_name == 'mod_switch')
+        assert 'instrument' in assets.material_names_for_part(loaded, switch)
+        binding, = assets.archive_texture_bindings_for_part(scanned, loaded, switch)
+        assert binding.texture_member == texture
+        with Image.open(assets.extract_archive_member(scanned, binding.texture_member)) as image:
+            assert image.getpixel((1, 1)) == (10, 80, 170)
+        if mounts:
+            authored = assets.extract_archive_member(scanned, MEMBER)
+            assert authored != local and authored.read_bytes() == b'<COLLADA/>'
+    first = assets.scan_vehicle_archive(dependency, tmp_path / 'reverse', [path])
+    assert first.dae_members == (MEMBER,)
 
 
 def test_concurrent_loads_share_recovery_and_replacement_invalidates_it(tmp_path, monkeypatch):
@@ -223,14 +311,27 @@ def test_compiled_truck_body_matches_authored_triangle_corners():
 
 
 @installed_trucks
-def test_stock_truck_previews_exports_and_engine_import(tmp_path):
+@pytest.mark.parametrize('compiled_only', [False, True], ids=['authored', 'compiled-only'])
+def test_stock_truck_previews_exports_and_engine_import(tmp_path, compiled_only):
     from beamxp import hand_drive_core as core
     from beamxp.mesh_preview import build_scene, parse_dae_geometry
 
     archive = Path(os.environ['BEAMXP_TEST_TRUCK_ARCHIVE'])
+    if compiled_only:
+        private_zip = tmp_path / archive.name
+        with zipfile.ZipFile(archive) as src, zipfile.ZipFile(private_zip, 'w') as dst:
+            for info in src.infolist():
+                # 2026-11-30: This geometry fixture needs the model, trim and
+                # material definitions. The installed truck also has a damaged DDS.
+                if info.filename.lower().endswith(('.cdae', '.pc', '.jbeam', '.json', '.lua')):
+                    with src.open(info) as source, dst.open(copy(info), 'w') as target:
+                        shutil.copyfileobj(source, target, 1024 * 1024)
+        archive = private_zip
     for vehicle, trim, dash in [('us_semi', 't82_base', 'longnose_dash'),
                                 ('us_semi_tc-series', 'tc82_base', 'cabover_dash')]:
         context = core.load_vehicle_context(archive, vehicle, use_cache=False)
+        if compiled_only:
+            assert context.objects[dash].dae_path == 'vehicles/us_semi/us_semi.cdae'
         assert context.project_dir.is_relative_to(Path(os.environ['BEAMXP_SCRATCH_DIR']))
         conversion = core.base_conversion_config(context)
         core.set_variant_build_mode(conversion['variants'][trim], core.BUILD_CONVERTED)
@@ -243,6 +344,7 @@ def test_stock_truck_previews_exports_and_engine_import(tmp_path):
         result = core.build_batch(context, conversion, write_zip=False, install=False, save_project_config=False)
         assert result.generated_configs == [trim + '_rhd']
         output, = result.generated_daes
+        assert output.suffix == '.dae'
         authored = parse_dae_geometry(output)
         mesh, = [name for name in authored.nodes if dash in name and authored.nodes[name]]
 

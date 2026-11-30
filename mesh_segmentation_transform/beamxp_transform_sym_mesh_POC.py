@@ -772,6 +772,7 @@ def scan_vehicle_archive(
     """
     _ensure_repo_root_on_sys_path()
     from beamxp.core.beam_json import parse_beamng_json
+    from beamxp.core.files import collada_members
     from beamxp.core.material_script import parse_material_script
 
     ordered_paths: list[Path] = []
@@ -799,6 +800,7 @@ def scan_vehicle_archive(
 
     workspace = workspace or Path(tempfile.mkdtemp(prefix="beamxp_vehicle_zip_"))
     members: list[str] = []
+    shape_members: dict[str, str] = {}
     sizes: dict[str, int] = {}
     member_by_lower: dict[str, str] = {}
     member_source_zips: dict[str, Path] = {}
@@ -844,6 +846,11 @@ def scan_vehicle_archive(
                 member_by_lower[key] = member
                 member_source_zips[member] = archive_path
                 member_archive_indices[member] = archive_index
+
+            # 2026-11-30: A higher-priority archive can supply just a compiled
+            # shape where a lower-priority archive also contains authored XML.
+            for stem, member in collada_members(archive_members).items():
+                shape_members.setdefault(stem, member)
 
             # 2026-09-18: ge/main.lua/loadDirRec loads legacy scripts first,
             # then JSON definitions replace same-named legacy materials.
@@ -980,7 +987,7 @@ def scan_vehicle_archive(
                         if trigger_key and trigger_key not in values:
                             values.append(trigger_key)
 
-    dae_members = [member for member in members if member.lower().endswith(".dae")]
+    dae_members = list(shape_members.values())
     dae_members.sort(
         key=lambda member: (
             -sizes.get(member, 0),
@@ -989,7 +996,7 @@ def scan_vehicle_archive(
         )
     )
     if not dae_members:
-        raise ValueError("The archive contains no .dae files.")
+        raise ValueError("The archive contains no DAE or CDAE files.")
 
     return VehicleArchive(
         path=ordered_paths[0],
@@ -1032,6 +1039,8 @@ def extract_archive_member(archive: VehicleArchive, member: str) -> Path:
     if actual is None:
         raise FileNotFoundError(f"ZIP member not found: {member}")
     target = archive.workspace.joinpath(*PurePosixPath(actual).parts)
+    if actual.lower().endswith('.cdae'):
+        target = (archive.workspace / '.beamxp-compiled' / PurePosixPath(actual)).with_suffix('.dae')
     target.resolve().relative_to(archive.workspace.resolve())
     source_zip = archive.member_source_zips.get(actual, archive.path)
     return extract_member(source_zip, actual, target, archive.workspace)

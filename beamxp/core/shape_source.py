@@ -173,9 +173,19 @@ end)
     write_collada(compiled, output, check)
 
 
-def _resolve(archive, member, work, output, check):
+def _decode_compiled(archive, member, output, check):
     from beamxp.core.cached_collada import MAX_BODY, write_collada
 
+    if archive.getinfo(member).file_size > MAX_BODY:
+        raise ValueError("Compiled shape exceeds the supported size")
+    check()
+    write_collada(archive.read(member), output, check)
+
+
+def _resolve(archive, member, work, output, check):
+    if member.lower().endswith('.cdae'):
+        _decode_compiled(archive, member, output, check)
+        return
     # 2026-11-30: ge/extensions/util/compileMeshes.lua:work derives the
     # compiled path by replacing the source's extension in the same directory.
     sibling = PurePosixPath(member).with_suffix('.cdae').as_posix().casefold()
@@ -184,9 +194,7 @@ def _resolve(archive, member, work, output, check):
         _import_source(archive, member, work, output, check)
         return
     try:
-        if name.file_size > MAX_BODY:
-            raise ValueError("Compiled shape exceeds the supported size")
-        write_collada(archive.read(name), output, check)
+        _decode_compiled(archive, name.filename, output, check)
     except (ValueError, zipfile.BadZipFile, zlib.error, EOFError) as exc:
         try:
             _import_source(archive, member, work, output, check)
@@ -223,16 +231,19 @@ def _recover(archive, member, key, original, check):
                     check()
                     os.replace(pending, target)
             except (ValueError, OSError, zipfile.BadZipFile, EOFError, zlib.error) as exc:
-                raise ValueError(f"{archive.filename} / {member}: {original}. Shape recovery failed: {exc}") from exc
+                reason = f"{original}. Shape recovery failed: {exc}" if original is not None else str(exc)
+                raise ValueError(f"{archive.filename} / {member}: {reason}") from exc
             _prune(target)
-            logging.getLogger(__name__).info("Recovered %s / %s after %s", archive.filename, member, original)
+            logging.getLogger(__name__).info("Prepared COLLADA geometry for %s / %s", archive.filename, member)
         return target.open('rb')
 
 
-def _cached(key):
+def _prepared_source(archive, member, key, check):
     try:
         return (CACHE_DIR / (key + '.dae')).open('rb')
     except FileNotFoundError:
+        if member.lower().endswith('.cdae'):
+            return _recover(archive, member, key, None, check)
         return None
 
 
@@ -240,7 +251,7 @@ def parse_member(archive, member, check=lambda: None, *, data=None):
     check()
     key = _identity(archive, member)
     valid = _validated(key)
-    cached = None if valid.is_set() else _cached(key)
+    cached = None if valid.is_set() else _prepared_source(archive, member, key, check)
     if cached:
         with cached:
             return _parse(cached, check)
@@ -261,7 +272,7 @@ def copy_member(archive, member, output, check=lambda: None):
     check()
     key = _identity(archive, member)
     valid = _validated(key)
-    cached = None if valid.is_set() else _cached(key)
+    cached = None if valid.is_set() else _prepared_source(archive, member, key, check)
     if cached:
         with cached:
             _copy(cached, output, check)

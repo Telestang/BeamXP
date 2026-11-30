@@ -13,22 +13,55 @@ from scipy.spatial.transform import Rotation
 MAX_BODY = 512 * 1024**2
 
 
-def shape_body(data):
-    if len(data) < 8:
+def _header_size(prefix, file_size):
+    if len(prefix) < 8:
         raise ValueError("Incomplete CDAE header")
-    version, size = struct.unpack_from('<II', data)
-    if version & 255 != 31 or size > len(data) - 8:
+    version, size = struct.unpack_from('<II', prefix)
+    if version & 255 != 31 or size > file_size - 8:
         raise ValueError(f"Unsupported CDAE header (shape version {version & 255})")
-    header = msgpack.unpackb(data[8:8 + size])
-    body = memoryview(data)[8 + size:]
-    if not isinstance(header, dict) or len(body) != header.get('bodysize') or len(body) > MAX_BODY:
+    return size
+
+
+def _compressed(header_bytes, body_size):
+    header = msgpack.unpackb(header_bytes)
+    if not isinstance(header, dict) or body_size != header.get('bodysize') or body_size > MAX_BODY:
         raise ValueError("Incorrect CDAE body size")
-    if header.get('compression'):
+    return header.get('compression', False)
+
+
+def shape_body(data):
+    size = _header_size(data[:8], len(data))
+    body = memoryview(data)[8 + size:]
+    if _compressed(data[8:8 + size], len(body)):
         frame_size = zstandard.frame_content_size(body)
         if frame_size > MAX_BODY:
             raise ValueError("CDAE geometry exceeds the supported size")
         body = zstandard.ZstdDecompressor().decompress(body, max_output_size=MAX_BODY, allow_extra_data=False)
     return body
+
+
+def _names(stream):
+    return [stream.unpack() for _ in range(stream.unpack())]
+
+
+def compiled_alias_candidates(source, file_size):
+    """Read the shared shape's name table without decoding its meshes."""
+    if file_size > MAX_BODY:
+        raise ValueError("Compiled shape exceeds the supported size")
+
+    def read_names(body):
+        stream = msgpack.Unpacker(body, read_size=16384, max_buffer_size=MAX_BODY)
+        # 2026-11-30: Six header values and nineteen packed vector triples
+        # precede the names table. The bulk vertex data follows the table.
+        for _ in range(6 + 19 * 3):
+            stream.skip()
+        return {alias for name in _names(stream) for alias in (name, name.strip())}
+
+    size = _header_size(source.read(8), file_size)
+    if _compressed(source.read(size), file_size - size - 8):
+        with zstandard.ZstdDecompressor().stream_reader(source, closefd=False) as body:
+            return read_names(body)
+    return read_names(source)
 
 
 def _vector(stream, dtype=None, width=1):
@@ -201,7 +234,7 @@ def _shape_tree(stream, check):
     translations = _vector(stream, '<f4', 3)
     for _ in range(11):
         _vector(stream)
-    names = [stream.unpack() for _ in range(stream.unpack())]
+    names = _names(stream)
     meshes = []
     for _ in range(stream.unpack()):
         check()

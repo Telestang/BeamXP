@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import zipfile
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -235,13 +236,13 @@ def vehicle_catalog_entries_in_zip(source_zip: Path) -> list[VehicleCatalogEntry
                 continue
             vehicle_id, rest = match.groups()
             suffix = Path(rest).suffix.lower()
-            if suffix in {".dae", ".pc", ".jbeam"}:
+            if suffix in {".dae", ".cdae", ".pc", ".jbeam"}:
                 vehicles.setdefault(vehicle_id, set()).add(suffix)
 
         entries: list[VehicleCatalogEntry] = []
         for source_vehicle_id in sorted(vehicles):
             suffixes = vehicles[source_vehicle_id]
-            if ".dae" not in suffixes or (".pc" not in suffixes and ".jbeam" not in suffixes):
+            if suffixes.isdisjoint({".dae", ".cdae"}) or suffixes.isdisjoint({".pc", ".jbeam"}):
                 continue
 
             from beamxp.core.beam_json import load_info
@@ -454,6 +455,29 @@ def read_json_file(path: Path) -> dict[str, object]:
 
 def vehicle_prefix(vehicle_id: str) -> str:
     return f"vehicles/{vehicle_id}"
+
+
+def collada_members(names: Iterable[str]) -> dict[str, str]:
+    """Choose the authored or compiled member for each shape in one archive."""
+    shapes = {}
+    for name in names:
+        stem, dot, suffix = name.replace("\\", "/").casefold().rpartition(".")
+        if not dot or suffix not in {"dae", "cdae"}:
+            continue
+        previous = shapes.get(stem)
+        if previous is None or (suffix == "dae" and previous.casefold().endswith(".cdae")):
+            shapes[stem] = name
+    return shapes
+
+
+def vehicle_shape_members(archive: zipfile.ZipFile, vehicle_id: str, *, root_first: bool = False) -> list[str]:
+    prefix = vehicle_prefix(vehicle_id).casefold() + "/"
+    members = collada_members(name for name in archive.namelist()
+                              if name.replace("\\", "/").casefold().startswith(prefix))
+    # 2026-11-30: Root shapes retain first claim on duplicate mesh names.
+    if root_first:
+        return sorted(members.values(), key=lambda name: ("/" in name[len(prefix):].replace("\\", "/"), name))
+    return sorted(members.values())
 
 
 def list_vehicle_files(source_zip: Path, vehicle_id: str, suffix: str) -> list[str]:

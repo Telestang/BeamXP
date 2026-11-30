@@ -33,7 +33,7 @@ def extract_member(source, member, target, workspace, *, check=lambda: None):
     manifest = directory / f"{key}.json"
     with preparation_lock(directory, key, check):
         source_stamp = _stamp(source)
-        is_dae = member.lower().endswith('.dae')
+        is_dae = member.lower().endswith(('.dae', '.cdae'))
         if is_dae:
             from beamxp.core import shape_source
 

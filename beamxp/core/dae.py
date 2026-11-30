@@ -45,6 +45,7 @@ import numpy as np
 
 from beamxp import transform_helpers
 from beamxp.core import shape_source
+from beamxp.core.files import vehicle_shape_members
 
 NS = transform_helpers.NS
 
@@ -235,13 +236,8 @@ def list_dae_objects_for_path(path: Path) -> dict[str, DaeObject]:
 
 def common_dae_paths(source_zip: Path) -> list[str]:
     try:
-        with zipfile.ZipFile(source_zip) as zf:
-            return sorted(
-                name.replace("\\", "/")
-                for name in zf.namelist()
-                if name.replace("\\", "/").lower().startswith("vehicles/common/")
-                and name.lower().endswith(".dae")
-            )
+        with zipfile.ZipFile(source_zip) as archive:
+            return vehicle_shape_members(archive, "common")
     except Exception:
         return []
 
@@ -440,9 +436,6 @@ def load_common_dae_objects(
         check()
         if not still_missing:
             break
-        paths = common_dae_paths(candidate_zip)
-        if not paths:
-            continue
         try:
             zf = zipfile.ZipFile(candidate_zip)
         except Exception:
@@ -450,18 +443,26 @@ def load_common_dae_objects(
         # One handle for the whole zip: reopening per DAE re-reads the
         # central directory of a multi-hundred-MB archive every time.
         with zf:
-            for dae_path in paths:
+            for dae_path in vehicle_shape_members(zf, "common"):
                 check()
                 if not still_missing:
                     break
                 try:
-                    data = zf.read(dae_path)
-                except (zipfile.BadZipFile, EOFError, zlib.error):
                     data = None
-                if data is not None and still_missing.isdisjoint(dae_alias_candidates(data)):
-                    continue
+                    if dae_path.lower().endswith('.cdae'):
+                        from beamxp.core.cached_collada import compiled_alias_candidates
 
-                try:
+                        info = zf.getinfo(dae_path)
+                        with zf.open(info) as source:
+                            if still_missing.isdisjoint(compiled_alias_candidates(source, info.file_size)):
+                                continue
+                    else:
+                        try:
+                            data = zf.read(dae_path)
+                        except (zipfile.BadZipFile, EOFError, zlib.error):
+                            pass
+                        if data is not None and still_missing.isdisjoint(dae_alias_candidates(data)):
+                            continue
                     tree = shape_source.parse_member(zf, dae_path, check, data=data)
                     file_objects = dae_objects_from_tree(
                         tree, dae_path, dae_source_zip=candidate_zip

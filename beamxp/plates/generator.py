@@ -2409,7 +2409,7 @@ def _vanilla_plate_mesh_catalog(context) -> list[_VanillaPlateMesh]:
     for candidate_zip in core.common_zip_candidates(context.source_zip):
         for dae_path in core.common_dae_paths(candidate_zip):
             path_lower = dae_path.lower()
-            if "licenseplate" not in path_lower and not path_lower.endswith("/empty.dae"):
+            if "licenseplate" not in path_lower and not path_lower.endswith(("/empty.dae", "/empty.cdae")):
                 continue
             try:
                 objects = core.list_dae_objects_for_file(candidate_zip, dae_path)

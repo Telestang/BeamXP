@@ -149,6 +149,8 @@ def generated_dae_output_path(
     dae_path: str,
 ) -> Path:
     source_rel = zip_member_path(dae_path)
+    if source_rel.suffix.lower() == ".cdae":
+        source_rel = source_rel.with_suffix(".dae")
     vehicle_rel = zip_member_path(context.vehicle_path)
     try:
         local_rel = source_rel.relative_to(vehicle_rel)
