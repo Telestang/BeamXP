@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from zipfile import ZipFile
 
 from beamxp.core.sjson import decode
@@ -25,6 +26,7 @@ function log(level,tag,message) report=message end
 function jsonReadFile() return catalog end
 package.preload['jbeam/utils']=function() return {
   getFlexbodyPosRotAfterNodeRotateOffsetMove=function(row,x,y,z)
+    if row.testRotation then return x,y,z,0,0,row.testRotation end
     if row.testOffset then return x,y+row.testOffset,z end
   end
 } end
@@ -43,6 +45,7 @@ def plate_data():
         'flexbodies': {
             0: {'mesh': 'licenseplate-52-11', 'pos': {'x': 0, 'y': -2, 'z': 0.5}, 'partOrigin': 'front'},
             1: {'mesh': 'licenseplate-52-11-r4', 'pos': {'x': 0, 'y': 2, 'z': 0.5}, 'partOrigin': 'rear',
+                'rot': {'x': 28, 'y': 0, 'z': 180},
                 'materialOverride': [['unrelated', 'keep']]},
         },
     }
@@ -58,6 +61,39 @@ def instance(data):
 
 
 class PlateRuntimeArchiveTests(unittest.TestCase):
+    def test_loader_update_repackages_cached_library_without_changing_artwork(self):
+        records = [{'id': 'test', 'name': 'Test', 'config': generator.default_plate_config()}]
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / 'plates.zip'
+            with patch.object(generator, 'plate_set_records', return_value=records):
+                with patch.object(generator, '_PLATE_RUNTIME_VERSION', 1):
+                    generator.export_all_plate_sets(target)
+                with ZipFile(target) as archive:
+                    artwork = {p: archive.read(p) for p in archive.namelist() if p.endswith('.png')}
+                self.assertTrue(artwork)
+                self.assertFalse(generator.export_all_plate_sets(target).get('cached', False))
+                self.assertTrue(generator.export_all_plate_sets(target).get('cached'))
+                with ZipFile(target) as archive:
+                    self.assertEqual(archive.read('lua/ge/extensions/beamxpPlateLoader.lua'),
+                                     (ASSETS / 'beamxpPlateLoader.lua').read_bytes())
+                    self.assertEqual(artwork, {p: archive.read(p) for p in artwork})
+
+    def test_old_cached_library_is_refreshed_with_trailer_runtime(self):
+        records = [{'id': 'test', 'name': 'Test', 'config': generator.default_plate_config()}]
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / 'plates.zip'
+            with ZipFile(target, 'w') as archive:
+                archive.writestr('old-runtime.txt', 'previous export')
+            with patch.object(generator, '_ASSET_VERSION', 14):
+                old = generator._plate_export_fingerprint(records)
+            generator._plate_export_fingerprint_path(target).write_text(json.dumps(old))
+            with patch.object(generator, 'plate_set_records', return_value=records):
+                result = generator.export_all_plate_sets(target)
+            self.assertFalse(result.get('cached', False))
+            with ZipFile(target) as archive:
+                self.assertIn('lua/ge/extensions/beamxpTrailerPlates.lua', archive.namelist())
+                self.assertNotIn('old-runtime.txt', archive.namelist())
+
     def test_native_strength_reaches_both_formats_and_both_sides(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -90,6 +126,9 @@ class PlateRuntimeArchiveTests(unittest.TestCase):
                 self.assertNotIn('gen', design['data'])
                 self.assertTrue({'bhdc-rear-wide', 'bhdc-rear-2-1'} <= design['data']['format'].keys())
                 self.assertIn('scripts/beamxpPlateLoader/modScript.lua', archive.namelist())
+                self.assertIn('lua/ge/extensions/beamxpTrailerPlates.lua', archive.namelist())
+                self.assertIn(b"extensions.load('beamxpTrailerPlates')",
+                              archive.read('scripts/beamxpTrailerPlates/modScript.lua'))
                 self.assertIn(generator._REAR_FALLBACK_PATH, archive.namelist())
                 generator._write_plate_runtime(root / 'standalone')
                 for asset in (root / 'standalone').rglob('*'):
@@ -99,6 +138,55 @@ class PlateRuntimeArchiveTests(unittest.TestCase):
 
 @unittest.skipIf(LuaRuntime is None, 'Install lupa to execute the game extension callbacks')
 class PlateRuntimeLuaTests(unittest.TestCase):
+    def test_single_rear_uses_print_direction_and_preserves_number(self):
+        for mesh, stock, rear in (('licenseplate-52-11', '52-11', 'bhdc-rear-wide'),
+                                  ('licenseplate', '30-15', 'bhdc-rear-2-1')):
+            data = plate_data()
+            del data['flexbodies'][0], data['activePartsData']['front']
+            row = data['flexbodies'][1]
+            row.update(mesh=mesh, rot={'z': 0}, testRotation=180)
+            del row['pos']
+            data['activePartsData']['rear']['licenseplateFormat'] = stock
+            lua = instance(data)
+            lua.execute('extension.onJbeamLoadingPhase2(nil,7,data)')
+            result = lua.globals().data
+            self.assertEqual(result.activePartsData.rear.licenseplateFormat, rear, lua.globals().report)
+            self.assertEqual(result.flexbodies[1].materialOverride[2][2], 'beamxpPlateRear_' + stock)
+            self.assertEqual(result.config.licenseName, 'KEEP 123')
+
+    def test_only_front_or_no_fitted_plates_leave_native_data_in_place(self):
+        for mutation in ('data.flexbodies[1]=nil', 'data.flexbodies[1]._group_nodes={}',
+                         'data.flexbodies={}'):
+            lua = instance(plate_data())
+            lua.execute(mutation)
+            lua.execute('''
+              before=data.activePartsData; front=data.flexbodies[0]
+              extension.onJbeamLoadingPhase2(nil,7,data)
+              assert(report==nil and data.activePartsData==before and data.flexbodies[0]==front)
+            ''')
+
+    def test_two_nearby_rear_placements_can_share_one_owner(self):
+        lua = instance(plate_data())
+        lua.execute('''
+          data.flexbodies[0]=deepcopy(data.flexbodies[1]); data.flexbodies[0].pos.y=2.1
+          extension.onJbeamLoadingPhase2(nil,7,data)
+          assert(data.activePartsData.rear.licenseplateFormat=='bhdc-rear-wide',report)
+          for _,row in pairs(data.flexbodies) do
+            assert(row.materialOverride[2][2]=='beamxpPlateRear_52-11')
+          end
+        ''')
+
+    def test_single_plate_uses_the_vehicle_axis_and_the_scaled_print_normal(self):
+        lua = instance(plate_data())
+        lua.execute('''
+          data.flexbodies[0]=nil
+          data.nodes[1].pos={x=1,y=0,z=0}
+          local row=data.flexbodies[1]
+          row.rot={z=-90}; row.scale={x=1,y=-1,z=1}
+          extension.onJbeamLoadingPhase2(nil,7,data)
+          assert(data.activePartsData.rear.licenseplateFormat=='bhdc-rear-wide',report)
+        ''')
+
     def test_preparation_is_isolated_idempotent_and_keeps_registration(self):
         lua = instance(plate_data())
         lua.execute('''
@@ -138,7 +226,7 @@ class PlateRuntimeLuaTests(unittest.TestCase):
             'data.flexbodies[1].pos=nil',
             "data.flexbodies[1].partOrigin='front'",
             "data.flexbodies[1].materialOverride={{'licenseplate-52-11','existing'}}",
-            'data.flexbodies[1]=nil',
+            'data.flexbodies[0]=nil; data.flexbodies[1].rot={z=90}',
             'data.refNodes=nil',
         ):
             with self.subTest(mutation=mutation):

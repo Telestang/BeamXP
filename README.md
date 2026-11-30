@@ -1,191 +1,49 @@
-# BeamXP — BeamNG LHD/RHD Vehicle Converter
+# BeamXP — Right-hand-drive conversions for BeamNG.drive
 
-**BeamXP (BeamNG Vehicle eXPort Services)** converts BeamNG.drive vehicles between **left-hand drive and right-hand drive**.
+BeamXP builds OEM-quality right-hand-drive conversions for BeamNG.drive, from a single race car to an entire model range. It converts the cockpit, controls and supporting hardware together, so the finished car looks and drives like a factory right-hand-drive variant. It works with stock vehicles and compatible mods, and can also convert right-hand-drive vehicles to left-hand drive.
 
-It handles much of the repetitive work automatically — including meshes, textures, controls, mirrors, cameras, lighting, configuration parts and licence plates — while giving you a live 3D preview to review and adjust the result before building the mod.
+**Get BeamXP for Windows** · [Microsoft Store](https://apps.microsoft.com/detail/9msncq8zhp84) · [Download the Windows ZIP](https://github.com/Telestang/BeamXP/raw/main/release/BeamXP-0.3.5-alpha-windows.zip)
 
-BeamXP works with both vanilla vehicles and compatible mods.
+The Microsoft Store release is well behind current development, and an update is expected soon.
 
-**Download:**
+| Hirochi Sunburst · original left-hand drive | Hirochi Sunburst · BeamXP right-hand drive |
+| --- | --- |
+| ![Sunburst cockpit with the steering wheel and instruments on the left](Screenshots/sunburst2_lhd.jpg) | ![Converted Sunburst cockpit with the steering wheel and instruments on the right](Screenshots/sunburst2_rhd.jpg) |
 
-- [Microsoft Store](https://apps.microsoft.com/detail/9msncq8zhp84)
-- [GitHub download (0.3.5-alpha)](https://github.com/Telestang/BeamXP/raw/main/release/BeamXP-0.3.5-alpha-windows.zip)
+## From the driver’s seat
 
-**v0.4.0 is still in development and has not been released.** The v0.4.0 changes described below are for the upcoming release.
+- **Visibility and lighting.** The driver’s camera moves across, and the wing mirrors use the correct glass and aim for the new driving position. Headlights with left- and right-traffic beam patterns switch to the appropriate dipped beam.
+- **Working controls.** Pedals, stalks and instruments move with the driving position. Clickable areas follow their switches and handles. A converted H-pattern shifter still moves into the correct gate for each gear.
+- **Readable surfaces and live displays.** BeamXP corrects lettering, switch symbols and dial markings in place, including details picked out by gloss or embossing. It preserves the orientation of navigation and instrument screens and keeps live displays working when the original car and its conversion are spawned together. [See texture correction in motion](Screenshots/interior_reveal_720_orange_pingpong.gif)
 
-![Automatic texture correction on a converted interior](Screenshots/interior_reveal_720_orange_pingpong.gif)
+## One conversion across the model range
 
----
+BeamXP reads the equipment fitted to each trim and reuses the vehicle’s own opposite-side parts. A road car keeps both front seats while a single-seat race trim moves its bucket to the new driver’s side. When there’s no matching seat, BeamXP can generate one after verifying its chassis mounts. In the game’s parts selector, a replacement dashboard still offers the controls and accessories that fit it.
 
-## What BeamXP Does
+The published Cherrier Percheron UKDM covers all 22 configurations, including the Twin-Steer. Its optional navigation unit and hydraulic controls work from the converted cab. [Drive the Percheron UKDM](https://www.beamng.com/resources/percheron-rhd-ukdm.40454/) · [Watch an ETK 800-Series conversion](https://www.youtube.com/shorts/5jT2sWg6tlI)
 
-BeamXP can:
+## Build your own
 
-- Convert vehicles between LHD and RHD.
-- Automatically recommend transforms for steering wheels, dashboards, controls and other interior parts.
-- Move, mirror or swap individual meshes rather than simply reflecting the entire interior.
-- Detect and correct mirrored text, symbols and surface relief.
-- Reuse existing opposite-side meshes and authored LHD/RHD parts where available.
-- Swap equivalent left/right configuration parts such as seats.
-- Move interactive trigger boxes with their controls.
-- Correct wing-mirror setups and standard BeamNG headlight handedness.
-- Generate custom EU, US and Japanese licence plates.
-- Preview the conversion in 3D before building it.
-- Build and install the finished vehicle directly into your BeamNG mods folder.
+1. **Open a vehicle.** Install BeamXP from the Store, or extract the Windows ZIP and run `BeamXP.exe` beside its `_internal` folder. Choose your game vehicle and mods folders, then select a model or open a vehicle ZIP. BeamXP detects the stock driving side and applies its recommendations to a new project.
+2. **Review the trims.** Choose which configurations to build. Compare original and converted layouts in the textured 3D preview, switch on the lights or isolate a part. You can move, mirror or swap a mesh, pair equivalent parts, or set a clickable control to follow its switch. Even the two sets of pedals in a driving-school car can be positioned independently. [See the BeamXP editor](Screenshots/sunburst2_tool.png)
+3. **Check the physical conversion.** Enable **JBeam structures** to move supported assemblies, such as steering linkages, with their mounts. Inspect attachments in the node overlay or use **Suggest fixes**. The build report names each trim and part where only the visual conversion could be verified.
+4. **Install and drive.** **Build + Install** installs a mod ZIP. The converted trims appear alongside the originals in the vehicle selector. **Build+Install+Test** also opens the selected conversion on Gridmap V2 in a temporary BeamNG profile. Projects autosave, and you can import settings for a matching vehicle. [Example conversion settings](examples/conversion_configs/)
 
-BeamXP is designed to produce a good first-pass conversion for most vehicles with minimal manual work. It automates the repetitive parts of the process, while occasional vehicle-specific corrections may still be needed.
+## Plates and finishing touches
 
----
+Design EU, US or Japanese plates with independent front and rear artwork, your own fonts and an optional BeamXP dealer wordmark. Set a default registration for the vehicle or give a trim its own number. BeamXP can bundle the design with the conversion or export a reusable plate pack. An optional BeamXP rear-window sticker credits the tool on the finished vehicle.
 
-## Quick Start
+## Running from source
 
-1. Install BeamXP from the Microsoft Store, or download and extract the GitHub ZIP linked above.
-2. Use the **Game vehicles** or **Mods** button at the top to choose the corresponding BeamNG vehicle or mods directory.
-3. Select the vehicle from the **Model** drop-down list.
-4. Wait for BeamXP to unpack the vehicle, automatically find and apply the recommended transforms and equivalent parts.
-5. Review the result in the live 3D preview.
-6. Correct anything that needs adjustment, including triggers and equivalent parts.
-7. Optionally configure licence plates and, in the upcoming v0.4.0, the rear-window sticker.
-8. Click **Build + Install**, then wait a few minutes while BeamXP builds and installs the converted vehicle.
-9. Launch BeamNG.drive and select the generated configuration.
+With Python 3.11 or newer and Tkinter installed, run these commands from the repository folder. The built-in preview and vehicle export work independently of Blender. For an external Blender preview, use Blender 4.2–4.5.
 
-### See BeamXP in action
-
-The current video demonstrates an ETK 800-Series conversion:
-
-<a href="https://www.youtube.com/shorts/5jT2sWg6tlI"><img src="https://img.youtube.com/vi/5jT2sWg6tlI/oardefault.jpg" width="300" alt="BeamXP ETK 800-Series conversion demo"></a>
-
----
-
-## Choosing a Transform
-
-Most manual work comes down to choosing the correct transform for a part.
-
-| Transform            | Use it when...                                                          | Typical examples                              |
-| -------------------- | ----------------------------------------------------------------------- | --------------------------------------------- |
-| **Move**             | The part needs to move to the other side but keep the same orientation. | Steering wheel, pedals, gauge cluster, stalks |
-| **Mirror**           | The geometry itself needs to change handedness.                         | Dashboard sections, asymmetric trim           |
-| **Swap Mesh**        | The vehicle already contains a suitable opposite-side mesh.             | Door cards, mirrors, mirror indicators        |
-| **Equivalent Parts** | The vehicle has separate left/right configuration parts.                | Seats, race seats, other paired JBeam parts   |
-
-### Move X
-
-`Move X` fine-tunes the lateral position of a **Move** or **Mirror** transform.
-
-Positive and negative values shift the result in either direction.
-
-### Texture Fix
-
-When texture correction is enabled, BeamXP analyses mirrored parts for directional details such as:
-
-- text;
-- icons;
-- labels;
-- dial markings;
-- embossed or recessed details.
-
-BeamXP also includes a symmetric fascia step for preserving symmetric meshes, such as radios and button faces, without sending them through the glyph-detection pipeline.
-
----
-
-## 3D Preview
-
-![The tool with a conversion in progress: parts coloured by transform in the live 3D preview](Screenshots/sunburst2_tool.png)
-
-The main window includes a live preview of the selected configuration. Meshes can be selected either from the tables or directly in the vehicle.
-
-### Controls
-
-- **Left-drag** — orbit
-- **Right/Middle-drag** — pan
-- **Mouse wheel** — zoom
-- **Click** — select
-- **Ctrl+Click** — add/remove items from the selection
-- **H** — hide selected parts
-- **Shift+H** — unhide parts
-
-Transform colours:
-
-- **Grey** — unchanged
-- **Blue** — Move
-- **Orange** — Mirror
-- **Pink** — Swap Mesh
-- **Green** — Equivalent Parts
-
-Triggers can also be displayed in the preview and transformed alongside the controls they belong to.
-
-An optional Blender preview is available for more detailed inspection, but **Blender is not required to build conversions**.
-
----
-
-## Coming in v0.4.0 (Unreleased)
-
-The upcoming v0.4.0 focuses primarily on conversion quality, reliability and performance. Work is still in progress before the next release is built.
-
-- **Much better texture correction.** Glyph Lab is now the default detector, improving recognition of text, symbols and relief while rejecting more seams, borders and repeating material patterns.
-- **Better texture handling.** Corrections work more reliably across different texture resolutions, material layers and skins.
-- **More accurate geometry correction.** Improved symmetry detection and grouping keep small details attached to the parts they belong to.
-- **Faster builds.** Detection caching, reused calculations and optional GPU acceleration reduce repeated work.
-- **Better recommendations and part pairing.** BeamXP uses more vehicle configuration evidence when recommending transforms and finding opposite-side parts.
-- **Smoother workflow.** Build progress is clearer and several selection, state and output issues have been fixed.
-- **Smaller, more portable saves.** Conversion files now store deviations from defaults and exported reports no longer contain machine-specific paths.
-- **Experimental rear-window stickers.** Projects can optionally add a small BeamXP sticker which follows supported rear glass surfaces.
-- **Experimental JBeam structure fixes.** The optional **Fix JBeam structures** setting follows mesh transforms with compatible physical assemblies, including supported steering actuators, column adjustment couplers and attachments to moving parts such as doors. It checks ownership, attachment geometry and control relationships, compensates animated props and triggers, and records any remounted beams. Unsupported or ambiguous assemblies retain their visual conversion. Export decisions are recorded in `vehicles/<vehicle>/jbeam/structure_fixes.report.json`; initial validation covers the Percheron `l310_6x4_flatbed_M` export and synthetic mechanisms, with in-game dynamics still to verify.
-
----
-
-## Licence Plates
-
-BeamXP includes a reusable custom licence-plate system supporting:
-
-- **EU** wide plates
-- **US** plates
-- **Japanese** plates
-
-Plate designs can include custom fonts, colours, borders, background images, side bands and registration patterns.
-
-Front and rear plate meshes can be configured independently, and saved plate designs can be reused across multiple vehicle projects.
-
----
-
-## Rear-Window Sticker
-
-The upcoming v0.4.0 adds an experimental optional **BeamXP rear-window sticker**.
-
-If you use BeamXP to author a mod that you publish, please consider enabling the BeamXP rear-window sticker. It includes a QR code linking to the BeamXP Microsoft Store page and helps other users discover the tool.
-
-Glass that cannot currently be fitted reliably is skipped instead of producing a broken sticker.
-
----
-
-## Installation
-
-### Windows
-
-The Microsoft Store version is the easiest way to install BeamXP.
-
-For the GitHub version:
-
-1. Download the GitHub ZIP linked above.
-2. Extract the entire archive.
-3. Run `BeamXP.exe`.
-
-Keep `BeamXP.exe` beside its `_internal` directory. Moving the exe out of the extracted folder on its own will not work.
-
-No Python installation is required.
-
-### Running From Source
-
-Python 3.11 or newer is recommended.
-
-Install the dependencies with:
-
-```bash
-pip install -r requirements.txt
-```
-
-Then launch BeamXP from the repository folder:
-
-```bash
+```sh
+python -m pip install -r requirements.txt
 python -m beamxp.hand_drive_tool
 ```
+
+## Licence and credits
+
+BeamXP’s code is MIT-licensed. BeamNG and third-party vehicle authors retain the rights to their assets. Players need the original vehicle, and distributing a conversion requires the appropriate asset permissions. [MIT licence](LICENSE)
+
+Gareth Attrill’s **UK Number Plate** font is distributed by permission in Windows builds that include it. The public source uses a system fallback or a font you supply. Exported plates use bitmap lettering. [Third-party notices](THIRD_PARTY_NOTICES.txt)

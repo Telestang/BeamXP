@@ -30,7 +30,9 @@ class Loop:
     radius: float
 
 
-def authored_loops(mesh, near_points, reach=.45, check=lambda: None):
+def authored_loops(mesh, near_points, reach=.45, check=lambda: None, *,
+                   radius_limits=(.008, .09), plane_reach=.22, vertex_limit=40,
+                   plane_tolerance=3e-5):
     """Find closed, approximately circular planar cycles of EXISTING edges."""
     points, faces = topology(mesh)
     edges = np.unique(np.sort(edges_of(faces), axis=1), axis=0)
@@ -49,8 +51,8 @@ def authored_loops(mesh, near_points, reach=.45, check=lambda: None):
             normal = unit(normal)
             # 2026-11-01: This tolerance recognises authoring/float32 noise;
             # it selects existing edges and never projects vertices to a plane.
-            on_plane = (np.abs((points-points[start]) @ normal) < 3e-5)
-            on_plane &= np.linalg.norm(points-points[start], axis=1) < .22
+            on_plane = (np.abs((points-points[start]) @ normal) < plane_tolerance)
+            on_plane &= np.linalg.norm(points-points[start], axis=1) < plane_reach
             candidate_edges = edges[on_plane[edges].all(1)]
             adjacency = {}
             for i, j in candidate_edges:
@@ -59,7 +61,7 @@ def authored_loops(mesh, near_points, reach=.45, check=lambda: None):
             if start not in adjacency or len(adjacency[start]) != 2:
                 continue
             loop, previous, current = [int(start)], None, int(start)
-            for _ in range(40):
+            for _ in range(vertex_limit):
                 choices = adjacency.get(current, set()) - {previous}
                 if not choices or len(adjacency.get(current, ())) != 2:
                     break
@@ -74,7 +76,7 @@ def authored_loops(mesh, near_points, reach=.45, check=lambda: None):
                     vertices = points[loop]
                     center = vertices.mean(0)
                     radii = np.linalg.norm(vertices-center, axis=1)
-                    if radii.min()/radii.max() > .75 and .008 < radii.mean() < .09:
+                    if radii.min()/radii.max() > .75 and radius_limits[0] < radii.mean() < radius_limits[1]:
                         found.append(Loop(tuple(loop), center, float(radii.mean())))
                     break
                 loop.append(int(following))

@@ -10,6 +10,7 @@ import copy
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import cache
 from beamxp import transform_helpers
 from beamxp.core import mesh_resolution
 from beamxp.core import sjson
@@ -319,6 +320,7 @@ def resolve_selected_parts(
 
     selected: set[str] = set()
     missing_parts: set[str] = set()
+    missing_by_path: dict[str, str] = {}
     parts_order: list[str] = []
     selected_by_slot: dict[str, str] = {"main": main_part}
     selected_by_path: dict[str, str] = {"/": main_part}
@@ -331,9 +333,11 @@ def resolve_selected_parts(
         tuple[str, tuple[str, ...], str, str | None, str, tuple[str, ...]]
     ] = [(main_part, (), "/", None, "main", ())]
 
-    for slot_type, part_id in explicit_parts.items():
-        if part_id and "/" not in slot_type:
-            selected_by_slot[slot_type] = part_id
+    unvisited_choices = {slot: part for slot, part in explicit_parts.items() if part and "/" not in slot and slot != "main"}
+
+    @cache
+    def lookup(part: str):
+        return find_part_body(part, jbeam_texts, part_body_index)
 
     def user_choice_for(slot_id: str, slot_path: str) -> str | None:
         if slot_id in explicit_parts:
@@ -355,7 +359,7 @@ def resolve_selected_parts(
         instance_id_counts[base_instance_id] = count + 1
         instance_id = base_instance_id if count == 0 else f"{base_instance_id}#{count + 1}"
 
-        found = find_part_body(part_id, jbeam_texts, part_body_index)
+        found = lookup(part_id)
         source_file = found[1] if found is not None else None
         part_instances.append(
             {
@@ -382,12 +386,13 @@ def resolve_selected_parts(
 
         for slot_def in extract_slot_defs(part_body):
             slot_path = part_path + slot_def.slot_type + "/"
+            unvisited_choices.pop(slot_def.slot_type, None)
             user_choice = user_choice_for(slot_def.slot_type, slot_path)
             if user_choice is not None:
                 if user_choice == "":
                     continue
                 chosen = user_choice
-                picked = find_part_body(chosen, jbeam_texts, part_body_index)
+                picked = lookup(chosen)
                 if picked is None or not part_fits_slot(
                     transform_helpers.extract_part_slot_types(picked[0]), slot_def
                 ):
@@ -395,6 +400,12 @@ def resolve_selected_parts(
             else:
                 chosen = slot_def.default_part
             if not chosen:
+                continue
+            # 2026-11-29: slotSystem.lua/fillSlots_rec registers a child only
+            # when getPart loads it, including after falling back to a default.
+            if lookup(chosen) is None:
+                missing_parts.add(chosen)
+                missing_by_path[slot_path] = chosen
                 continue
 
             selected_by_slot[slot_def.slot_type] = chosen
@@ -429,12 +440,13 @@ def resolve_selected_parts(
         "parts": selected,
         "parts_order": parts_order,
         "part_instances": part_instances,
-        "selected_by_slot": selected_by_slot,
+        "selected_by_slot": {**selected_by_slot, **unvisited_choices},
         "selected_by_path": selected_by_path,
         "part_slot_options": part_slot_options,
         "part_variables": part_variables,
         "part_instance_variables": part_instance_variables,
         "missing_parts": missing_parts,
+        **({"missing_by_path": missing_by_path} if missing_by_path else {}),
         "cycles": cycles,
     }
 
@@ -1287,6 +1299,10 @@ def _side_pair_counterpart_part(
     if mirrored in candidates:
         return mirrored
     if by_mesh and fitting:
+        # 2026-11-29: ETK-K race mounts both accept the same coloured seat.
+        # slotSystem.fillSlots_rec applies each mount's own position and $seatID.
+        if source_part in fitting:
+            return source_part
         twin = _sideless_counterpart(context, source_part, target_slot_def)
         return twin if twin in fitting else None
     if named_part and part_id in candidates:
@@ -1441,6 +1457,8 @@ def resolve_side_pair_plan(
     if not normalized:
         return None
 
+    single_seats = {(p["left"], p["right"]) for p in normalized if p.get("kind") == "seat_slot"}
+    normalized = [p for p in normalized if p.get("kind") != "seat_slot"]
     selected = selected_parts_for_config(context, config_name)
     usage = slot_usage_for_configs(context, [config_name])
     instances = selected_part_instances(selected)
@@ -1609,6 +1627,26 @@ def resolve_side_pair_plan(
         ):
             clears.append({"slotId": source_slot, "slotPath": source_path, "setEmpty": "1"})
 
+    if single_seats:
+        from beamxp import hand_drive_core as core
+        from beamxp.single_seats import moves_for_config
+
+        for move in moves_for_config(core, context, config_name):
+            if ((move.ref, "slot:" + move.target) not in single_seats or move.action == "review"
+                    or move.slot in handled_sources or move.target in occupied_targets):
+                continue
+            target_path = move.path.rsplit("/", 2)[0] + "/" + move.target + "/"
+            placement = {"sourceSlotId": move.slot, "sourceSlotPath": move.path,
+                         "slotId": move.target, "slotPath": target_path, "partId": move.choice or move.part}
+            if move.choice:
+                selections.append(placement)
+                _map_paired_children(context, selected, move.part, move.choice, move.path, target_path,
+                                     _side_pair_strategy(), selections, clears, covered, set())
+            else:
+                relocations.append(placement)
+            clears.append({"slotId": move.slot, "slotPath": move.path, "setEmpty": "1"})
+            covered.add(move.part)
+
     if not selections and not relocations and not clears:
         return None
     return {
@@ -1626,6 +1664,10 @@ def slot_pair_plans_for_variants(
 ) -> dict[str, dict[str, object]]:
     slot_pairs = active_slot_pairs(conversion)
     side_pairs = normalized_side_pairs(conversion.get("sidePairs"))
+    if slot_pairs:
+        assigned_slots = {slot for pair in slot_pairs for slot in pair}
+        side_pairs = [p for p in side_pairs if p["kind"] != "seat_slot"
+                      or not {_side_pair_ref_slot(p["left"]), p["right"].removeprefix("slot:")} & assigned_slots]
     if not slot_pairs and not side_pairs:
         return {}
     plans: dict[str, dict[str, object]] = {}
@@ -1914,10 +1956,15 @@ def populated_node_groups(context: VehicleContext, config_name: str) -> set[str]
     if cached is not None:
         return cached
     selected = selected_parts_for_config(context, config_name)
-    groups = node_groups_for_selection(
-        selected,
-        lambda part_id, section: part_named_array_for_context(context, part_id, section),
-    )
+    inputs = getattr(context, "_source_analysis_inputs", None)
+    if inputs is None:
+        groups = node_groups_for_selection(
+            selected,
+            lambda part_id, section: part_named_array_for_context(context, part_id, section),
+        )
+    else:
+        from beamxp import hand_drive_core as core
+        groups = inputs.groups(core, context, selected)
     context.node_groups_cache[config_name] = groups
     return groups
 
@@ -1939,6 +1986,7 @@ def selected_node_positions_for_config(
         return cached
 
     selected = selected_parts_for_config(context, config_name)
+    inputs = getattr(context, "_source_analysis_inputs", None)
     nodes: dict[str, tuple[float, float, float]] = {}
     for instance in selected_part_instances(selected):
         part_id = str(instance.get("part_id") or "")
@@ -1947,10 +1995,19 @@ def selected_node_positions_for_config(
             continue
         inherited_options = part_instance_options(instance)
         variables = part_instance_variable_scope(selected, instance)
-        for node_id, position, row in iter_node_rows(node_array, variables):
-            nodes[node_id] = pos_after_node_transforms(
-                row, position, inherited_options, variables
-            )
+        def placed_nodes(node_array=node_array, inherited_options=inherited_options, variables=variables):
+            return {node_id: pos_after_node_transforms(row, position, inherited_options, variables)
+                    for node_id, position, row in iter_node_rows(node_array, variables)}
+
+        if inputs is None:
+            nodes.update(placed_nodes())
+        else:
+            from beamxp import hand_drive_core as core
+
+            # 2026-11-11: Many trims share the same node array and effective
+            # slot scope. Preserve the context's array reader and final-writer
+            # ownership while reusing each exact transformed contribution.
+            nodes.update(inputs.get(core, "config-nodes", (node_array, *inherited_options), variables, placed_nodes))
 
     context.selected_node_positions_cache[config_name] = nodes
     return nodes
@@ -2034,6 +2091,15 @@ def selected_prop_mesh_positions(
 
 
 
+def resolved_mesh_role_rows(flexbodies, props, variables):
+    """2026-11-11: Source visual declarations before fitted group membership."""
+    return (
+        tuple((mesh, row) for row in iter_resolved_rows(flexbodies or "[]", variables)
+              if (mesh := flexbody_row_mesh(row))),
+        tuple(mesh for row in iter_resolved_rows(props or "[]", variables) if (mesh := prop_row_mesh(row))),
+    )
+
+
 def mesh_roles_for_config(
     context: VehicleContext,
     config_name: str,
@@ -2052,26 +2118,28 @@ def mesh_roles_for_config(
     # leave its window controls floating, and a pickup with no windshield would
     # keep its interior mirror.
     populated = populated_node_groups(context, config_name)
+    inputs = getattr(context, "_source_analysis_inputs", None)
+    if inputs is not None:
+        from beamxp import hand_drive_core as core
     for instance in selected_part_instances(selected):
         part_id = str(instance.get("part_id") or "")
         variables = part_instance_variable_scope(selected, instance)
         flexbodies = part_named_array_for_context(context, part_id, "flexbodies")
-        if flexbodies:
-            for row in iter_resolved_rows(flexbodies, variables):
-                mesh = flexbody_row_mesh(row)
-                if not mesh:
-                    continue
-                if not flexbody_row_is_bound(row, populated):
-                    continue
+        props = part_named_array_for_context(context, part_id, "props")
+        if not flexbodies and not props:
+            continue
+        if inputs is None:
+            flex_rows, prop_names = resolved_mesh_role_rows(flexbodies, props, variables)
+        else:
+            flex_rows, prop_names = inputs.get(core, "mesh_roles", (flexbodies or "[]", props or "[]"), variables,
+                lambda flexbodies=flexbodies, props=props, variables=variables:
+                    resolved_mesh_role_rows(flexbodies, props, variables))
+        for mesh, row in flex_rows:
+            if flexbody_row_is_bound(row, populated):
                 flexbody_meshes.add(mesh)
                 all_meshes.add(mesh)
-        props = part_named_array_for_context(context, part_id, "props")
-        if props:
-            for row in iter_resolved_rows(props, variables):
-                mesh = prop_row_mesh(row)
-                if mesh:
-                    prop_meshes.add(mesh)
-                    all_meshes.add(mesh)
+        prop_meshes.update(prop_names)
+        all_meshes.update(prop_names)
 
     roles = (flexbody_meshes, prop_meshes, all_meshes)
     context.mesh_roles_cache[config_name] = roles
@@ -2202,7 +2270,13 @@ def whole_mesh_mirror_correction_ids(
     prop_meshes: set[str],
     flexbody_meshes: set[str],
 ) -> set[str]:
-    """Source meshes a correction must treat as mirrored end to end.
+    """Source meshes whose default correction domain mirrors end to end.
+
+    2026-11-18: A complete prop supported by a separate, glyph-qualified
+    perimeter host can inherit that host's rigid transform. Preparation records
+    this exception, removes its forced-mirror domain and carries its pivot/rest
+    pose through integration while retaining one animated prop mesh. Unadopted
+    props keep the whole-mesh behavior below.
 
     A flexbody's mesh is rebuilt from the sweep's answer -- a mirrored husk
     plus rotated perimeter-symmetric candidates, grouped into one mesh the row

@@ -92,6 +92,15 @@ def test_disabled_external_slider_does_not_block_complete_mechanism():
     assert plan.positions, reasons(plan)
 
 
+def test_moving_slider_reports_the_hydro_on_its_fixed_rail_endpoint():
+    documents = rail_net()
+    documents["net"]["rails"]["guide"].update({"links:": ["a", "b"], "broken:": []})
+    documents["net"]["hydros"] = [["id1:", "id2:"], ["n3", "a", {"inputSource": "lever", "factor": .08}]]
+    plan, context = planned(documents)
+    assert "slider on rail guide is driven by a hydro attached to a." in reasons(plan)
+    assert not plan.positions and rewritten(plan, context) == documents["net"]
+
+
 @pytest.mark.parametrize("table", [False, True])
 def test_rail_name_can_equal_a_node_id_without_becoming_a_node_dependency(table):
     documents = rail_net(table=table)

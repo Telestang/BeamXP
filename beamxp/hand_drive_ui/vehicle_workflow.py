@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .config_persistence import configuration_locked
 from .file_tasks import save_settings
 from .recommendation_engine import build_mode_recommendations
 from .shared import *
@@ -85,6 +86,8 @@ class VehicleWorkflowMixin:
     def _load_source_zip(self, source_zip: Path, vehicle_id: str | None = None) -> None:
         from .workflow_tasks import cancel_vehicle_metadata, submit
 
+        if prepare := getattr(self, "_prepare_config_switch", None):
+            prepare()
         # 2026-11-07: Reading every catalog/info entry in a ZIP can block the
         # first paint of the loading indicator, especially on mod archives.
         self.vehicle_load_seq += 1
@@ -138,6 +141,8 @@ class VehicleWorkflowMixin:
             self._load_selected_vehicle(vehicle_id=selected_vehicle)
         except Exception as exc:
             self._set_load_busy(False)
+            if restore := getattr(self, "_restore_config_autosave", None):
+                restore()
             self._show_error("Open zip failed", str(exc))
             self.status_var.set("Open zip failed")
 
@@ -174,6 +179,7 @@ class VehicleWorkflowMixin:
             vehicle_id = self.vehicle_ids[0] if self.vehicle_ids else None
         if not vehicle_id:
             return
+        save_future = self._prepare_config_switch() if hasattr(self, "_prepare_config_switch") else None
         self.vehicle_load_seq += 1
         from .workflow_tasks import cancel_vehicle_metadata
         cancel_vehicle_metadata(self)
@@ -185,9 +191,11 @@ class VehicleWorkflowMixin:
         self._set_load_busy(True)
         worker = threading.Thread(
             target=self._vehicle_load_worker,
-            args=(self.source_zip, vehicle_id, force_reload, seq, self._mods_folder()),
+            args=(self.source_zip, vehicle_id, force_reload, seq, self._mods_folder(), save_future),
             daemon=True,
         )
+        self._vehicle_load_threads = [thread for thread in getattr(self, "_vehicle_load_threads", ()) if thread.is_alive()]
+        self._vehicle_load_threads.append(worker)
         worker.start()
 
     def _vehicle_load_worker(
@@ -197,15 +205,39 @@ class VehicleWorkflowMixin:
         force_reload: bool,
         seq: int,
         mods_folder: Path | None = None,
+        save_future=None,
     ) -> None:
+        import copy
+        from concurrent.futures import CancelledError, Future, TimeoutError
+
+        def check():
+            if getattr(self, "_closing", False) or seq != getattr(self, "vehicle_load_seq", seq):
+                raise CancelledError()
+
         try:
-            context = core.load_vehicle_context(source_zip, vehicle_id, use_cache=not force_reload)
+            check()
+            # 2026-11-14: A rapid reopen must read the last queued edit. Wait
+            # off Tk, retaining cancellation while the file worker finishes.
+            if isinstance(save_future, Future):
+                while not save_future.done():
+                    check()
+                    try:
+                        save_future.result(timeout=0.1)
+                    except TimeoutError:
+                        pass
+                save_future.result()
+            check()
+            context = core.load_vehicle_context(source_zip, vehicle_id, use_cache=not force_reload,
+                                                cancel_check=check)
+            check()
             plate_generator.prepare_native_plate_designs(context, mods_folder)
+            check()
             if force_reload:
                 core.clear_parts_cache(context)
                 core.clear_variant_hands_cache(context)
                 core.clear_part_table_caches(context)
             conversion, loaded = core.load_or_create_conversion(context)
+            check()
             plate_generator.migrate_custom_plate_sets(conversion, vehicle_id)
             # 2026-11-07: Source/config metadata belongs to loading, not the
             # Tk completion handler or each subsequent table refresh.
@@ -218,18 +250,44 @@ class VehicleWorkflowMixin:
                 # projects retain their build choices and edited transforms.
                 for settings in conversion["variants"].values():
                     core.set_variant_build_mode(settings, core.BUILD_CONVERTED)
+                # 2026-11-14: Publish a detached context before the long
+                # recommendation pass. Tk's table/preview workers may populate
+                # their own caches while analysis retains exclusive ownership
+                # of this context. The completed recipe is saved on adoption;
+                # incomplete analysis must not become a saved project.
+                display_context = copy.deepcopy(context)
+                display_conversion = copy.deepcopy(conversion)
+                check()
+                self.worker_queue.put(("vehicle_load_ready", (
+                    seq, source_zip, vehicle_id, display_context, display_conversion, loaded, [])))
+                context._recommendation_cancel_check = check
+
+                def active_ready(rows):
+                    check()
+                    repairs = getattr(context, "_prop_origin_automatic_repairs", None)
+                    self.worker_queue.put(("vehicle_load_recommendations", (
+                        seq, copy.deepcopy(rows), copy.deepcopy(repairs))))
+
                 config_names = tuple(conversion["variants"])
                 object_ids = self._resolve_part_ids_worker(context, config_names)
+                check()
                 boxes = self._collect_trigger_boxes(context, config_names)
-                recommendations = build_mode_recommendations(
-                    context,
-                    object_ids,
-                    config_names,
-                    boxes,
-                )
+                check()
+                context._recommendation_active_ready = active_ready
+                try:
+                    recommendations = build_mode_recommendations(context, object_ids, config_names, boxes)
+                finally:
+                    del context._recommendation_active_ready
+            else:
+                from beamxp.inactive_parts import restore_inventory
+                restore_inventory(core, context, check)
+                context._recommendation_cancel_check = check
+            check()
             self.worker_queue.put(
                 ("vehicle_load_success", (seq, source_zip, vehicle_id, context, conversion, loaded, recommendations))
             )
+        except CancelledError:
+            return
         except Exception as exc:
             self.worker_queue.put(("vehicle_load_error", (seq, exc)))
 
@@ -256,22 +314,37 @@ class VehicleWorkflowMixin:
         "active_only_parts_button",
         "clear_solo_parts_button",
         "install_button",
+        "test_button",
         "blender_button",
         "fix_jbeam_structures_check",
         "structure_tolerance_spin",
+        "steering_ref_change_button",
+        "manual_delta_check",
+        "rear_window_sticker_check",
+        "exhaust_enabled_check",
+        "jbeam_suggestions_button",
     )
 
     def _vehicle_controls_enabled(self) -> bool:
         """Whether a vehicle is loaded and not mid-load or mid-build."""
-        return self.context is not None and not self.model_load_busy and not self.worker_running
+        return self.context is not None and not configuration_locked(self) and not self.worker_running
 
     def _refresh_vehicle_control_state(self) -> None:
         """Restate every vehicle-scoped control from the current context."""
         state = "normal" if self._vehicle_controls_enabled() else "disabled"
+        if state == "disabled" and getattr(self, "_steering_ref_picking", False):
+            self._cancel_steering_ref_pick()
         for name in self.VEHICLE_BUTTONS:
             button = getattr(self, name, None)
             if button is not None:
                 button.configure(state=state)
+        if refresh := getattr(self, "_refresh_build_button", None):
+            refresh()
+        if hasattr(self, "manual_delta_entry"):
+            self.manual_delta_entry.configure(
+                state="normal" if state == "normal" and self.manual_delta_enabled.get() else "disabled")
+        if hasattr(self, "exhaust_change_button"):
+            self._refresh_exhaust_selection()
         self._refresh_plate_control_state()
 
     def _refresh_plate_control_state(self) -> None:
@@ -280,50 +353,129 @@ class VehicleWorkflowMixin:
             return  # _set_busy can run before the layout is built
         enabled = self._vehicle_controls_enabled()
         self.plate_choice_combo.configure(state="readonly" if enabled else "disabled")
+        if hasattr(self, "default_registration_entry"):
+            self.default_registration_entry.configure(state="normal" if enabled else "disabled")
 
     def _set_load_busy(self, busy: bool) -> None:
-        self.open_button.configure(state="disabled" if busy else "normal")
+        # 2026-11-14: Source selection cancels the previous load; only edits
+        # to the vehicle being analysed are locked.
+        self.open_button.configure(state="normal")
         self.model_load_busy = busy
+        if hasattr(self, "analysis_var"):
+            self.analysis_var.set("Loading vehicle — configuration edits are paused…" if busy else "")
+        if busy:
+            self._vehicle_analysis_seq = None
+            if cancel := getattr(self, '_cancel_jbeam_preview', None):
+                cancel()
+            if cancelled := getattr(self, "_mesh_scene_cancel", None):
+                cancelled.set()
+            from beamxp.preview_process import close as close_preview
+            close_preview(self)
+            if hasattr(self, "_close_tree_combo_editor"):
+                self._close_tree_combo_editor()
+            if hasattr(self, "_finish_exhaust_pick"):
+                self._finish_exhaust_pick()
+            if hasattr(self, "_clear_side_pair_pick_target"):
+                self._clear_side_pair_pick_target()
         self._update_model_combo_state()
         # A vehicle load drives the same progress bar a build does, so it goes
         # through _set_busy, which restates the buttons on its way out.
         self._set_busy(busy)
 
-    def _handle_vehicle_load_success(self, payload: object) -> None:
-        seq, source_zip, vehicle_id, context, conversion, loaded, recommendations = payload
-        if seq != self.vehicle_load_seq:
+    def _handle_vehicle_load_ready(self, payload: object) -> None:
+        self._handle_vehicle_load_success(payload, analysing=True)
+
+    def _handle_vehicle_load_recommendations(self, payload: object) -> None:
+        seq, rows, repairs = payload
+        if (seq != self.vehicle_load_seq or seq != getattr(self, "_vehicle_analysis_seq", None)
+                or getattr(self, "_closing", False) is True):
             return
-        self._reset_vehicle_ui_state()
+        if repairs is not None:
+            self.context._prop_origin_automatic_repairs = repairs
+        self._apply_recommendations(rows)
+        self._vehicle_analysis_rows = rows
+        self._vehicle_analysis_meshes = {str(row[key]) for row in rows for key in ("object_id", "source_id")
+                                         if row.get("kind") not in {"trigger", "seat_slot", "seat_review"} and row.get(key)}
+        self._vehicle_analysis_triggers = {row["trigger_key"] for row in rows if row.get("kind") == "trigger"}
+        self._vehicle_analysis_status = "Selected-part recommendations ready; checking optional parts..."
+        if hasattr(self, "analysis_var"):
+            self.analysis_var.set("Analysing optional parts — configuration edits are paused…")
+        self._refresh_all()
+        self._refresh_slots()
+        self._refresh_triggers()
+        if not self.variant_detection_complete:
+            self._schedule_variant_detection()
+        self._schedule_mesh_scene(immediate=True)
+        self.status_var.set(self._vehicle_analysis_status)
+
+    def _handle_vehicle_load_success(self, payload: object, *, analysing: bool = False) -> None:
+        seq, source_zip, vehicle_id, context, conversion, loaded, recommendations = payload
+        if seq != self.vehicle_load_seq or getattr(self, "_closing", False) is True:
+            return
+        displayed = not analysing and seq == getattr(self, "_vehicle_analysis_seq", None)
+        remaining = recommendations
+        applied = getattr(self, "_vehicle_analysis_rows", []) if displayed else []
+        if displayed and recommendations[:len(applied)] == applied:
+            # 2026-11-12: Active recommendations were already applied. Only
+            # append the completed consensus; avoid repeating steering-hand
+            # detection and pair edits for those unchanged rows.
+            remaining = recommendations[len(applied):]
+        if not displayed:
+            self._reset_vehicle_ui_state()
+            self.conversion = conversion
+            self.preview_output_var.set("")
+        self._vehicle_analysis_seq = seq if analysing else None
+        self._vehicle_analysis_meshes = set()
+        self._vehicle_analysis_triggers = set()
+        self._vehicle_analysis_rows = []
+        scope = getattr(self, "_trigger_table_scope", None)
+        if displayed and isinstance(scope, tuple) and scope[0] == id(self.context):
+            # 2026-11-12: These rows came from this load's detached copy of the
+            # same source. Keep them visible while final owner modes refresh.
+            self._trigger_table_scope = (id(context), *scope[1:])
         self.context = context
-        self.conversion = conversion
-        if recommendations:
-            self._apply_recommendations(recommendations)
-        self.preview_output_var.set("")
-        cached_hands = getattr(context, "_ui_cached_variant_hands", {})
-        self.variant_detected_hands = cached_hands
-        self.variant_detection_complete = all(name in cached_hands for name in context.variants)
-        self.variant_detection_pending = False
-        self.settings["lastVehicleZipPath"] = str(source_zip)
-        self.settings["lastVehicleId"] = vehicle_id
-        self._record_recent_vehicle(source_zip, vehicle_id)
-        save_settings(self)
-        self._rebuild_model_combo()
-        self.vehicle_var.set(self._combo_label_for(source_zip, vehicle_id))
-        self.last_model_label = self.vehicle_var.get()
-        self._show_model_preview(self.vehicle_var.get())
-        self._set_load_busy(False)
+        if remaining:
+            self._apply_recommendations(remaining)
+        if not displayed:
+            cached_hands = getattr(context, "_ui_cached_variant_hands", {})
+            self.variant_detected_hands = cached_hands
+            self.variant_detection_complete = all(name in cached_hands for name in context.variants)
+            self.variant_detection_pending = False
+        if not displayed:
+            self.settings["lastVehicleZipPath"] = str(source_zip)
+            self.settings["lastVehicleId"] = vehicle_id
+            self._record_recent_vehicle(source_zip, vehicle_id)
+            save_settings(self)
+            self._rebuild_model_combo()
+            self.vehicle_var.set(self._combo_label_for(source_zip, vehicle_id))
+            self.last_model_label = self.vehicle_var.get()
+            self._show_model_preview(self.vehicle_var.get())
+        if not analysing:
+            self._set_load_busy(False)
         self._sync_delta_to_ui()
         self._sync_plate_to_ui()
         self._sync_texture_quality_to_ui()
         self.rear_window_sticker_var.set(self.conversion.get("rearWindowSticker") is True)
         self._sync_fix_jbeam_structures_to_ui()
-        self._replace_viewer()
-        self._refresh_all(reset_view=True)
+        if not displayed:
+            self._replace_viewer()
+        # 2026-11-12: Completion updates existing rows; keep the user's scroll,
+        # selection, chosen preview trim and camera from the early display.
+        self._refresh_all(reset_view=not displayed)
         if not self.variant_detection_complete:
             self._schedule_variant_detection()
         self._schedule_mesh_scene(immediate=True)
         loaded_text = "loaded exact project config" if loaded else "new project config"
         self.project_var.set(f"Project: {context.project_dir} ({loaded_text})")
+        if analysing:
+            self._config_autosave_ready = False
+            if hasattr(self, "analysis_var"):
+                self.analysis_var.set("Analysing vehicle — configuration edits are paused…")
+            self._vehicle_analysis_status = "Analysing recommended transforms..."
+            self.status_var.set(self._vehicle_analysis_status)
+            return
+        if activate := getattr(self, "_activate_config_autosave", None):
+            activate()
         from_cache = " (from cache)" if getattr(context, "loaded_from_cache", False) else ""
         self.status_var.set(
             f"Loaded {context.vehicle_id}{from_cache}: {len(context.variants)} variant(s), "
@@ -337,6 +489,9 @@ class VehicleWorkflowMixin:
         # table arrives asynchronously; until then no old vehicle rows are valid.
         self._close_tree_combo_editor()
         self._cancel_structural_prompt()
+        for name in ("_variant_rows_writer", "_part_rows_writer", "_slot_rows_writer", "_trigger_rows_writer"):
+            if (writer := getattr(self, name, None)) is not None:
+                writer.cancel()
         for name in ("part_refresh_after_id", "mesh_scene_after", "_preview_hover_after"):
             after_id = getattr(self, name)
             if after_id is not None:
@@ -384,16 +539,25 @@ class VehicleWorkflowMixin:
 
     def _handle_vehicle_load_error(self, payload: object) -> None:
         seq, exc = payload
-        if seq != self.vehicle_load_seq:
+        if seq != self.vehicle_load_seq or getattr(self, "_closing", False) is True:
             return
+        displayed = seq == getattr(self, "_vehicle_analysis_seq", None)
+        self._vehicle_analysis_seq = None
         self._set_load_busy(False)
+        if restore := getattr(self, "_restore_config_autosave", None):
+            restore()
+        if displayed:
+            if hasattr(self, "autosave_var"):
+                self.autosave_var.set("Analysis incomplete — use Save Config to keep these settings")
+            self._refresh_all()
+            self._refresh_triggers()
         if self.context is None:
             # The zip path went up the moment it was picked, so a failed load
             # would otherwise leave the window naming a vehicle it does not
             # have while every control sits greyed out.
             self.source_var.set(NO_VEHICLE_LOADED)
-        self._show_error("Load vehicle failed", str(exc))
-        self.status_var.set("Load vehicle failed")
+        self._show_error("Recommendation analysis failed" if displayed else "Load vehicle failed", str(exc))
+        self.status_var.set("Vehicle loaded; recommendation analysis failed" if displayed else "Load vehicle failed")
 
     def _replace_viewer(self) -> None:
         if self.viewer is not None and self.viewer_supports_scene:
@@ -409,10 +573,12 @@ class VehicleWorkflowMixin:
             return
         if mesh_preview is not None:
             try:
-                self.viewer = mesh_preview.MeshPreview(self.viewer_holder)
+                self.viewer = mesh_preview.MeshPreview(
+                    self.viewer_holder, diagnostics=self.preview_diagnostics)
                 self.viewer_supports_scene = True
                 self.viewer.on_pick = self._on_preview_pick
                 self.viewer.on_deselect = self._clear_all_selection
+                self.viewer.on_structure_toggle = self._schedule_jbeam_preview
                 self.viewer.set_message("building preview...")
             except Exception as exc:
                 print(f"[preview] GPU mesh preview unavailable ({exc}); using box preview")
@@ -438,33 +604,12 @@ class VehicleWorkflowMixin:
         self._manual_delta_toggled(refresh=False)
 
     def _sync_texture_quality_to_ui(self) -> None:
-        self.conversion["textureQuality"] = core.texture_quality_setting(self.conversion)
-        self._refresh_texture_quality_choices()
-
-    def _refresh_texture_quality_choices(self) -> None:
-        if not hasattr(self, "texture_quality_combo"):
-            return
-        self.texture_quality_to_tier = {
-            core.TEXTURE_QUALITY_LABELS[tier]: tier
-            for tier in core.BC7_QUALITY_TIERS
-        }
-        labels = list(self.texture_quality_to_tier)
-        self.texture_quality_combo.configure(values=labels)
-        current = core.texture_quality_setting(self.conversion)
-        self.texture_quality_var.set(core.TEXTURE_QUALITY_LABELS[current])
-
-    def _texture_quality_changed(self) -> None:
-        tier = self.texture_quality_to_tier.get(
-            self.texture_quality_var.get(), core.DEFAULT_BC7_QUALITY
-        )
-        self.conversion["textureQuality"] = tier
-        self._schedule_conversion_preparation()
-        self._refresh_texture_quality_choices()
-        self.status_var.set(
-            f"Texture quality: {core.TEXTURE_QUALITY_LABELS[tier]}"
-        )
+        # 2026-11-14: The app always uses Basic, including older imported configs.
+        self.conversion["textureQuality"] = core.DEFAULT_BC7_QUALITY
 
     def _rear_window_sticker_changed(self) -> None:
+        if configuration_locked(self):
+            return
         self.conversion["rearWindowSticker"] = self.rear_window_sticker_var.get()
         self._schedule_conversion_preparation()
         self.status_var.set("Rear-window sticker enabled for converted exports" if self.rear_window_sticker_var.get()
@@ -472,29 +617,33 @@ class VehicleWorkflowMixin:
 
     def _sync_fix_jbeam_structures_to_ui(self) -> None:
         self._sync_exhaust_to_ui()
-        self.fix_jbeam_structures_var.set(self.conversion.get("fixJbeamStructures") is True)
-        tolerance = core.normalized_symmetry_tolerance_mm(self.conversion.get("structureSymmetryToleranceMm"))
+        self.fix_jbeam_structures_var.set(core.jbeam_fixes_enabled(self.conversion))
+        tolerance = core.normalized_symmetry_tolerance_percent(self.conversion.get("structureSymmetryTolerancePercent"))
         self.structure_tolerance_var.set(f"{tolerance:g}")
 
     def _structure_tolerance_changed(self) -> None:
+        if configuration_locked(self):
+            return
         try:
             value = float(self.structure_tolerance_var.get().strip() or 0)
         except ValueError:
             value = None
-        tolerance = core.normalized_symmetry_tolerance_mm(value) if value is not None else (
-            core.normalized_symmetry_tolerance_mm(self.conversion.get("structureSymmetryToleranceMm"))
+        tolerance = core.normalized_symmetry_tolerance_percent(value) if value is not None else (
+            core.normalized_symmetry_tolerance_percent(self.conversion.get("structureSymmetryTolerancePercent"))
         )
         self.structure_tolerance_var.set(f"{tolerance:g}")
-        if tolerance == self.conversion.get("structureSymmetryToleranceMm"):
+        if tolerance == self.conversion.get("structureSymmetryTolerancePercent"):
             return
-        self.conversion["structureSymmetryToleranceMm"] = tolerance
+        self.conversion["structureSymmetryTolerancePercent"] = tolerance
         self._schedule_conversion_preparation()
         self.status_var.set(
-            f"Symmetry tolerance {tolerance:g} mm: nodes this close to a mirror image count as existing support"
-            if tolerance else "Symmetry tolerance 0 mm: existing support needs exact mirror images"
+            f"Structure tolerance {tolerance:g}% of the original bound JBeam structure size"
+            if tolerance else "Structure tolerance 0%: support and shared mesh transforms must match exactly"
         )
 
     def _fix_jbeam_structures_changed(self) -> None:
+        if configuration_locked(self):
+            return
         enabled = self.fix_jbeam_structures_var.get()
         self.conversion["fixJbeamStructures"] = enabled
         self._schedule_conversion_preparation()
@@ -507,6 +656,8 @@ class VehicleWorkflowMixin:
         # 2026-11-07: Load/import workers migrate legacy designs before they
         # publish the conversion. This method only updates displayed values.
         self.conversion["plate"] = plate_generator.normalized_plate_binding(self.conversion.get("plate"))
+        if hasattr(self, "default_registration_var"):
+            self.default_registration_var.set(self.conversion.get("defaultRegistration", ""))
         self._refresh_plate_choices()
         self._refresh_plate_summary()
 
@@ -519,6 +670,8 @@ class VehicleWorkflowMixin:
         self._refresh_plate_control_state()
 
     def _main_plate_choice_changed(self) -> None:
+        if configuration_locked(self):
+            return
         choice = self.plate_choice_to_id.get(self.plate_choice_var.get())
         if choice is None:
             return
@@ -531,6 +684,15 @@ class VehicleWorkflowMixin:
         self._refresh_variants()
         self._update_detail()
         self.status_var.set(f"Licence plates: {self.plate_choice_var.get()}")
+
+    def _commit_default_registration(self):
+        if self.context is None or configuration_locked(self):
+            return
+        value = self.default_registration_var.get().strip()
+        if value != self.conversion.get("defaultRegistration", ""):
+            self.conversion["defaultRegistration"] = value
+            self._refresh_variants()
+            self._update_detail()
 
     def _vehicle_plate_label(self) -> str:
         binding = plate_generator.normalized_plate_binding(self.conversion.get("plate"))

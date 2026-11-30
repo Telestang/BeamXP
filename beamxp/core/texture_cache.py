@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import tempfile
 import zipfile
 from collections import OrderedDict
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 
 import numpy as np
 from PIL import Image
@@ -21,6 +24,47 @@ DISK_BYTES = 16 * 1024**3  # 2026-10-29: Retain multiple vehicles between sessio
 MEMORY_BYTES = 256 * 1024**2
 
 
+def pixel_description(pixels):
+    """2026-11-12: Both existing pixel identities, computed without byte copies."""
+    pixels = np.ascontiguousarray(pixels)
+    if pixels.dtype != np.uint8 or pixels.ndim != 3 or pixels.shape[2] != 4:
+        raise ValueError("expected RGBA pixels")
+    digest = hashlib.sha256(f"{PIXEL_CACHE_VERSION}:derived:{pixels.shape}:".encode())
+    digest.update(pixels)
+    return {"key": digest.hexdigest(), "sha256": hashlib.sha256(pixels).hexdigest(), "shape": pixels.shape}
+
+
+def retain_pixel_file(source, target):
+    """2026-11-12: Copy a verified NPZ atomically, without decoding/re-encoding."""
+    source, target = Path(source), Path(target)
+    if source.resolve() == target.resolve():
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+        shutil.copyfile(source, temporary)
+        os.replace(temporary, target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+@dataclass(frozen=True)
+class PixelReference:
+    """2026-11-12: Already-hashed pixels with a caller-owned NPZ fallback."""
+
+    key: str
+    path: Path
+
+    def read(self, cache):
+        pixels = cache.cached_pixels(self.key, fallback=self.path)
+        if pixels is None:
+            raise FileNotFoundError(f"Prepared pixels unavailable: {self.path}")
+        return pixels
+
+
 class DecodedTextureCache:
     """2026-10-26: Immutable RGBA arrays; callers copy before applying flips."""
 
@@ -31,6 +75,8 @@ class DecodedTextureCache:
         self._memory: OrderedDict[str, np.ndarray] = OrderedDict()
         self._bytes = 0
         self._lock = RLock()
+        self._key_locks = {}
+        self._prune_lock = Lock()
         self.hits = 0
         self.misses = 0
 
@@ -44,45 +90,56 @@ class DecodedTextureCache:
         return digest.hexdigest()
 
     def pixels(self, path: Path | str) -> np.ndarray:
-        path = Path(path)
-        key = self.source_key(path)
+        return self.pixels_with_key(path)[0]
+
+    @contextmanager
+    def _key_guard(self, key):
+        # 2026-11-12: Only readers/writers of the same pixels wait for each
+        # other. The memory lock never spans file reads, decoding or writes.
         with self._lock:
-            pixels = self._memory.get(key)
-            if pixels is not None:
-                self._memory.move_to_end(key)
-                self.hits += 1
-                return pixels
-            target = self.directory / f"{key}.npz"
-            try:
-                # 2026-10-26: Uncompressed NPZ avoids PNG decode while retaining
-                # ZIP CRC checks, so damaged pixel bytes become cache misses.
-                with np.load(target, allow_pickle=False) as stored:
-                    pixels = stored["rgba"]
-                if pixels.dtype != np.uint8 or pixels.ndim != 3 or pixels.shape[2] != 4:
-                    raise ValueError("invalid decoded texture")
-                if not pixels.shape[0] or not pixels.shape[1]:
-                    raise ValueError("empty decoded texture")
-                self.hits += 1
-                try:
-                    target.touch()
-                except OSError:
-                    pass
-            except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
-                self.misses += 1
+            lock, count = self._key_locks.get(key, (RLock(), 0))
+            self._key_locks[key] = lock, count + 1
+        try:
+            with lock:
+                yield
+        finally:
+            with self._lock:
+                lock, count = self._key_locks[key]
+                if count == 1:
+                    del self._key_locks[key]
+                else:
+                    self._key_locks[key] = lock, count - 1
+
+    def pixels_with_key(self, path: Path | str) -> tuple[np.ndarray, str]:
+        """2026-11-12: Return the content identity already used to load the map."""
+        path = Path(path)
+        for _attempt in range(3):
+            key = self.source_key(path)
+            with self._key_guard(key):
+                pixels = self.cached_pixels(key)
+                if pixels is not None:
+                    with self._lock:
+                        self.hits += 1
+                    return pixels, key
+                with self._lock:
+                    self.misses += 1
                 with open_texture_image(path) as image:
                     pixels = np.array(image.convert("RGBA"), dtype=np.uint8)
-                # 2026-10-26: A concurrent source replacement must not publish
-                # new pixels under an old content key. Retry on the next read.
-                if self.source_key(path) == key:
-                    self._save(target, pixels)
-                else:
-                    pixels.setflags(write=False)
-                    return pixels
-            pixels.setflags(write=False)
-            self._remember(key, pixels)
-            return pixels
+                # 2026-11-12: A paired identity must describe these pixels.
+                # Retry replacements instead of returning a mismatched key.
+                if self.source_key(path) != key:
+                    continue
+                self._save(self.directory / f"{key}.npz", pixels)
+                pixels.setflags(write=False)
+                with self._lock:
+                    self._remember(key, pixels)
+                return pixels, key
+        raise OSError(f"Texture changed repeatedly while decoding: {path}")
 
     def _remember(self, key, pixels):
+        previous = self._memory.pop(key, None)
+        if previous is not None:
+            self._bytes -= previous.nbytes
         if pixels.nbytes > self.memory_bytes:
             return
         while self._memory and self._bytes + pixels.nbytes > self.memory_bytes:
@@ -98,26 +155,40 @@ class DecodedTextureCache:
         with self._lock:
             return key in self._memory or (self.directory / f"{key}.npz").is_file()
 
-    def cached_pixels(self, key: str) -> np.ndarray | None:
+    def cached_pixels(self, key: str, *, fallback: Path | None = None) -> np.ndarray | None:
         """2026-10-26: Preview reads by identity after temporary sources close."""
         if len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
             raise ValueError("invalid texture cache key")
-        with self._lock:
-            pixels = self._memory.get(key)
-            if pixels is not None:
-                self._memory.move_to_end(key)
+        with self._key_guard(key):
+            with self._lock:
+                pixels = self._memory.get(key)
+                if pixels is not None:
+                    self._memory.move_to_end(key)
+                    return pixels
+            # 2026-11-12: A prepared bundle pins its own immutable pixels.
+            # Eviction of the shared cache must not force another hash/write
+            # or turn an available corrected map into a missing texture.
+            paths = [self.directory / f"{key}.npz"]
+            if fallback is not None:
+                paths.append(fallback)
+            for path in paths:
+                try:
+                    with np.load(path, allow_pickle=False) as stored:
+                        pixels = stored["rgba"]
+                    if (pixels.dtype != np.uint8 or pixels.ndim != 3 or pixels.shape[2] != 4
+                            or not pixels.shape[0] or not pixels.shape[1]):
+                        continue
+                except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
+                    continue
+                pixels.setflags(write=False)
+                try:
+                    path.touch()
+                except OSError:
+                    pass
+                with self._lock:
+                    self._remember(key, pixels)
                 return pixels
-            try:
-                with np.load(self.directory / f"{key}.npz", allow_pickle=False) as stored:
-                    pixels = stored["rgba"]
-                if (pixels.dtype != np.uint8 or pixels.ndim != 3 or pixels.shape[2] != 4
-                        or not pixels.shape[0] or not pixels.shape[1]):
-                    return None
-            except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
-                return None
-            pixels.setflags(write=False)
-            self._remember(key, pixels)
-            return pixels
+            return None
 
     def _save(self, target, pixels):
         if pixels.nbytes + 1024 > self.disk_bytes:
@@ -129,7 +200,8 @@ class DecodedTextureCache:
                 temporary = Path(stream.name)
                 np.savez(stream, rgba=pixels)
             os.replace(temporary, target)
-            self._prune()
+            with self._prune_lock:
+                self._prune()
         except OSError:
             pass
         finally:
@@ -162,6 +234,27 @@ class DecodedTextureCache:
             self._memory.clear()
             self._bytes = 0
 
+    def retain_reference(self, reference):
+        """2026-11-12: Retain a caller-verified map with its existing identity.
+
+        The producer validates the bytes in this request before handing them
+        over. Independent copies retain cache/bundle corruption isolation.
+        """
+        key = reference.key
+        if len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+            raise ValueError("invalid texture cache key")
+        with self._key_guard(key):
+            if reference.path.stat().st_size > self.disk_bytes:
+                return
+            try:
+                retain_pixel_file(reference.path, self.directory / f"{key}.npz")
+                with self._prune_lock:
+                    self._prune()
+            except OSError:
+                # 2026-11-12: The caller's durable fallback still owns pixels
+                # when the optional shared cache cannot retain another copy.
+                pass
+
     def store_pixels(self, pixels: np.ndarray) -> str:
         """2026-10-26: Store a derived preview without modifying source pixels."""
         pixels = np.array(pixels, dtype=np.uint8, order="C", copy=True)
@@ -170,11 +263,14 @@ class DecodedTextureCache:
         digest = hashlib.sha256(f"{PIXEL_CACHE_VERSION}:derived:{pixels.shape}:".encode())
         digest.update(pixels)
         key = digest.hexdigest()
-        with self._lock:
-            if key not in self._memory:
+        with self._key_guard(key):
+            with self._lock:
+                present = key in self._memory
+            if not present:
                 self._save(self.directory / f"{key}.npz", pixels)
                 pixels.setflags(write=False)
-                self._remember(key, pixels)
+                with self._lock:
+                    self._remember(key, pixels)
         return key
 
 

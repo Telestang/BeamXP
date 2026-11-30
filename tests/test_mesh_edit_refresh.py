@@ -40,7 +40,7 @@ def test_table_displays_defaults_without_populating_the_conversion():
         app._apply_part_table_snapshot(app.part_table_snapshot)
         app.drain()
         assert app.part_tree.rows["0"]["values"] == (
-            "Y", "N", "N", "Skip", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N")
+            "Y", "N", "N", "Skip", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A")
         app._refresh_preview_dependent_part_cells()
         app.drain()
         assert app.conversion == before

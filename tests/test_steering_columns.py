@@ -6,6 +6,7 @@ from unittest.mock import Mock
 from xml.etree import ElementTree as ET
 
 import numpy as np
+import pytest
 
 from beamxp.core.work_cache import WorkCache
 from mesh_segmentation_transform import beamxp_transform_sym_mesh_POC as g
@@ -125,6 +126,39 @@ def test_moved_prop_clearance_uses_its_engine_pose_and_target_transform(monkeypa
     expected = before.copy()
     expected[:, :, 0] = .8 - expected[:, :, 0]
     np.testing.assert_allclose(after, expected[:, [0, 2, 1]])
+
+
+@pytest.mark.parametrize('unit_scale', [1., .01])
+def test_swap_clearance_uses_twin_geometry_and_its_local_origin(monkeypatch, unit_scale):
+    part = g.DaePart('dash', 'dash', 'dash', 'dash', np.eye(4), ())
+    control = replace(part, key='control', node_id='control', node_name='control')
+    matrix = np.eye(4)
+    matrix[:3, 3] = np.array([-.4, .1, 0.]) / unit_scale
+    twin = replace(part, key='twin', node_id='twin', node_name='twin', matrix=matrix)
+    tri = np.array([[[.4, 0., 1.], [.41, 0., 1.], [.4, .01, 1.]]])
+    other = tri + [-.8, .02, .03]
+    monkeypatch.setattr(g, '_world_triangles', lambda _l, p: other if p.key == 'twin' else tri)
+    loaded = SimpleNamespace(parts=[part, control, twin], unit_scale=unit_scale)
+    world = np.eye(4)
+    world[1, 3] = .2
+    mirror = np.diag([-1., 1., 1., 1.])
+    ref = (*REFERENCE, (('control', 'flex_local', tuple(world.flat),
+                        'twin', 'flex_local', tuple((mirror @ world).flat)),))
+    before, after = scene_surroundings(loaded, part, [ref])
+    np.testing.assert_allclose(before, tri + [0., .2, 0.])
+    np.testing.assert_allclose(after, other + [.4, .1, 0.])
+    np.testing.assert_array_equal(g._world_triangles(loaded, twin), other)
+
+
+def test_nearby_missing_swap_geometry_still_blocks_column(monkeypatch):
+    part = g.DaePart('dash', 'dash', 'dash', 'dash', np.eye(4), ())
+    control = replace(part, key='control', node_id='control', node_name='control')
+    tri = np.array([[[.4, 0., 1.], [.41, 0., 1.], [.4, .01, 1.]]])
+    monkeypatch.setattr(g, '_world_triangles', lambda *_: tri)
+    loaded = SimpleNamespace(parts=[part, control], unit_scale=1.)
+    flat = tuple(np.eye(4).flat)
+    ref = (*REFERENCE, (('control', 'flex_local', flat, 'missing', 'flex_local', flat),))
+    assert scene_surroundings(loaded, part, [ref]) == (None, None)
 
 
 def test_whole_child_reparenting_preserves_existing_fascia_host(monkeypatch):

@@ -50,23 +50,30 @@ def recommend(ctx, meshes, rows, boxes=None, configs=(), hosts=None, volume=None
 
 
 @pytest.mark.parametrize("mode", [core.MODE_TRANSLATE, core.MODE_MIRROR])
-def test_declared_highlight_overrides_nearby_fascia_and_preserves_three_axes(mode):
+def test_declared_highlight_recommends_live_follow_instead_of_copying_axes(mode):
     ctx = context(part())
     rows = [{"kind": "single", "object_id": "button", "mode": mode,
              "offset": .58, "offsetY": .12, "offsetZ": -.035},
             {"kind": "single", "object_id": "fascia", "mode": core.MODE_SKIP}]
     result = recommend(ctx, ["button", "fascia"], rows, hosts={0: "fascia"})[0]
     assert result["host_id"] == "button"
-    assert result["mode"] == mode
-    assert [result[key] for key in ("offset", "offsetY", "offsetZ")] == [.58, .12, -.035]
+    assert result["mode"] == core.MODE_FOLLOW
+    assert [result[key] for key in ("offset", "offsetY", "offsetZ")] == [None, None, None]
     assert result["confidence"] == "high"
 
 
-def test_zero_x_with_y_movement_remains_a_move():
+def test_zero_x_with_y_movement_recommends_live_follow():
     rows = [{"kind": "single", "object_id": "button", "mode": core.MODE_TRANSLATE, "offset": 0, "offsetY": .1}]
     result = recommend(context(part()), ["button"], rows)[0]
-    assert result["mode"] == core.MODE_TRANSLATE
-    assert result["offsetY"] == .1
+    assert result["mode"] == core.MODE_FOLLOW
+    assert result["offsetY"] is None
+
+
+def test_explicit_attachment_on_a_protected_pair_also_recommends_follow():
+    body = part().replace('"switch"', '"door_L"')
+    result = recommend(context(body), ['button'], [], [{**box(trigger='door_L'), 'twinned': True}])[0]
+    assert result['mode'] == core.MODE_FOLLOW
+    assert result['host_id'] == 'button'
 
 
 def test_same_trigger_id_is_joined_after_inherited_instance_placement():
@@ -89,7 +96,7 @@ def test_same_trigger_id_is_joined_after_inherited_instance_placement():
             patch.object(core, "trigger_part_views", return_value=views):
         result = recommend(ctx, ["button", "alternate"], rows, boxes, configs=("trim",))
     assert [(row["trigger_key"][1][1], row["host_id"], row["mode"]) for row in result] == [
-        (2, "button", core.MODE_TRANSLATE), (5, "alternate", core.MODE_SKIP),
+        (2, "button", core.MODE_FOLLOW), (5, "alternate", core.MODE_FOLLOW),
     ]
 
 
@@ -122,8 +129,8 @@ def test_dedicated_panel_actions_can_bridge_a_box_surface_gap():
     rows = [{"kind": "single", "object_id": mesh, "mode": core.MODE_TRANSLATE, "offset": .45}
             for mesh in ("panel", "buttons")]
     result = recommend(ctx, ["panel", "buttons"], rows)[0]
-    assert result["mode"] == core.MODE_TRANSLATE
-    assert result["offset"] == .45
+    assert result["mode"] == core.MODE_FOLLOW
+    assert result["offset"] is None
     assert "dedicated owner" in result["reason"]
 
 
@@ -145,7 +152,7 @@ def test_source_owned_surface_wins_over_an_unrelated_overlay():
     with patch("beamxp.hand_drive_ui.recommendation_triggers.geometry_for_ids", return_value={"button": {"triangles": triangle}}):
         result = recommend(ctx, ["button", "other_trim"], rows, hosts={0: "other_trim"})[0]
     assert result["host_id"] == "button"
-    assert result["mode"] == core.MODE_TRANSLATE
+    assert result["mode"] == core.MODE_FOLLOW
 
 
 def test_fitted_child_control_beats_parent_fascia_and_unfitted_optional_mesh():
@@ -163,8 +170,8 @@ def test_fitted_child_control_beats_parent_fascia_and_unfitted_optional_mesh():
             patch("beamxp.hand_drive_ui.recommendation_triggers.geometry_for_ids", return_value=surfaces):
         result = recommend(ctx, list(surfaces), rows, configs=("trim",), hosts={0: "optional_cargo"})[0]
     assert result["host_id"] == "child_control"
-    assert result["mode"] == core.MODE_TRANSLATE
-    assert result["offset"] == .4
+    assert result["mode"] == core.MODE_FOLLOW
+    assert result["offset"] is None
 
 
 def test_unhosted_exterior_switch_stays_while_source_identifies_interior_release():

@@ -2023,14 +2023,22 @@ def paint_holes(
     kept = np.zeros(shape, dtype=bool)
     for region in regions:
         x, y, width, height = region.bounds
-        rows = slice(y - y_offset, y - y_offset + height)
-        columns = slice(x - x_offset, x - x_offset + width)
+        left, top = x - x_offset, y - y_offset
+        right, bottom = min(left + width, shape[1]), min(top + height, shape[0])
+        clipped_left, clipped_top = max(left, 0), max(top, 0)
+        if right <= clipped_left or bottom <= clipped_top:
+            continue
+        rows, columns = slice(clipped_top, bottom), slice(clipped_left, right)
+        source = np.s_[clipped_top - top:bottom - top, clipped_left - left:right - left]
         piece = region.mask
-        kept[rows, columns] |= piece
+        # 2026-11-14: A normal-map rectangle fit can exceed its UV window.
+        # Clip only the painting, retaining the region and its true outline;
+        # outlining a cropped mask would invent a border at the window edge.
+        kept[rows, columns] |= piece[source]
         outline[rows, columns] |= mark_outline(
             piece, ndimage.binary_fill_holes(piece),
             config.min_void_texels, config.outline_px,
-        )
+        )[source]
     return outline, kept
 
 

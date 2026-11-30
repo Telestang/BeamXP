@@ -171,6 +171,24 @@ class JobGroupingTests(unittest.TestCase):
         )
         self.assertEqual(len(groups), 1)
 
+    def test_sibling_layers_reuse_comparisons_without_changing_group_order(self):
+        entries = [
+            self._entry("a", "mat", _box(64, 0, 0, 10, 10)),
+            self._entry("b", "mat", _box(64, 40, 40, 10, 10)),
+            self._entry("c", "mat", _box(64, 0, 0, 5, 10)),
+        ]
+        expected = rhd.group_shareable_jobs(entries)
+        cache = {}
+        with patch.object(rhd, "domains_can_share_a_correction",
+                          wraps=rhd.domains_can_share_a_correction) as compare:
+            self.assertEqual(rhd.group_shareable_jobs(entries, cache), expected)
+            calls = compare.call_count
+            self.assertEqual(rhd.group_shareable_jobs(entries, cache), expected)
+            self.assertEqual(compare.call_count, calls)
+        # 2026-11-10: A later export gets a new comparison cache after edits.
+        entries[2][1].mirror[:] = entries[0][1].mirror
+        self.assertEqual(len(rhd.group_shareable_jobs(entries, {})), 1)
+
 
 class UvFlippedMaterialTests(unittest.TestCase):
     """A display already turned round by its UV island must not be turned again.

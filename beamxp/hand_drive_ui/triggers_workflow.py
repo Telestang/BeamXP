@@ -15,7 +15,12 @@ two boxes that merely share a name are "headlights #1" and "headlights #2".
 
 from __future__ import annotations
 
+from beamxp.source_analysis_inputs import source_analysis_inputs
+
+from .config_persistence import configuration_locked
+from .managed_occupants import is_seat_entry_trigger
 from .shared import *
+from .trigger_source_evidence import trigger_source_evidence
 
 TRIGGER_ROW_PREFIX = "trig"
 # Tk reports keyboard modifiers as bits in event.state.
@@ -25,6 +30,7 @@ TRIGGER_MODE_LABELS = {
     core.MODE_SKIP: "Skip",
     core.MODE_TRANSLATE: "Move",
     core.MODE_MIRROR: "Mirror",
+    core.MODE_FOLLOW: "Follow",
 }
 TRIGGER_MODE_BY_LABEL = {label: mode for mode, label in TRIGGER_MODE_LABELS.items()}
 TRIGGER_MODE_OPTIONS = list(TRIGGER_MODE_LABELS.values())
@@ -55,6 +61,7 @@ class TriggersWorkflowMixin:
         """2026-09-09: Collect the same authored boxes on the UI or load worker."""
         # 2026-09-09: Resolve each trim before merging equal boxes. Shared part
         # ids and node names can have different positions after slot transforms.
+        source_analysis_inputs(context)
         by_key: dict[tuple, dict[str, object]] = {}
         for config_name in configs:
             try:
@@ -66,16 +73,13 @@ class TriggersWorkflowMixin:
             # 2026-10-19: per selected instance, so each seat's occupant
             # contributes its own enter-seat box (see trigger_part_views).
             for part_id, part_body in core.trigger_part_views(context, selected):
-                # One read of the part serves the rows, the twinned set and the
-                # authored positions.
-                rows = list(core.iter_trigger_rows(part_body))
-                if not rows:
+                # 2026-11-11: Reuse identical resolved rows/frames across fits;
+                # each table entry below still owns its mutable result state.
+                twinned, source_refs, placements = trigger_source_evidence(part_body, positions)
+                if not source_refs:
                     continue
-                twinned = core.twinned_trigger_ids(entry[0] for entry in rows)
-                refs = {entry[0]: (entry[4][0] if entry[4] else "") for entry in rows}
-                for trigger_id, (anchor, centre) in core.authored_trigger_placements(
-                    part_body, positions
-                ).items():
+                refs = dict(source_refs)
+                for trigger_id, (anchor, centre) in placements:
                     # Keyed on the anchor -- the raw authored value, so a saved
                     # answer survives corrections to how a shape is read -- but
                     # shown at the shape's middle, which is where it really is.
@@ -193,6 +197,7 @@ class TriggersWorkflowMixin:
             core.MODE_SKIP: "skip",
             core.MODE_TRANSLATE: "translate",
             core.MODE_MIRROR: "mirror",
+            core.MODE_FOLLOW: "follow",
         }
         actions: dict[tuple, str] = {}
         for row in self._trigger_rows():
@@ -222,6 +227,9 @@ class TriggersWorkflowMixin:
         job is to state what the build will do; disagreeing with it is what
         picking a transform is for.
         """
+        if (getattr(self, "_vehicle_analysis_seq", None) == getattr(self, "vehicle_load_seq", -1)
+                and row["key"] not in self._vehicle_analysis_triggers):
+            return "Analysing..."
         return mode_label(self._effective_trigger_mode(row))
 
     def _trigger_offset_display(
@@ -340,6 +348,15 @@ class TriggersWorkflowMixin:
         if dependencies is not None:
             self._trigger_mesh_dependencies = (key[:2], dependencies)
         self.trigger_owner_cache = (self._trigger_data_key(), owners)
+        pending = getattr(self, '_preview_trigger_actions', None)
+        if pending is not None:
+            self._preview_trigger_actions = None
+            snapshot, future = pending
+            from beamxp.plates.settings import layout_snapshot
+            if layout_snapshot(self._mesh_scene_snapshot()) == layout_snapshot(snapshot):
+                future.set_result(self._trigger_actions())
+            else:
+                future.cancel()
         self._refresh_triggers_if_needed()
         self._refresh_viewer()
         self._schedule_mesh_scene(immediate=True)
@@ -360,6 +377,8 @@ class TriggersWorkflowMixin:
             data_key = data_key[:2]
         return (
             data_key,
+            getattr(self, "_vehicle_analysis_seq", None),
+            frozenset(getattr(self, "_vehicle_analysis_triggers", ())),
             frozenset(core.trigger_mode_map(self.conversion).items()),
             *(frozenset(core.trigger_offset_map(self.conversion, axis).items()) for axis in "XYZ"),
             self.manual_delta_enabled.get(), self.trigger_filter_var.get().strip().lower(),
@@ -410,6 +429,8 @@ class TriggersWorkflowMixin:
             rows_by_iid = {}
             presentation = []
             for row in self._trigger_rows():
+                if is_seat_entry_trigger(row.get("trigger")):
+                    continue
                 label = self._trigger_label(row)
                 mode = self._trigger_mode_label(row)
                 if query and query not in label.lower() and query not in mode.lower():
@@ -545,6 +566,8 @@ class TriggersWorkflowMixin:
         )
 
     def _trigger_click(self, event: tk.Event) -> str | None:
+        if configuration_locked(self):
+            return None
         self._note_selection_modifier(event)
         self._close_tree_combo_editor()
         if not self._tree_body_click(self.trigger_tree, event):
@@ -611,6 +634,8 @@ class TriggersWorkflowMixin:
         set to, and counted in the message so a silent no-op cannot look like
         a change.
         """
+        if configuration_locked(self):
+            return
         cleaned = value.strip()
         if cleaned:
             try:
@@ -695,7 +720,9 @@ class TriggersWorkflowMixin:
         disagree about a mode -- a box takes only Skip, Move or Mirror -- the
         rows that can take it still do, and the message says what stood out.
         """
-        if self.context is None:
+        if configuration_locked(self):
+            return None
+        if self.context is None or getattr(self, "model_load_busy", False) is True:
             return None
         targets, target_rows = self._selected_part_mode_targets()
         trigger_rows = self._selected_trigger_rows()
@@ -726,8 +753,11 @@ class TriggersWorkflowMixin:
             return "break"
 
         takeable = [row for row in trigger_rows if mode in TRIGGER_MODE_LABELS]
+        # 2026-11-18: A mixed selection's meshes cannot acquire a trigger mode.
+        if mode == core.MODE_FOLLOW:
+            targets = []
         if not targets and not takeable:
-            self.status_var.set("A trigger box takes only Skip (Q), Move (W) or Mirror (E)")
+            self.status_var.set("Select triggers for Follow (F); triggers also take Skip (Q), Move (W) or Mirror (E)")
             return "break"
 
         if targets:

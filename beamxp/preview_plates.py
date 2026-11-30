@@ -45,8 +45,7 @@ def plate_inputs(context, conversion, config_name, selected, pc):
 
     cfg, _set_id = generator.effective_plate_selection(conversion, config_name)
     binding = generator.effective_plate_binding(conversion, config_name)
-    settings = conversion.get("variants", {}).get(config_name, {})
-    registration = str(settings.get("registration") or "").strip()
+    registration = generator.registration_override(conversion, config_name)
     seed = f"{context.vehicle_id}:{config_name}"
     if not registration:
         registration = (generator.generate_registration(generator.active_pattern(cfg), random.Random(seed))

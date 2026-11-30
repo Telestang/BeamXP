@@ -52,15 +52,20 @@ def cold_texture_preparation(context, conversion, cancelled, progress):
             patch.object(rhd, "build_domain_masks", side_effect=lambda *_args: object()),
             patch.object(surgery, "cache_for_context", return_value=(None, None)),
             patch.object(surgery, "_detect_group", side_effect=detect),
+            patch.object(surgery, "texture_executor", side_effect=(
+                (lambda factory, temporary_directory=None, **options: factory(**options)) if conversion.get("bypass_parent_pool")
+                else surgery.texture_executor)),
         ):
             # 2026-11-08: Exercise the real uncached multi-group dispatcher,
             # including real ProcessPoolExecutor if serial confinement regresses.
             evidence = surgery.prepare_surgery_glyphs(bindings, detection, directory, {}, lambda _: None,
-                                                       qualify_surgery=False)
+                                                       progress=_kwargs.get("progress"), qualify_surgery=False)
         return SimpleNamespace(report_path=None, dae_paths=(), textures=list(evidence.values()), seconds=0.)
 
     with (
         patch("beamxp.build_preparation.prepare_build_inputs", return_value=inputs),
+        patch("beamxp.prepared_generation.load_generation", return_value=None),
+        patch("beamxp.prepared_generation.prepare_generation", return_value={"key": "generated"}),
         patch("beamxp.steering_columns.references_for_configs", return_value=()),
         patch.object(core, "display_texture_flip_scope", return_value={}),
         patch.object(core, "texture_correction_asset_archives", return_value=[]),
@@ -72,7 +77,7 @@ def cold_texture_preparation(context, conversion, cancelled, progress):
         patch.object(rhd, "texture_bindings_for_parts", return_value=bindings),
         patch("mesh_segmentation_transform.prepared_correction.export_prepared_parts", side_effect=export),
     ):
-        result = prepare_conversion(context, conversion, cancelled, progress)
+        result = prepare_conversion(context, {**conversion, "fixJbeamStructures": False}, cancelled, progress)
     return {**result, "groups": group_order, "workers": configured_workers}
 
 
@@ -83,10 +88,17 @@ def texture_context(tmp_path):
 
 def test_daemon_preparation_completes_two_cold_groups_without_spawning_grandchildren(tmp_path):
     worker = ProcessPreparation(cold_texture_preparation)
+    events = []
     try:
-        result = worker(texture_context(tmp_path), {}, Event(), lambda _: None)
+        result = worker(texture_context(tmp_path), {"force_workers": 1}, Event(), events.append)
+        assert len(result.pop("buildPreparation")["key"]) == 64
         assert result == {"configs": 1, "textureJobs": 1, "textureFailures": 0,
-                          "groups": ["first", "second"], "workers": [1]}
+                          "groups": ["first", "second"], "workers": [0]}
+        detection = [event for event in events if isinstance(event, dict)
+                     and event.get("phase") == "detect_surgery_glyphs"]
+        assert [event["current"] for event in detection] == [0, 1, 2, 2]
+        assert all(event["total"] == 2 for event in detection)
+        assert detection[1]["message"] == "Checked glyphs for 1/2 material groups"
     finally:
         worker.close()
 
@@ -95,7 +107,8 @@ def test_regression_probe_reaches_real_daemon_pool_restriction(tmp_path):
     worker = ProcessPreparation(cold_texture_preparation)
     try:
         with pytest.raises(RuntimeError, match="daemonic processes are not allowed to have children"):
-            worker(texture_context(tmp_path), {"force_workers": 2}, Event(), lambda _: None)
+            worker(texture_context(tmp_path), {"force_workers": 2, "bypass_parent_pool": True},
+                   Event(), lambda _: None)
     finally:
         worker.close()
 

@@ -30,7 +30,7 @@ def refine_passive_cabin(context, available, config_names, recommendations, evid
         if (not row.get("cabin_candidate") or row.get("kind") != "single" or row.get("mode") != core.MODE_MIRROR
                 or mesh not in available or mesh in protected or mesh in getattr(context, "variant_dependent_meshes", ())
                 or row.get("source_id") or row.get("keep_reflection") or row.get("marks")
-                or assembly_func_role(evidence, mesh)):
+                or assembly_func_role(evidence, mesh, assemblies.console_mounts_by_powertrain_part)):
             continue
         materials = getattr(context, "preview_by_id", {}).get(mesh, {}).get("materials", ())
         if any(evidence.material_funcs.get(str(material).lower()) for material in materials):

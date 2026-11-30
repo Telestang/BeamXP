@@ -154,7 +154,9 @@ def _source_index(context, config_names, boxes):
     else:
         parts = {str(part) for box in boxes for part in box.get("parts", ())}
         views = [(part, index[part][0], getattr(context, "node_positions", {}), None) for part in sorted(parts) if part in index]
-    parsed, placed = {}, {}
+    from .trigger_source_evidence import trigger_source_evidence
+
+    parsed = {}
     for part, body, positions, fitted in views:
         source_key = (part, body)
         if source_key not in parsed:
@@ -184,17 +186,13 @@ def _source_index(context, config_names, boxes):
                     # control even when its small surface lies inside a fascia.
                     records[trigger] = TriggerSource(part, _strings(row.get("mesh")), meshes,
                                                      frame_meshes, frozenset(actions.get(trigger, ())), passive)
-            refs = frozenset(node for entry in core.iter_trigger_rows(body) for node in entry[4])
-            parsed[source_key] = records, refs
-        records, refs = parsed[source_key]
+            parsed[source_key] = records
+        records = parsed[source_key]
         # 2026-11-05: Only a trigger's referenced node positions affect its
         # resolved frame. Reuse placement across trims with the same view and
         # anchors; unrelated suspension/wheel node differences are immaterial.
-        position_key = (body, tuple((node, tuple(positions[node]) if node in positions else None) for node in sorted(refs)))
-        if position_key not in placed:
-            placed[position_key] = core.authored_trigger_placements(body, positions)
-        placements = placed[position_key]
-        for trigger, (anchor, _centre) in placements.items():
+        _twinned, _refs, placements = trigger_source_evidence(body, positions)
+        for trigger, (anchor, _centre) in placements:
             key = core.trigger_position_key(trigger, anchor)
             if key in wanted and trigger in records:
                 result.setdefault(key, set()).add(replace(records[trigger], fitted_meshes=fitted))
@@ -316,16 +314,15 @@ def add_trigger_recommendations(context, available, config_names, recommendation
     decisions = []
     for index, box in enumerate(trigger_boxes):
         key = _position_key(box)
-        if key is None or box.get("twinned"):
+        if key is None:
             continue
         name = str(box.get("trigger") or "").lower()
-        if recommendation_matches(name, _FIXED):
-            continue
+        protected = bool(box.get('twinned') or recommendation_matches(name, _FIXED))
         at = box.get("centre") or box.get("at")
         point = np.asarray(at, dtype=float)
         inside = volume is None or wheel_y is None or volume[0] <= point[1] <= wheel_y + CABIN_REAR_REACH
         if recommendation_matches(name, _BODY_PANEL) and not inside:
-            continue
+            protected = True
         records = sources.get(key, ())
         # 2026-11-05: A preview inventory includes unselected alternatives and
         # common cargo. Only meshes fitted by a trim producing this exact box
@@ -334,6 +331,10 @@ def add_trigger_recommendations(context, available, config_names, recommendation
         eligible = available & frozenset().union(*scopes) if scopes else available
         actions = frozenset(action for record in records for action in record.actions)
         highlights = frozenset(mesh for record in records for mesh in record.highlights) & eligible
+        # 2026-11-18: An authoritative attachment can follow even on a paired
+        # or normally stationary trigger. Unattached protected boxes stay put.
+        if protected and not highlights:
+            continue
         owner_meshes = frozenset(mesh for record in records for mesh in record.meshes) & eligible
         frame_meshes = frozenset(mesh for record in records for mesh in record.frame_meshes) & eligible
         host, pose, reason, confidence, review = None, None, "", "med", False
@@ -342,8 +343,13 @@ def add_trigger_recommendations(context, available, config_names, recommendation
             if pose is None:
                 reason, review = "highlighted controls have different transforms; choose this box's host", True
             else:
-                host = min(highlights)
-                reason, confidence = f"JBeam highlights {host}; follows its final transform", "high"
+                host = next(iter(highlights)) if len(highlights) == 1 else (
+                    _surface_host(context, highlights, point) if has_preview else None)
+                if host:
+                    reason, confidence = f"JBeam highlights {host}; follows its final transform", "high"
+                else:
+                    pose, review = None, True
+                    reason = "multiple highlighted controls; attachment is ambiguous"
         if pose is None and not review and has_preview:
             host = _surface_host(context, frame_meshes, point)
             if host is None:
@@ -383,6 +389,11 @@ def add_trigger_recommendations(context, available, config_names, recommendation
         if hood_release:
             pose, reason, confidence = (core.MODE_MIRROR, (None, None, None)), "interior hood release; crosses sides independently", "high"
             review = False
+        # 2026-11-18: Retain the attachment, including later panel corrections
+        # and manual mesh offsets, instead of freezing its current Move/Mirror.
+        if host and pose is not None and not review:
+            pose = core.MODE_FOLLOW, (None, None, None)
+            reason = f"Follow {host}: {reason}"
         if pose is None:
             mode = core.MODE_SKIP if review or not inside else core.MODE_MIRROR
             pose = mode, (None, None, None)

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections import OrderedDict
 
 import numpy as np
 from PIL import Image
+
+from beamxp.core.texture_cache import PixelReference
 
 MAX_PREVIEW_SIZE = 2048
 _CORRECTED_COMPOSITES = OrderedDict()
@@ -37,6 +38,15 @@ def srgb_to_linear(values):
 def linear_to_srgb(values):
     values = np.maximum(values, 0)
     return np.where(values <= .0031308, values * 12.92, 1.055 * values ** (1 / 2.4) - .055)
+
+
+def raster_paints(material, paints):
+    from beamxp.preview_map_specs import stages
+
+    # 2026-11-25: Only these stage inputs can tint the composed bitmap.
+    # All paint and surface values still go to the current config's shader.
+    return paints if any(stage.get("colorPaletteMap") or enabled(stage.get("instanceDiffuse"))
+                         for stage in stages(material)) else ()
 
 
 def compose_material(material, read, paints=None):
@@ -107,11 +117,13 @@ def compose_material(material, read, paints=None):
 
 
 def prepare_materials(archive, loaded, parts, source, cache, check, errors=None, *, pixel_overrides=None, appearance=None,
-                      on_progress=None, material_overrides=(), warnings=None):
+                      on_progress=None, material_overrides=(), warnings=None, workers=1, source_cache=None):
     from concurrent.futures import CancelledError
 
+    from beamxp.material_inputs import MaterialInputs
+    from beamxp.material_workers import MaterialBatch
     from beamxp.preview_layers import layer_plan
-    from beamxp.preview_map_specs import normal_encoding, references
+    from beamxp.preview_map_specs import references
     from beamxp.preview_plates import plate_pixels
     from beamxp.preview_vehicle_state import (
         RENDER_STATES,
@@ -126,7 +138,12 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
         for alias in record.aliases:
             for key in assets._material_alias_lookup_keys(alias):
                 records_by_alias.setdefault(key, []).append(record)
-    prepared, descriptors = {}, []
+    override_scopes = {}
+    for key, path in (pixel_overrides or {}).items():
+        override_scopes.setdefault(key[:-1], {})[key[-1]] = path
+    prepared, descriptors, requests = {}, [], []
+    inputs, batch = MaterialInputs(archive, cache), MaterialBatch()
+    dependencies = [set() for _part in parts]
     for part_index, part in enumerate(parts):
         groups = list(assets._material_alias_groups_for_part(loaded, part))
         original_aliases = {normalise(alias) for aliases in groups for alias in aliases}
@@ -182,78 +199,105 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
                     record.archive_index, 0 if normalise(record.map_to) == alias else 1,
                     record.materials_member.count("/"), record.materials_member.lower(), record.key.lower())), scale
 
-            def prepared_view(view, side, state, record_for=record_for, part=part, alias=alias):
+            def prepared_view(view, side, state, record_for=record_for, part=part, alias=alias, part_index=part_index):
                 record, scale = record_for(view, state)
                 colors = tuple(tuple(color) for color in view.get("paints", ()))
-                identity = (record.materials_member, record.key, part.key if pixel_overrides else "", colors,
+                # 2026-11-12: Atlas-sharing parts often consume the very same
+                # corrected maps. Reuse their exact material/override recipe;
+                # a mesh name alone cannot change the composed display pixels.
+                scope = (part.key, record.materials_member, record.key)
+                overrides = {**override_scopes.get(scope, {}), **override_scopes.get((*scope, alias), {})}
+                override_ids = tuple(sorted((texture, ("pixels", path.key) if isinstance(path, PixelReference)
+                                             else ("path", str(path))) for texture, path in overrides.items()))
+                identity = (record.archive_index, record.materials_member, record.key, override_ids, colors,
                             json.dumps(view.get("paint_surface"), sort_keys=True),
                             side, scale, json.dumps(view.get("plates"), sort_keys=True))
                 if identity in prepared:
+                    dependencies[part_index].add(prepared[identity])
                     return prepared[identity]
-                maps = {}
+                def rasterize(errors, warnings):
+                    maps = {}
+                    retained = {}
 
-                def read(reference):
+                    def read(reference):
+                        check()
+                        if not reference:
+                            return None
+                        if str(reference) in retained:
+                            return retained[str(reference)].read()
+                        if str(reference) in maps:
+                            cached = cache.cached_pixels(maps[str(reference)]["key"])
+                            if cached is not None:
+                                return cached
+                        if str(reference).startswith("@"):
+                            with inputs.runtime_lock:
+                                pixels = plate_pixels(reference, side, view.get("plates", {}), archive, cache, check)
+                            if pixels is None and not str(reference).startswith("@licenseplate-"):
+                                if warnings is not None:
+                                    message = f"{alias}: game-generated texture unavailable: {reference}"
+                                    if message not in warnings:
+                                        warnings.append(message)
+                                # 2026-10-28: HTML/Lua render targets need the game.
+                                # Missing emissive content must not become a white
+                                # glowing screen through the map's neutral fallback.
+                                from beamxp.preview_map_specs import stages
+                                color_fields = ("baseColorMap", "diffuseMap", "colorMap", "emissiveMap")
+                                if any(stage.get(field) == reference for stage in stages(record.source_material) for field in color_fields):
+                                    pixels = np.array([[[0, 0, 0, 255]]], np.uint8)
+                            if pixels is not None:
+                                maps[str(reference)] = {"member": str(reference), "key": cache.store_pixels(pixels),
+                                                        "size": (pixels.shape[1], pixels.shape[0])}
+                            return pixels
+                        member = assets.resolve_archive_texture_member(archive, str(reference), record.materials_member)
+                        if member is None:
+                            raise FileNotFoundError(str(reference))
+                        value = inputs.get(member, overrides.get(member))
+                        retained[str(reference)] = value
+                        maps[str(reference)] = value.metadata.copy()
+                        return value.read()
+
+                    pixels, cutoff, translucent = compose_material(record.source_material, read, colors or None)
+                    for reference in references(record.source_material):
+                        try:
+                            read(reference)
+                        except CancelledError:
+                            raise
+                        except Exception as exc:
+                            if errors is not None:
+                                errors.append(f"{alias} / {reference}: {exc}")
+                    return {"key": cache.store_pixels(pixels), "cutoff": cutoff, "translucent": translucent,
+                            "size": (pixels.shape[1], pixels.shape[0]), "maps": maps}
+
+                def compute(errors, warnings):
                     check()
-                    if not reference:
-                        return None
-                    if str(reference) in maps:
-                        return cache.cached_pixels(maps[str(reference)]["key"])
-                    if str(reference).startswith("@"):
-                        pixels = plate_pixels(reference, side, view.get("plates", {}), archive, cache, check)
-                        if pixels is None and not str(reference).startswith("@licenseplate-"):
-                            if warnings is not None:
-                                message = f"{alias}: game-generated texture unavailable: {reference}"
-                                if message not in warnings:
-                                    warnings.append(message)
-                            # 2026-10-28: HTML/Lua render targets need the game.
-                            # Missing emissive content must not become a white
-                            # glowing screen through the map's neutral fallback.
-                            from beamxp.preview_map_specs import stages
-                            color_fields = ("baseColorMap", "diffuseMap", "colorMap", "emissiveMap")
-                            if any(stage.get(field) == reference for stage in stages(record.source_material) for field in color_fields):
-                                pixels = np.array([[[0, 0, 0, 255]]], np.uint8)
-                        if pixels is not None:
-                            maps[str(reference)] = {"member": str(reference), "key": cache.store_pixels(pixels),
-                                                    "size": (pixels.shape[1], pixels.shape[0])}
-                        return pixels
-                    member = assets.resolve_archive_texture_member(archive, str(reference), record.materials_member)
-                    if member is None:
-                        raise FileNotFoundError(str(reference))
-                    override = (pixel_overrides or {}).get((part.key, record.materials_member, record.key, member))
-                    path = assets.extract_archive_member(archive, member)
-                    if override is not None:
-                        pixels = np.load(override, allow_pickle=False)
-                        key = cache.store_pixels(pixels)
-                    else:
-                        pixels = cache.pixels(path)
-                        key = cache.source_key(path)
-                    maps[str(reference)] = {"member": member, "key": key, "size": (pixels.shape[1], pixels.shape[0]),
-                                            "normal_encoding": normal_encoding(path)}
-                    return pixels
+                    token = None
+                    if source_cache is not None and not overrides and not any(
+                            ref.startswith('@') for ref in references(record.source_material)):
+                        token = json.dumps((record.archive_index, record.materials_member, record.key,
+                                            raster_paints(record.source_material, colors)))
+                    raster = source_cache.get(token, cache) if token is not None else None
+                    if raster is None:
+                        raster = rasterize(errors, warnings)
+                        if token is not None and not errors and not warnings:
+                            source_cache.put(token, raster)
+                    maps = raster['maps']
+                    value = {field: raster[field] for field in ('key', 'cutoff', 'translucent', 'size')}
+                    value["recipe"] = {"material": record.source_material, "maps": maps, "paints": colors,
+                                       "paint_surface": view.get("paint_surface"), "emission_scale": scale,
+                                       "materials_member": record.materials_member, "material_key": record.key}
+                    value["layers"] = layer_plan(value["recipe"])
+                    if any(ref.startswith("@licenseplate-") for ref in maps):
+                        value["recipe"]["plate_archive_paths"] = [str(path) for path in archive.archive_paths]
+                    return value
 
-                pixels, cutoff, translucent = compose_material(record.source_material, read, colors or None)
-                for reference in references(record.source_material):
-                    try:
-                        read(reference)
-                    except CancelledError:
-                        raise
-                    except Exception as exc:
-                        if errors is not None:
-                            errors.append(f"{alias} / {reference}: {exc}")
-                prepared[identity] = {"key": cache.store_pixels(pixels), "cutoff": cutoff, "translucent": translucent,
-                                      "size": (pixels.shape[1], pixels.shape[0]),
-                                      "recipe": {"material": record.source_material, "maps": maps, "paints": colors,
-                                                 "paint_surface": view.get("paint_surface"),
-                                                 "emission_scale": scale,
-                                                 "materials_member": record.materials_member, "material_key": record.key}}
-                prepared[identity]["layers"] = layer_plan(prepared[identity]["recipe"])
-                if any(ref.startswith("@licenseplate-") for ref in maps):
-                    prepared[identity]["recipe"]["plate_archive_paths"] = [str(path) for path in archive.archive_paths]
+                prepared[identity] = batch.add(compute)
+                dependencies[part_index].add(prepared[identity])
                 return prepared[identity]
 
             plate = any("@licenseplate-" in json.dumps(record.source_material) for record in candidates)
             for side in (("", "front", "rear") if plate else ("",)):
-                variants = {}
+                views = []
+                requests.append((part_index, part, alias, side, plate, views))
                 for state in RENDER_STATES[1:]:
                     try:
                         converted = prepared_view((appearance or {}).get("converted", {}), side, state)
@@ -266,40 +310,79 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
                             if message not in errors:
                                 errors.append(message)
                         continue
-                    identity = (id(converted), id(stock))
-                    if identity in variants:
-                        variants[identity]["states"].append(state)
-                        continue
-                    descriptor = {"source_zip": source.source_zip, "dae_member": source.dae_member,
-                                    "nodes": tuple({part.key, part.node_id, part.node_name}), "material": alias,
-                                    "plate_side": side, "states": [state],
-                                    **converted, "stock_key": stock["key"], "stock_size": stock["size"], "stock_layers": stock["layers"]}
-                    if plate:
-                        descriptor["stock_recipe"] = stock["recipe"]
-                    variants[identity] = descriptor
-                    descriptors.append(descriptor)
-        if on_progress is not None:
-            on_progress((part_index + 1) / len(parts))
+                    views.append((state, converted, stock))
+    finished, reported = set(), 0
+
+    def completed(index):
+        nonlocal reported
+        if index is not None:
+            finished.add(index)
+        ready = sum(required <= finished for required in dependencies)
+        # 2026-11-12: Report actual completions on the caller's thread, while
+        # independent compositions still run. Shared recipes count once.
+        if ready > reported and on_progress is not None:
+            on_progress(ready / len(parts))
+        reported = ready
+
+    completed(None)
+    batch.run(workers, completed)
+    for part_index, part, alias, side, plate, views in requests:
+        variants = {}
+        for state, converted_index, stock_index in views:
+            try:
+                converted = batch.result(converted_index, errors, warnings)
+                stock = batch.result(stock_index, errors, warnings)
+            except CancelledError:
+                raise
+            except Exception as exc:
+                if errors is not None:
+                    message = f"{alias}: {exc}"
+                    if message not in errors:
+                        errors.append(message)
+                continue
+            identity = (id(converted), id(stock))
+            if identity in variants:
+                variants[identity]["states"].append(state)
+                continue
+            descriptor = {"source_zip": source.source_zip, "dae_member": source.dae_member,
+                            "nodes": tuple({part.key, part.node_id, part.node_name}), "material": alias,
+                            "plate_side": side, "states": [state],
+                            **converted, "stock_key": stock["key"], "stock_size": stock["size"], "stock_layers": stock["layers"]}
+            if plate:
+                descriptor["stock_recipe"] = stock["recipe"]
+            variants[identity] = descriptor
+            descriptors.append(descriptor)
+
     return descriptors
 
 
 def corrected_materials(source_materials, bundles, cache):
     """2026-10-27: Recompose config paints/skins without rerunning surgery."""
+    from beamxp.core.texture_cache import PILLOW_VERSION, PIXEL_CACHE_VERSION
+    from beamxp.corrected_preview import PREVIEW_VERSION
     from beamxp.preview_layers import layer_plan
+    from beamxp.preview_reuse import metadata_cache, metadata_key
+
+    metadata = metadata_cache(cache.directory.parent)
+    corrected_maps = {}
+    for bundle in bundles:
+        source = bundle["source"]
+        for correction in bundle.get("maps", ()):
+            for node in correction["parts"]:
+                for layer in correction["layers"]:
+                    scope = (source["source_zip"], source["dae_member"], node, *layer)
+                    corrected_maps.setdefault(scope, {})[correction["member"]] = correction["key"]
     result = []
     for material in source_materials:
         recipe = material.get("recipe")
         if not recipe:
             continue
         overrides = {}
-        for bundle in bundles:
-            source = bundle["source"]
-            if (source["source_zip"], source["dae_member"]) != (material["source_zip"], material["dae_member"]):
-                continue
-            for correction in bundle.get("maps", ()):
-                if (set(correction["parts"]).intersection(material["nodes"])
-                        and [recipe["materials_member"], recipe["material_key"]] in [list(layer) for layer in correction["layers"]]):
-                    overrides[correction["member"]] = correction["key"]
+        slot = normalise(material.get("material", ""))
+        for node in material["nodes"]:
+            scope = (material["source_zip"], material["dae_member"], node, recipe["materials_member"], recipe["material_key"])
+            overrides.update(corrected_maps.get(scope, ()))
+            overrides.update(corrected_maps.get((*scope, slot), ()))
         if not any(item["member"] in overrides for item in recipe["maps"].values()):
             continue
 
@@ -314,20 +397,24 @@ def corrected_materials(source_materials, bundles, cache):
 
         corrected_recipe = {**recipe, "maps": {reference: {**item, "key": overrides.get(item["member"], item["key"])}
                                                for reference, item in recipe["maps"].items()}}
-        identity = hashlib.sha256(json.dumps(corrected_recipe, sort_keys=True).encode()).hexdigest()
+        raster = {key: value for key, value in corrected_recipe.items() if key not in ('paint_surface', 'emission_scale')}
+        raster['paints'] = raster_paints(recipe['material'], recipe['paints'])
+        identity = metadata_key('corrected_material_raster', (PREVIEW_VERSION, PIXEL_CACHE_VERSION, PILLOW_VERSION, raster))
         composite = _CORRECTED_COMPOSITES.get(identity)
+        if composite is None:
+            composite = metadata.load(identity)
         if composite is None or not cache.contains(composite["key"]):
             pixels, cutoff, translucent = compose_material(recipe["material"], read, recipe["paints"] or None)
-            composite = {"key": cache.store_pixels(pixels), "cutoff": cutoff, "translucent": translucent,
-                         "layers": layer_plan(corrected_recipe)}
+            composite = {"key": cache.store_pixels(pixels), "cutoff": cutoff, "translucent": translucent}
             # 2026-10-27: Only metadata is retained here; the bounded pixel cache
             # owns the images. Shared materials and unchanged correction maps
             # reuse their composite even when another map in the bundle changes.
-            _CORRECTED_COMPOSITES[identity] = composite
+            metadata.store(identity, composite)
+        _CORRECTED_COMPOSITES[identity] = composite
         _CORRECTED_COMPOSITES.move_to_end(identity)
         while len(_CORRECTED_COMPOSITES) > 256:
             _CORRECTED_COMPOSITES.popitem(last=False)
-        result.append({**material, **composite,
+        result.append({**material, **composite, "layers": layer_plan(corrected_recipe),
                        "stock_key": material.get("stock_key", material["key"]), "uncorrected_key": material["key"],
                        "uncorrected_layers": material.get("layers")})
     return result

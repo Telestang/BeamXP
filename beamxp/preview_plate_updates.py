@@ -99,7 +99,36 @@ def refresh_plate_materials(materials, definition, cache, check):
     return tuple(result)
 
 
-def update_plate_preview(context, scene, cancelled, *, on_materials=None):
+def prepare_plate_edit(context, scene, cancelled):
+    from beamxp.corrected_preview import check_cancelled, prepare_textured_scene
+    from beamxp.preview_plates import plate_inputs
+    from beamxp.preview_reuse import ready_preview, source_signature
+
+    previous, snapshot = scene.plate_edit
+    del scene.plate_edit
+    check_cancelled(cancelled)
+    settings = json.loads(snapshot)
+    payload = previous.texture_payload
+    stock = payload['plate_source']
+    definition = plate_inputs(context, settings['conversion'], settings['config'], stock, stock)
+    scene.texture_payload = {**payload, 'appearance': {**payload['appearance'], 'plates': definition}}
+    source = source_signature(scene)
+    identity = getattr(previous, 'texture_work_identity', None)
+    if identity:
+        scene.texture_work_identity = (source, *identity[1:])
+    if geometry := getattr(previous, 'texture_geometry_edit_key', None):
+        scene.texture_geometry_edit_key = (source, *geometry[1:])
+    ready = ready_preview(context, previous)
+    if ready is not None:
+        result = update_plate_preview(context, scene, cancelled, ready=ready, retain_geometry=True)
+        if result is not None:
+            return {**result, 'scene': scene, 'plate_edit': True}
+    # 2026-11-25: Evicted or changed source assets need normal validation.
+    result = prepare_textured_scene(context, scene, cancelled)
+    return result if 'scene' in result else {**result, 'scene': scene, 'plate_edit': True}
+
+
+def update_plate_preview(context, scene, cancelled, *, on_materials=None, ready=None, retain_geometry=False):
     from beamxp.corrected_preview import check_cancelled, request_jobs
     from beamxp.corrected_preview_scene import apply_corrections
     from beamxp.preview_reuse import (
@@ -107,9 +136,11 @@ def update_plate_preview(context, scene, cancelled, *, on_materials=None):
         job_signature,
         ready_preview,
         remember_preview,
+        source_signature,
     )
 
-    ready = ready_preview(context, scene, ignore_plates=True)
+    if ready is None:
+        ready = ready_preview(context, scene, ignore_plates=True)
     if ready is None:
         return None
     jobs = request_jobs(scene)
@@ -120,6 +151,8 @@ def update_plate_preview(context, scene, cancelled, *, on_materials=None):
     definition = (scene.texture_payload.get("appearance") or {}).get("plates", {})
     check = lambda: check_cancelled(cancelled)
     check()
+    if retain_geometry and ready.source == source_signature(scene):
+        return ready.result
     if on_materials:
         on_materials({"progress_only": True, "pending": True, "errors": (), "progress_fraction": .2,
                       "correction_status": "Updating registration plates"})
@@ -141,7 +174,7 @@ def update_plate_preview(context, scene, cancelled, *, on_materials=None):
                       if is_plate(m) else m for m in ready.result["render_materials"])
     prepared = {**ready.prepared, "render_materials": refreshed}
     result = {**ready.result, "render_materials": materials, "pending": False, "progress_fraction": .9}
-    if bundles:
+    if bundles and not retain_geometry:
         result["scene"], _ = apply_corrections(scene, refreshed, bundles, prepared_materials=materials)
     stamps = archive_stamps(dict.fromkeys([*(row[0] for row in ready.stamps), *plate_archives(definition)]))
     check()

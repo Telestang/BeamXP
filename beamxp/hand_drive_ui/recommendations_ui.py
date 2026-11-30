@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .managed_occupants import is_managed_recommendation
 from .recommendation_engine import build_mode_recommendations
 from .shared import *
 
@@ -9,6 +10,8 @@ from .shared import *
 RECOMMENDATION_KIND_LABELS = {
     "pair": "Swap Mesh",
     "equivalent": "Equivalent Parts",
+    "seat_slot": "Single seat",
+    "seat_review": "Single seat",
     "single": "Mesh transform",
     "texture": "Texture Fix",
     "steering": "Steering ref",
@@ -307,6 +310,9 @@ class RecommendationsUIMixin:
         tree = self.recommendation_tree
         if modal is None or tree is None or not modal.winfo_exists():
             return
+        # 2026-11-14: Automatic application still uses the full result; managed
+        # occupants are not choices in the user-facing recommendation dialog.
+        recommendations = [row for row in recommendations if not is_managed_recommendation(row)]
         self.recommendation_rows = {}
         self._recommendation_row_values = {}
         label_universe = sorted({
@@ -328,7 +334,8 @@ class RecommendationsUIMixin:
             # A row the evidence could only half answer is offered rather than
             # applied: Select All still takes it, but Apply Selected on a fresh
             # modal does not.
-            selected = "N" if recommendation.get("confidence") == "low" else "Y"
+            selected = ("—" if kind == "seat_review" else
+                        "N" if recommendation.get("confidence") == "low" else "Y")
             label = (
                 str(object_id)
                 if kind == "trigger"
@@ -337,7 +344,9 @@ class RecommendationsUIMixin:
             self._recommendation_row_values[row_id] = (
                     selected,
                     RECOMMENDATION_KIND_LABELS.get(kind, "Transform"),
-                    mode_label(recommendation["mode"]),
+                    {"authored": "Fit opposite seat", "shared": "Move common seat",
+                     "generate": "Generate opposite seat", "review": "Review"}.get(
+                         recommendation.get("action"), mode_label(recommendation["mode"])),
                     label,
                     labels[source_id] if source_id else "",
                     "Y" if recommendation.get("equivalent") else "N",
@@ -392,6 +401,12 @@ class RecommendationsUIMixin:
         """What this setting is on now, so a row that changes nothing shows it."""
         object_id = str(recommendation["object_id"])
         kind = str(recommendation.get("kind") or "single")
+        if kind in {"seat_slot", "seat_review"}:
+            if kind == "seat_review":
+                return "Review"
+            return "Set" if any(p["kind"] == kind and p["left"] == recommendation["seat_ref"]
+                                and p["right"] == "slot:" + recommendation["source_id"]
+                                for p in core.normalized_side_pairs(self.conversion.get("sidePairs"))) else "Not set"
         if kind == "trigger":
             key = recommendation.get("trigger_key")
             chosen = core.trigger_mode_map(self.conversion) if trigger_modes is None else trigger_modes
@@ -421,6 +436,8 @@ class RecommendationsUIMixin:
         if not item or self._tree_column_name(tree, column) != "apply":
             return None
         values = self._recommendation_row_values[item]
+        if values[0] == "—":
+            return "break"
         current = str(values[0])
         value = "N" if current == "Y" else "Y"
         self._recommendation_row_values[item] = (value, *values[1:])
@@ -438,7 +455,8 @@ class RecommendationsUIMixin:
             return
         value = "Y" if selected else "N"
         for item, values in self._recommendation_row_values.items():
-            self._recommendation_row_values[item] = (value, *values[1:])
+            if values[0] != "—":
+                self._recommendation_row_values[item] = (value, *values[1:])
         self._refresh_recommendation_rows()
 
     def _apply_selected_recommendations(self) -> None:
@@ -461,6 +479,7 @@ class RecommendationsUIMixin:
         self._refresh_triggers()
         self._refresh_delta_label()
         self._refresh_variants()
+        self._schedule_variant_detection()
         self._update_detail()
         if self.recommendation_modal is not None and self.recommendation_modal.winfo_exists():
             self.recommendation_modal.destroy()
@@ -488,7 +507,7 @@ class RecommendationsUIMixin:
         # to Mirror in this pass is editable when its texture row is reached.
         # 2026-11-05: The modal can be sorted independently of the algorithm's
         # order. Trigger inheritance must read the final applied host settings.
-        ordered_rows = [row for row in selected_rows if row.get("kind") not in {"texture", "trigger"}]
+        ordered_rows = [row for row in selected_rows if row.get("kind") not in {"texture", "trigger", "seat_review"}]
         ordered_rows.extend(row for row in selected_rows if row.get("kind") == "texture")
         ordered_rows.extend(row for row in selected_rows if row.get("kind") == "trigger")
         for recommendation in ordered_rows:
@@ -497,6 +516,10 @@ class RecommendationsUIMixin:
             source_id = recommendation.get("source_id", "")
             kind = str(recommendation.get("kind") or "single")
 
+            if kind == "seat_slot":
+                core.set_side_pair(self.conversion, recommendation["seat_ref"], "slot:" + source_id, kind=kind)
+                equivalences += 1
+                continue
             if kind == "trigger":
                 key = recommendation.get("trigger_key")
                 if isinstance(key, (tuple, list)) and len(key) == 2:
@@ -516,7 +539,8 @@ class RecommendationsUIMixin:
                                     offsets[axis] = self._get_part_setting(str(host), field, None)
                     if mode == core.MODE_TRANSLATE and offsets["X"] == 0 and not any(offsets[axis] for axis in ("Y", "Z")):
                         mode = core.MODE_SKIP
-                    core.set_trigger_mode(self.conversion, str(key[0]), key[1], mode)
+                    core.set_trigger_mode(self.conversion, str(key[0]), key[1], mode,
+                                          host=str(host) if mode == core.MODE_FOLLOW and host else None)
                     if mode in core.TRIGGER_OFFSET_MODES:
                         # 2026-11-05: Write extras first: an explicit X=0 is
                         # meaningful when Y/Z moves, and survives normalization
@@ -581,7 +605,7 @@ class RecommendationsUIMixin:
         if steering:
             parts_summary.append("the steering reference")
         summary = (
-            f"Applied {len(selected_rows) - refused_origins} recommendation(s) to "
+            f"Applied {len(ordered_rows) - refused_origins} recommendation(s) to "
             + ", ".join(parts_summary)
         )
         if refused_origins:

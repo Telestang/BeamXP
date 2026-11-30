@@ -11,10 +11,13 @@ import pytest
 
 from beamxp.hand_drive_ui import build_and_preview, file_tasks, workflow_tasks
 from beamxp.hand_drive_ui.build_and_preview import BuildAndPreviewMixin
+from beamxp.hand_drive_ui.vehicle_workflow import VehicleWorkflowMixin
 from beamxp.plates import generator as plates
 
 
 class Harness(BuildAndPreviewMixin):
+    _sync_texture_quality_to_ui = VehicleWorkflowMixin._sync_texture_quality_to_ui
+
     def __init__(self):
         self.context = object()
         self.conversion = {"parts": {"console": {"mode": "mirror"}}}
@@ -99,6 +102,7 @@ def test_save_config_returns_while_io_runs_and_never_saves_later_edits(monkeypat
 
 def test_import_parses_and_merges_off_thread_then_applies_only_on_tk(monkeypatch, tmp_path):
     app, _path = import_harness(tmp_path, {"imported": True})
+    app.conversion["textureQuality"] = "fast"
     main_thread = get_ident()
 
     def merge(context, original, imported):
@@ -115,6 +119,7 @@ def test_import_parses_and_merges_off_thread_then_applies_only_on_tk(monkeypatch
         assert "imported" not in app.conversion
         app._handle_config_import_done(payload)
         assert app.conversion["imported"] is True
+        assert app.conversion["textureQuality"] == "basic"
         app._refresh_all.assert_called_once_with(reset_view=True)
     finally:
         workflow_tasks.close(app)

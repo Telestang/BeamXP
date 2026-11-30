@@ -2,6 +2,7 @@
 
 import copy
 
+import numpy as np
 import pytest
 from test_jbeam_structure_rails import rail_net
 from test_jbeam_structures import (
@@ -83,6 +84,46 @@ def test_hidden_brace_is_adopted_with_its_assembly(monkeypatch):
     assert plan.positions["brace"] == (-.9, .2, .18)
 
 
+@pytest.mark.parametrize("tolerance,problem,expected", [
+    (.041, None, "existing"), (.039, None, "visual-only"),
+    (.041, "asymmetric_panel", "visual-only"), (.041, "unpaired_node", "visual-only"),
+])
+def test_translated_panel_on_reflected_assembly(monkeypatch, tolerance, problem, expected):
+    documents = anchored_rail()
+    groups = ["net"]
+    if problem == "unpaired_node":
+        groups.append("extra_support")
+        documents["frame"]["nodes"].append(["offset", .5, .8, .7, {"group": "extra_support"}])
+    documents["instruments"] = {"slotType": "instruments", "flexbodies": [
+        ["mesh", "[group]:"], ["panel", groups]]}
+    geometry(monkeypatch)
+    original_reader = core.surface_triangles_for_resolved_placement
+    corners = np.array([[.8, .1, .2], [1., .1, .2], [1., .3, .2], [.8, .3, .2]])
+    if problem == "asymmetric_panel":
+        corners[0, 1] += .01
+
+    def triangles(context, mesh, placement):
+        if mesh == "panel":
+            return corners[[[0, 1, 2], [0, 2, 3]]]
+        return original_reader(context, mesh, placement)
+
+    monkeypatch.setattr(core, "surface_triangles_for_resolved_placement", triangles)
+    plan, _ = planned(documents, modes={"net_mesh": core.MODE_MIRROR, "panel": core.MODE_TRANSLATE},
+                      magnitudes={"panel": 1.84}, symmetry_tolerance=tolerance)
+    decision, = [d for d in plan.decisions if d["meshes"] == ["panel"]]
+    assert decision["status"] == expected
+    support = decision["meshSupport"]["panel"]
+    if problem:
+        assert "correspondence" not in support
+        assert support["maxDistanceChange"] > tolerance
+    else:
+        assert support["correspondence"] == "verified surface symmetry"
+        assert support["vertexIdentityChange"] == pytest.approx(.11590, abs=1e-5)
+        assert support["matchedDistanceChange"] == pytest.approx(.03493, abs=1e-5)
+        assert support["maxDistanceChange"] == pytest.approx(.04)
+        assert support["surfaceOffset"] == pytest.approx(.04)
+
+
 def test_reflected_mesh_rebinds_its_entirely_stationary_support_group(monkeypatch):
     geometry(monkeypatch)
     documents = anchored_rail()
@@ -157,7 +198,7 @@ def test_asymmetric_parent_mount_pair_follows_mirrored_cage(monkeypatch, problem
     if problem != "unmirrored_cage":
         modes["frame_mesh"] = core.MODE_MIRROR
     plan, context = planned(documents, modes=modes)
-    if problem:
+    if problem and problem != "stationary_surface":
         assert "a" not in plan.positions
         assert "a_target" not in plan.positions
     else:
@@ -166,3 +207,8 @@ def test_asymmetric_parent_mount_pair_follows_mirrored_cage(monkeypatch, problem
         assert not any(d.get("attachments", {}).get("mountingBeams") for d in plan.decisions)
         frame = rewritten(plan, context, "frame")
         assert frame["nodes"][3][-1]["nodeWeight"] == 12
+        if problem == "stationary_surface":
+            # 2026-11-09: Two corrected meshes outweigh one newly unsupported
+            # stationary cover; its support warning must remain in the report.
+            from beamxp.jbeam_structure_assessment import visual_only_meshes
+            assert visual_only_meshes(plan) == {"stationary_cover"}

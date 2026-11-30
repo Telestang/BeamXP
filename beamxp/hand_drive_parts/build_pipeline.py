@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree as ET
 from beamxp import transform_helpers
+from beamxp.build_progress import STAGE_COUNT, stage_label, work_counts
 from beamxp.core.constants import (
     ACTION_OPPOSITE,
     ACTION_SKIP,
@@ -595,12 +596,13 @@ def texture_correction_workspace_root(context: VehicleContext, artifact_root: Pa
 
     A short temp root plus a digest of the archive path keeps the fixed part to
     about 45 characters, leaves the mod its full share, and still gives each
-    archive its own directory. It is scratch: ``clean_dir`` empties it at the
-    start of every export and nothing reads from it afterwards.
+    archive its own directory.
     """
     # 2026-11-07: Background preparation and Build can overlap while a cancelled
     # worker exits. Their separate destinations must also own separate source
-    # extractions; cleaning one must never delete another worker's open maps.
+    # extractions; one must never replace another worker's open maps.
+    # 2026-11-09: Extraction validates source CRC/size and the extracted file's
+    # stamp before reuse, so unchanged sources survive successive exports.
     identity = str(context.project_dir)
     if artifact_root is not None:
         identity += "\0" + str(artifact_root.resolve())
@@ -623,6 +625,9 @@ def export_texture_correction_artifacts(
     steering_columns: tuple = (),
     prepare_only: bool = False,
     check: Callable[[], None] = lambda: None,
+    prepared_export=None,
+    asset_archives=None,
+    extraction_root: Path | None = None,
 ) -> dict[str, object]:
     """Run the standalone atlas-correction exporter for marked meshes.
 
@@ -639,7 +644,7 @@ def export_texture_correction_artifacts(
     the shared prepared result; each caller keeps its own output directory.
     """
     from concurrent.futures import CancelledError
-    from multiprocessing import current_process
+    from beamxp.texture_workers import parallel_preparation_available
 
     selected = sorted({str(mesh_id) for mesh_id in mesh_ids if str(mesh_id) in context.objects})
     report: dict[str, object] = {
@@ -684,11 +689,10 @@ def export_texture_correction_artifacts(
         # because a pool puts the work beyond reach of anything that patched
         # build_rhd_texture, which the tuning harness and much of the suite do;
         # a build patches nothing, so it opts in and lets the count be chosen.
-        # 2026-11-08: Live preparation already runs in a daemonic process,
-        # which cannot create the detector's child pool on a cold cache.
-        # Keep its exact material groups serial; normal exports still fan out.
-        texture_job_workers=1 if prepare_only and current_process().daemon else 0,
-        # The encoder tier is the user's speed/quality choice for this build.
+        # 2026-11-10: Preparation requests an app-owned pool. Other daemon
+        # consumers stay serial because Python forbids daemon grandchildren.
+        texture_job_workers=0 if parallel_preparation_available() else 1,
+        # 2026-11-14: Conversion builds pass Basic; direct tooling may choose a profile.
         bc7_profile=bc7_quality or DEFAULT_RHD_CONFIG.bc7_profile,
         # Nothing in a build reads the inspection PNG: materials are wired from
         # the DDS, and only a Blender preview ever opens the other copy.
@@ -725,8 +729,10 @@ def export_texture_correction_artifacts(
     deferred_forced_scope: dict[tuple[Path, str], set[str]] = {}
 
     output_dir = artifact_root
-    workspace_root = texture_correction_workspace_root(context, artifact_root)
-    clean_dir(workspace_root)
+    # 2026-11-18: Preview owns a disposable extraction root and consumes this
+    # exact export plan through prepared_export's geometry/pixel collector.
+    workspace_root = extraction_root or texture_correction_workspace_root(context, artifact_root)
+    workspace_root.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
     archive_cache: dict[Path, object] = {}
 
@@ -736,15 +742,15 @@ def export_texture_correction_artifacts(
             archive = archive_cache.get(source_zip)
             if archive is None:
                 archive_workspace = workspace_root / _short_digest(str(source_zip))
-                asset_archives = [
+                source_assets = [
                     candidate
-                    for candidate in texture_correction_asset_archives(context)
+                    for candidate in (texture_correction_asset_archives(context) if asset_archives is None else asset_archives)
                     if candidate != source_zip
                 ]
                 archive = scan_vehicle_archive(
                     source_zip,
                     archive_workspace,
-                    asset_archives=asset_archives,
+                    asset_archives=source_assets,
                 )
                 archive_cache[source_zip] = archive
             loaded = load_dae(extract_archive_member(archive, dae_member))
@@ -844,12 +850,14 @@ def export_texture_correction_artifacts(
             )
 
         try:
-            preview = export_prepared_parts(
+            preview = (prepared_export or export_prepared_parts)(
                 archive,
                 loaded,
                 parts,
                 job_dir,
-                texture_config,
+                replace(texture_config, adoptable_prop_meshes=tuple(sorted(
+                    whole_mesh_mirror_ids - forced_dependency_ids
+                ))),
                 DEFAULT_MSER_CONFIG,
                 bake=False,
                 relief_mser_config=DEFAULT_RELIEF_DETECTION_CONFIG,
@@ -990,6 +998,9 @@ def export_texture_correction_artifacts(
             steering_columns=steering_columns,
             prepare_only=prepare_only,
             check=check,
+            prepared_export=prepared_export,
+            asset_archives=asset_archives,
+            extraction_root=extraction_root,
         )
         for key in ("jobs", "missing", "failures"):
             values = forced_report.get(key, [])
@@ -2532,6 +2543,8 @@ def _group_texture_correction_dae(
     alias_to_material: dict[str, str],
     grouped_node_names: list[str],
     copies: dict[str, list[list[float]]] | None = None,
+    *,
+    target_tree: ET.ElementTree | None = None,
 ) -> tuple[list[str], dict[str, set[str]]]:
     """Put the sweep's pieces back into the mesh they were cut out of.
 
@@ -2561,7 +2574,9 @@ def _group_texture_correction_dae(
     """
     if not node_ids or not grouped_node_names:
         return [], {}
-    target_tree = ET.parse(target_dae)
+    write_target = target_tree is None
+    if target_tree is None:
+        target_tree = ET.parse(target_dae)
     target_root = target_tree.getroot()
     target_geometries = target_root.find(".//c:library_geometries", NS)
     target_scene = target_root.find(".//c:library_visual_scenes/c:visual_scene", NS)
@@ -2575,7 +2590,16 @@ def _group_texture_correction_dae(
 
     source_tree = ET.parse(source_dae)
     source_root = source_tree.getroot()
-    _ensure_retargeted_collada_materials(target_root, source_root, alias_to_material)
+    # 2026-11-19: Corrected pieces and the destination DAE may use different
+    # asset units. Copy placements are vehicle-space matrices in metres.
+    from beamxp.core.dae import dae_unit_scale
+
+    target_unit = dae_unit_scale(target_root)
+    ratio = dae_unit_scale(source_root) / target_unit
+    copy_matrices = {name: [[value / target_unit if col == 3 and row < 3 else value
+                             for col, value in enumerate(values)]
+                            for row, values in enumerate(matrix)]
+                     for name, matrix in copy_matrices.items()}
     _retarget_collada_materials(source_root, alias_to_material)
     parents = _collada_parent_map(source_root)
     source_geometries = {
@@ -2592,6 +2616,9 @@ def _group_texture_correction_dae(
         if node_id not in node_ids:
             continue
         node_matrix = _collada_world_matrix(source_node, parents)
+        if ratio != 1:
+            node_matrix = [[value * ratio if row < 3 else value for value in values]
+                           for row, values in enumerate(node_matrix)]
         symbols: set[str] = set()
         for instance in source_node.findall(".//c:instance_geometry", NS):
             geometry_id = (instance.get("url") or "").lstrip("#")
@@ -2611,6 +2638,9 @@ def _group_texture_correction_dae(
             piece_materials[node_id] = symbols
     if not pieces:
         return [], {}
+    # 2026-11-09: An empty operation must not leave material edits in a shared
+    # destination tree. Retargeting above leaves the source library unchanged.
+    _ensure_retargeted_collada_materials(target_root, source_root, alias_to_material)
 
     # Pieces cut from one mesh share a vertex layout, so in practice they all
     # land in one group; a part built from several source geometries keeps one
@@ -2687,7 +2717,8 @@ def _group_texture_correction_dae(
         if child.get("id") not in still_used:
             target_geometries.remove(child)
 
-    write_xml_tree(target_tree, target_dae)
+    if write_target:
+        write_xml_tree(target_tree, target_dae)
     return grouped_names, piece_materials
 
 
@@ -2914,12 +2945,22 @@ def _retarget_texture_correction_generated_nodes(
     source_dae: Path,
     node_ids: set[str],
     alias_to_material: dict[str, str],
+    *,
+    target_tree: ET.ElementTree | None = None,
 ) -> list[str]:
     if not node_ids or not alias_to_material:
         return []
-    target_tree = ET.parse(target_dae)
+    write_target = target_tree is None
+    if target_tree is None:
+        target_tree = ET.parse(target_dae)
     target_root = target_tree.getroot()
     source_root = ET.parse(source_dae).getroot()
+    selected_nodes = [node for node in target_root.findall(".//c:node", NS)
+                      if node.get("id") in node_ids]
+    # 2026-11-09: Unmatched requests used to discard their private tree;
+    # shared trees must likewise retain no material-library changes.
+    if not selected_nodes:
+        return []
     _ensure_retargeted_collada_materials(target_root, source_root, alias_to_material)
 
     geometries = {
@@ -2928,10 +2969,8 @@ def _retarget_texture_correction_generated_nodes(
         if geometry.get("id")
     }
     retargeted: list[str] = []
-    for node in target_root.findall(".//c:node", NS):
+    for node in selected_nodes:
         node_id = node.get("id") or ""
-        if node_id not in node_ids:
-            continue
         _retarget_collada_materials(node, alias_to_material)
         for instance in node.findall(".//c:instance_geometry", NS):
             geometry_id = (instance.get("url") or "").lstrip("#")
@@ -2940,7 +2979,7 @@ def _retarget_texture_correction_generated_nodes(
                 _retarget_collada_materials(geometry, alias_to_material)
         retargeted.append(node_id)
 
-    if retargeted:
+    if retargeted and write_target:
         write_xml_tree(target_tree, target_dae)
     return retargeted
 
@@ -4994,6 +5033,22 @@ def integrate_texture_correction_artifacts(
     flexbody_meshes = flexbody_meshes or set()
     baked_mesh_copies = baked_mesh_copies or {}
     baked_flexbody_copies = baked_flexbody_copies or {}
+    # 2026-11-09: Preserve job/mesh order while accumulating each destination's
+    # edits. Trees live only for this integration; readers after it see the
+    # finished files, and a no-op never causes a write.
+    target_trees: dict[Path, ET.ElementTree] = {}
+    changed_daes: set[Path] = set()
+    adopted_props: dict[str, dict] = {}
+    adopted_prop_daes: dict[Path, set[str]] = {}
+    adopted_names: set[str] = set()
+    output_prop_names: set[str] | None = None
+    follow_corrections = {}
+
+    def target_tree(path: Path) -> ET.ElementTree:
+        if path not in target_trees:
+            target_trees[path] = ET.parse(path)
+        return target_trees[path]
+
     for job in jobs:
         if not isinstance(job, dict):
             continue
@@ -5020,6 +5075,23 @@ def integrate_texture_correction_artifacts(
                 for alias, material in aliases.items():
                     material_sources.setdefault(material.lower(), _normalise_material_alias(alias))
         detail = json.loads(report_path.read_text(encoding="utf-8"))
+        # 2026-11-19: Correction reports identify COLLADA nodes by id/key,
+        # while JBeam and the configured recipe can use the node's name.
+        # Resolve both through this DAE's source objects before choosing the
+        # generated targets, including their per-row baked copies.
+        targets_by_alias: dict[str, set[str]] = {}
+        source_names_by_alias: dict[str, set[str]] = {}
+        for configured, targets in texture_correction_targets.items():
+            obj = getattr(context, "objects", {}).get(configured)
+            if (obj is not None and obj.dae_path == dae_member
+                    and (not job.get("sourceZip")
+                         or Path(job["sourceZip"]) == (obj.dae_source_zip or context.source_zip))):
+                aliases = {configured, obj.id, obj.name}
+                for alias in aliases:
+                    targets_by_alias.setdefault(alias, set()).update(targets)
+                    source_names_by_alias.setdefault(alias, set()).update(aliases)
+            else:
+                targets_by_alias.setdefault(configured, set()).update(targets)
         for dae_export in detail.get("dae_exports", []):
             if not isinstance(dae_export, dict):
                 continue
@@ -5027,6 +5099,10 @@ def integrate_texture_correction_artifacts(
             if not isinstance(source_part, dict):
                 continue
             source_mesh = str(source_part.get("key") or source_part.get("node_id") or "")
+            source_aliases = {str(source_part[key]) for key in ("key", "node_id", "node_name")
+                              if source_part.get(key)}
+            source_aliases.update(set().union(*(source_names_by_alias.get(alias, set())
+                                               for alias in source_aliases)))
             # Where one texture needed correcting twice, the alias means a
             # different corrected material per mesh; ask for this mesh's.
             part_alias_to_material = alias_to_material.for_part(source_mesh)
@@ -5050,16 +5126,50 @@ def integrate_texture_correction_artifacts(
                 if isinstance(row, dict) and row.get("node_id")
             ]
             source_dae = Path(str(dae_export.get("dae_path") or ""))
+            # 2026-11-18: Follow consumes the same accepted pieces as geometry.
+            from beamxp.trigger_follow import correction_regions
+
+            follow_corrections[source_mesh] = {
+                'path': source_dae,
+                'regions': correction_regions(dae_export.get('export_info', {})),
+                'mesh_adoption': dae_export.get('mesh_adoption'),
+            }
+            for alias in sorted(source_aliases):
+                follow_corrections[alias] = follow_corrections[source_mesh]
             if corrected_mesh_aliases is not None:
                 bound = _dae_bound_material_aliases(source_dae)
                 corrected_mesh_aliases = (
                     None if bound is None else corrected_mesh_aliases | bound
                 )
-            target_meshes = sorted(texture_correction_targets.get(source_mesh, {source_mesh}))
+            target_meshes = sorted(set().union(*(targets_by_alias.get(alias, set()) for alias in source_aliases))
+                                   or {source_mesh})
+            # 2026-11-18: A qualified separate facade carries the whole prop's
+            # frame. Its local geometry is restored after material retargeting.
+            adoption = dae_export.get('mesh_adoption')
+            adopted_target_meshes = set()
+            if adoption:
+                from beamxp import hand_drive_core as core
+                from beamxp.mesh_adoption import declared_prop_names
+
+                if output_prop_names is None:
+                    output_prop_names = declared_prop_names(core, output_vehicle_dir)
+                for target_mesh in target_meshes:
+                    if structural_sources.get(target_mesh) in source_aliases:
+                        continue
+                    names = {name for hand in hands for name in (
+                        generated_mesh_name(target_mesh, hand),
+                        *baked_mesh_copies.get((target_mesh, hand), ()),
+                    )}
+                    names &= output_prop_names
+                    if not names:
+                        continue
+                    adopted_target_meshes.add(target_mesh)
+                    adopted_props.update({name: adoption for name in names})
+                    adopted_prop_daes.setdefault(target_dae, set()).update(names)
             structural_target_meshes = [
                 target_mesh
                 for target_mesh in target_meshes
-                if structural_sources.get(target_mesh) == source_mesh
+                if structural_sources.get(target_mesh) in source_aliases
             ]
             # A prop row names one mesh and the engine spawns it from the node
             # it finds under that name (``vehicleObj:addProp``,
@@ -5074,7 +5184,7 @@ def integrate_texture_correction_artifacts(
                 target_mesh
                 for target_mesh in target_meshes
                 if target_mesh not in structural_target_meshes
-                and target_mesh in prop_meshes
+                and target_mesh in (prop_meshes | adopted_target_meshes)
                 and target_mesh not in flexbody_meshes
             ]
             row_target_meshes = [
@@ -5103,7 +5213,7 @@ def integrate_texture_correction_artifacts(
                     grouped_node_names.append(node_name)
                     copy_placements.update(baked_flexbody_copies.get(safe_id(generated), {}))
             grouped: list[str] = []
-            if grouped_node_names:
+            if grouped_node_names and split_nodes:
                 grouped, piece_materials = _group_texture_correction_dae(
                     target_dae,
                     source_dae,
@@ -5111,8 +5221,10 @@ def integrate_texture_correction_artifacts(
                     collada_alias_to_material,
                     grouped_node_names,
                     copy_placements,
+                    target_tree=target_tree(target_dae),
                 )
                 if grouped:
+                    changed_daes.add(target_dae)
                     # Pooled across every job before anything is decided from
                     # them: a material is only unreflected when no piece
                     # anywhere mirrored it, and the LC500 binds its cluster on
@@ -5151,12 +5263,16 @@ def integrate_texture_correction_artifacts(
                         *baked_mesh_copies.get((target_mesh, hand), ()),
                     )
                 }
-                retargeted = _retarget_texture_correction_generated_nodes(
-                    target_dae,
-                    source_dae,
-                    retarget_nodes,
-                    collada_alias_to_material,
-                )
+                if retarget_nodes and collada_alias_to_material:
+                    retargeted = _retarget_texture_correction_generated_nodes(
+                        target_dae,
+                        source_dae,
+                        retarget_nodes,
+                        collada_alias_to_material,
+                        target_tree=target_tree(target_dae),
+                    )
+                if retargeted:
+                    changed_daes.add(target_dae)
                 # A mesh retargeted in place is bound to this mesh's own base
                 # just as a split one is, so its part needs the same glowMap
                 # entry. The LC500's doors come through here.
@@ -5175,6 +5291,25 @@ def integrate_texture_correction_artifacts(
                     "switchBaseAliases": sorted(switch_base_aliases),
                 }
             )
+
+    if follow_corrections:
+        from beamxp import hand_drive_core as core
+        from beamxp.trigger_follow import patch_export
+
+        patch_export(core, output_vehicle_dir, follow_corrections)
+    if adopted_props:
+        from beamxp import hand_drive_core as core
+        from beamxp.mesh_adoption import patch_prop_rows, unmirror_prop_geometry
+
+        adopted_names = patch_prop_rows(core, output_vehicle_dir, adopted_props)
+        for path, names in adopted_prop_daes.items():
+            if names & adopted_names:
+                unmirror_prop_geometry(core, target_tree(path), names & adopted_names)
+                changed_daes.add(path)
+    for path, tree in target_trees.items():
+        if path in changed_daes:
+            write_xml_tree(tree, path)
+    target_trees.clear()
 
     # A switch whose meshes all landed in rigid pieces must keep its stock
     # states; nothing reflected them, so a corrected texture would read
@@ -5204,6 +5339,7 @@ def integrate_texture_correction_artifacts(
         "jbeamPatch": jbeam_patch,
         "groupedMeshes": sorted(grouped_meshes),
         "renamedMeshes": dict(row_renames),
+        "adoptedProps": sorted(adopted_names),
         "materialSources": material_sources,
         "rigidOnlyMaterials": sorted(glow_rigid_only_aliases),
         # Before that subtraction: a page on a piece nothing reflected is
@@ -5377,8 +5513,30 @@ def build_batch(
     mods_folder: Path | None = None,
     progress: Callable[[str], None] | None = None,
     progress_events: Callable[[dict[str, object]], None] | None = None,
+    jbeam_prepared: bool = False,
+    prepared_build: dict | None = None,
+    save_project_config: bool = True,
+    cancel_check=None,
+    commit_install=None,
 ) -> BuildResult:
-    stage_total = 8
+    from beamxp.build_cancellation import cancelled_outputs
+
+    with cancelled_outputs(context.project_dir) as owned:
+        return _build_batch(
+            context, conversion, write_zip=write_zip, install=install, mods_folder=mods_folder,
+            progress=progress, progress_events=progress_events, jbeam_prepared=jbeam_prepared,
+            prepared_build=prepared_build, save_project_config=save_project_config,
+            cancel_check=cancel_check, commit_install=commit_install, owned=owned,
+        )
+
+
+def _build_batch(context, conversion, *, write_zip, install, mods_folder, progress, progress_events,
+                 jbeam_prepared, prepared_build, save_project_config, cancel_check, commit_install, owned):
+    committing = False
+
+    def check():
+        if not committing and cancel_check is not None:
+            cancel_check()
 
     def emit_stage(
         stage: int,
@@ -5390,14 +5548,14 @@ def build_batch(
         **details: object,
     ) -> None:
         """Publish one stable build stage to text and structured listeners."""
-        label = f"Stage {stage}/{stage_total} — {message}"
+        check()
         if progress is not None:
-            progress(label)
+            progress(stage_label(stage, message))
         if progress_events is not None:
             event: dict[str, object] = {
                 "event": "update",
                 "stage": stage,
-                "stage_total": stage_total,
+                "stage_total": STAGE_COUNT,
                 "phase": phase,
                 "message": message,
             }
@@ -5410,27 +5568,21 @@ def build_batch(
 
     def forward_texture_progress(event: dict[str, object]) -> None:
         """Place the exporter's finer-grained events inside build stage five."""
+        check()
         if progress_events is None:
             return
-        forwarded = dict(event)
-        forwarded["stage"] = 5
-        forwarded["stage_total"] = stage_total
-        phase = str(forwarded.get("phase") or "texture_correction")
-        if phase == "build_domain_masks":
-            index = int(forwarded.get("texture_index") or 0)
-            total = int(forwarded.get("texture_total") or 0)
-            if total > 0:
-                forwarded["current"] = index if forwarded.get("event") == "end" else max(index - 1, 0)
-                forwarded["total"] = total
-        elif phase == "correct_textures":
-            groups = int(forwarded.get("texture_groups") or 0)
-            if groups > 0:
-                forwarded["current"] = int(forwarded.get("completed_groups") or 0)
-                forwarded["total"] = groups
+        forwarded = {**event, "stage": 5, "stage_total": STAGE_COUNT}
+        current, total = work_counts(event)
+        if current is not None and total is not None:
+            forwarded.update(current=current, total=total)
         progress_events(forwarded)
 
+    from beamxp import hand_drive_core as core
+    from beamxp.instance_transforms import project
+    source_context, source_conversion = context, conversion
+    context, conversion = project(core, context, conversion, check)
     emit_stage(1, "build_plan", "Preparing build plan...", current=0, total=1)
-    variant_targets, skipped, source_hands = _selected_variant_targets_and_source_hands(
+    variant_targets, skipped, _source_hands = _selected_variant_targets_and_source_hands(
         context, conversion
     )
     output_plans, skipped = selected_output_plans(
@@ -5441,12 +5593,19 @@ def build_batch(
     )
     if not output_plans:
         raise RuntimeError("No trim outputs are selected")
-    generated_variant_targets, authored_groups = split_authored_hand_drive_targets(
-        context, conversion, variant_targets, source_hands
-    )
-    slot_pair_plans = slot_pair_plans_for_variants(
-        context, conversion, sorted(variant_targets)
-    )
+    from beamxp import hand_drive_core as core
+    from beamxp.prepared_build import load_inputs, prepare_inputs
+
+    prepared_inputs = load_inputs(context, conversion, prepared_build)
+    if prepared_inputs is None:
+        prepared_inputs, _token = prepare_inputs(core, context, conversion, check)
+        if prepared_build is not None:
+            jbeam_prepared = False
+    if prepared_inputs.variant_targets != variant_targets:
+        raise RuntimeError("Vehicle selection changed during build preparation")
+    generated_variant_targets = prepared_inputs.generated_variant_targets
+    authored_groups = prepared_inputs.authored_groups
+    slot_pair_plans = prepared_inputs.slot_pair_plans
     original_configs = [
         str(plan["source"])
         for plan in output_plans
@@ -5465,22 +5624,14 @@ def build_batch(
             + ". Choose a plate design, enter a registration, or change a physical plate."
         )
 
-    # 2026-11-07: Background preparation and export resolve one shared scope.
-    from beamxp import hand_drive_core as core
-    from beamxp.build_preparation import prepare_build_inputs
-    prepared_inputs = prepare_build_inputs(
-        core, context, conversion, variant_targets=variant_targets,
-        generated_variant_targets=generated_variant_targets, authored_groups=authored_groups,
-        slot_pair_plans=slot_pair_plans,
-    )
+    # 2026-11-09: The adopted exact-source plan supplies the same scope used
+    # by background correction. Cache misses resolve and persist it once.
     object_modes = prepared_inputs.object_modes
     structural_sources = prepared_inputs.structural_sources
     node_mirror_map = prepared_inputs.node_mirror_map
     translated_prop_meshes = prepared_inputs.translated_prop_meshes
     mirrored_prop_meshes = prepared_inputs.mirrored_prop_meshes
     structural_prop_meshes = prepared_inputs.structural_prop_meshes
-    mirror_position_prop_meshes = prepared_inputs.mirror_position_prop_meshes
-    mirror_position_flexbody_meshes = prepared_inputs.mirror_position_flexbody_meshes
     translated_flexbody_meshes = prepared_inputs.translated_flexbody_meshes
     translate_magnitudes = prepared_inputs.translate_magnitudes
     texture_flip_ids = prepared_inputs.texture_flip_ids
@@ -5522,6 +5673,7 @@ def build_batch(
     build_dir = context.project_dir / "build"
     emit_stage(2, "prepare_output", "Preparing build output...", current=0, total=1)
     clean_dir(output_root)
+    owned.append(output_root)
     build_dir.mkdir(parents=True, exist_ok=True)
     output_vehicle_dir = output_root / context.vehicle_path
     emit_stage(2, "prepare_output", "Build output prepared", current=1, total=1)
@@ -5544,6 +5696,21 @@ def build_batch(
     }
     exhaust_generated_daes = []
     if variant_targets:
+        from beamxp.prepared_generation import load_generation, materialize_generation, prepare_generation
+
+        finished_generation = load_generation(context, conversion, prepared_inputs)
+        if finished_generation is None and jbeam_fixes_enabled(conversion) and not jbeam_prepared:
+            from beamxp.jbeam_preparation import prepare_jbeam_revision
+
+            # 2026-11-09: An exact finished generation already contains the
+            # validated physical edits. Cold headless builds still prepare
+            # those edits using the app's parallel workers before generation.
+            prepare_jbeam_revision(
+                core, context, conversion, inputs=prepared_inputs, retain_results=False,
+                cancel_check=check,
+                progress=lambda event: emit_stage(3, "prepare_jbeam", event["message"],
+                                                   current=event["current"], total=event["total"]),
+            )
         emit_stage(
             3,
             "write_generated_configs",
@@ -5551,26 +5718,18 @@ def build_batch(
             current=0,
             total=len(variant_targets),
         )
-        generated_configs.extend(write_generated_jbeam_and_configs(
-            context,
-            output_vehicle_dir,
-            conversion,
-            object_modes,
-            structural_sources,
-            node_mirror_map,
-            variant_targets,
-            translate_magnitudes,
-            translated_prop_meshes,
-            translated_flexbody_meshes,
-            mirrored_prop_meshes,
-            mirror_position_prop_meshes,
-            mirror_position_flexbody_meshes,
-            structural_prop_meshes,
-            baked_shared_specs,
-            authored_groups,
-            slot_pair_plans,
-            exhaust_generated_daes=exhaust_generated_daes,
+        if finished_generation is None:
+            finished_generation = prepare_generation(
+                core, context, conversion, prepared_inputs,
+                check=check,
+                progress=lambda event: emit_stage(3, "write_generated_configs", event["message"],
+                                                   current=event["current"], total=event["total"]),
+            )
+        generated_configs.extend(materialize_generation(
+            finished_generation, output_vehicle_dir, baked_shared_specs, exhaust_generated_daes,
         ))
+        from beamxp.trigger_labels import write_runtime as write_trigger_label_runtime
+        write_trigger_label_runtime(output_root, output_vehicle_dir)
         emit_stage(
             3,
             "write_generated_configs",
@@ -5625,11 +5784,14 @@ def build_batch(
         )
         from beamxp import hand_drive_core as core
         from beamxp.steering_columns import references_for_configs
+        artifact_root = build_dir / "texture_correction"
+        if not artifact_root.exists():
+            owned.append(artifact_root)
         texture_correction_report = export_texture_correction_artifacts(
             context,
-            context.project_dir / "build" / "texture_correction",
+            artifact_root,
             texture_correction_source_ids,
-            progress=progress,
+            progress=lambda message: emit_stage(5, "texture_correction", message),
             progress_events=forward_texture_progress,
             shared_atlas_dependency_targets=shared_atlas_dependency_targets,
             force_mirrored_dependency_ids=force_mirrored_dependency_ids,
@@ -5639,6 +5801,7 @@ def build_batch(
             # must not have that material's atlas mirrored under it as well.
             uv_flipped_materials=display_texture_flip_scope(context),
             steering_columns=references_for_configs(core, context, conversion, generated_variant_targets),
+            check=check,
         )
         auto_included = texture_correction_report.get("autoIncludedTargets", {})
         if isinstance(auto_included, dict):
@@ -5734,9 +5897,9 @@ def build_batch(
         total=2,
     )
     generated_configs.extend(write_original_plate_configs(
-        context,
+        source_context,
         output_vehicle_dir,
-        conversion,
+        source_conversion,
         original_configs,
     ))
     generated_configs.sort()
@@ -5776,20 +5939,15 @@ def build_batch(
                    f"Rear-window stickers: {len(sticker_summary['placed'])} placed, "
                    f"{len(sticker_summary['skipped'])} skipped")
         for item in sticker_summary["skipped"]:
-            if progress is not None:
-                progress(f"Sticker skipped for {item['config']}: {item['reason']}")
+            emit_stage(7, "rear_window_sticker", f"Sticker skipped for {item['config']}: {item['reason']}")
         generated_daes.extend(sorted(output_vehicle_dir.glob("beamxp_*_imported_by_*.dae")))
     embedded_dir = output_root / "handedness_conversion"
     embedded_dir.mkdir(parents=True, exist_ok=True)
     delta = conversion.setdefault("delta", {})
     if isinstance(delta, dict):
         delta["steeringRefs"] = selected_steering_refs(conversion)
-    # The copy that ships. Everything a project file leaves out is left out
-    # here too -- the defaults, the plate designs, the absolute paths -- and
-    # then every remaining path is reduced, because this file goes inside the
-    # zip a user installs or uploads. Before 2026-09-07 it carried the source
-    # zip's full path, the plate artwork's, and several hundred more through
-    # the texture-correction report, all of them naming a home directory.
+    # 2026-11-21: Keep the full build snapshot locally for the report UI.
+    # Packaging publishes only the portable recipe, without analysis traces.
     embedded = {
         key: copy.deepcopy(value)
         for key, value in conversion.items()
@@ -5797,7 +5955,7 @@ def build_batch(
     }
     embedded["configFormat"] = CONVERSION_FORMAT
     embedded["source"] = source_summary(context)
-    embedded["parts"] = sparse_part_settings(context, conversion)
+    embedded["parts"] = sparse_part_settings(source_context, source_conversion)
     embedded["variants"] = sparse_variant_settings(context, conversion)
     embedded["plates"] = plate_document(conversion)
     embedded["builtAt"] = datetime.now(UTC).isoformat(timespec="seconds")
@@ -5838,7 +5996,13 @@ def build_batch(
         package_zip = build_dir / package_name
         if install:
             package_zip = build_dir / f"{package_name}.installing"
-        make_zip(output_root, package_zip)
+        package_sources = dict.fromkeys([
+            *common_zip_candidates(context.source_zip),
+            *(obj.dae_source_zip for obj in context.objects.values() if obj.dae_source_zip),
+        ])
+        make_zip(output_root, package_zip, cancel_check=check, asset_archives=package_sources)
+        if install:
+            owned.append(package_zip)
         emit_stage(8, "package", "XP conversion zip packaged", current=1, total=package_steps)
     if install:
         if package_zip is None:
@@ -5846,10 +6010,6 @@ def build_batch(
         if mods_folder is None:
             raise RuntimeError("Install requested without a mods folder")
         mods_folder.mkdir(parents=True, exist_ok=True)
-        emit_stage(8, "install", "Installing XP conversion zip...", current=1, total=2)
-        installed_zip = mods_folder / package_name_for_context(context)
-        _atomic_move_file(package_zip, installed_zip)
-        package_zip = installed_zip
         # Refresh the universal plates mod alongside the vehicle so every
         # library design stays selectable on any vehicle, not just the sets
         # bound to this build. A broken library set must not fail the build.
@@ -5857,31 +6017,46 @@ def build_batch(
             plates_mod = plate_generator.export_all_plate_sets()
         except plate_generator.PlateError as exc:
             plate_summary.setdefault("warnings", []).append(f"plates library mod not refreshed: {exc}")
-        else:
-            if plates_mod is not None:
-                plates_zip = Path(plates_mod["zip"])
-                installed_plates_zip = mods_folder / plates_zip.name
-                if _copy_file_if_changed(plates_zip, installed_plates_zip):
-                    plate_summary["libraryModInstalled"] = True
-                else:
-                    plate_summary["libraryModInstalled"] = False
-                plate_summary["libraryModDesigns"] = plates_mod["designs"]
+            plates_mod = None
+        check()
+        emit_stage(8, "install", "Installing XP conversion zip...", current=1, total=2)
+        # 2026-11-14: Finish cancellable preparation before the first installed
+        # file changes. Once publication starts, report its actual outcome.
+        if commit_install is not None:
+            commit_install()
+        check()
+        committing = True
+        installed_zip = mods_folder / package_name_for_context(context)
+        _atomic_move_file(package_zip, installed_zip)
+        package_zip = installed_zip
+        if plates_mod is not None:
+            plates_zip = Path(plates_mod["zip"])
+            installed_plates_zip = mods_folder / plates_zip.name
+            if _copy_file_if_changed(plates_zip, installed_plates_zip):
+                plate_summary["libraryModInstalled"] = True
+            else:
+                plate_summary["libraryModInstalled"] = False
+            plate_summary["libraryModDesigns"] = plates_mod["designs"]
         emit_stage(8, "install", "XP conversion installed", current=2, total=2)
     elif not write_zip:
         emit_stage(8, "package", "Packaging skipped for this build", current=1, total=1)
 
     structure_concerns: dict[str, object] = {}
     structure_report = output_vehicle_dir / "jbeam" / "structure_fixes.report.json"
-    if conversion.get("fixJbeamStructures") is True and structure_report.is_file():
+    if jbeam_fixes_enabled(conversion) and structure_report.is_file():
         from beamxp.jbeam_structure_report import write_structure_concerns
 
         structure_concerns = write_structure_concerns(
             structure_report,
             context.project_dir,
             vehicle=context.vehicle_id,
-            tolerance_mm=normalized_symmetry_tolerance_mm(conversion.get("structureSymmetryToleranceMm")),
+            tolerance_percent=normalized_symmetry_tolerance_percent(conversion.get("structureSymmetryTolerancePercent")),
         )
-    save_conversion(context, conversion)
+    # 2026-11-14: The UI autosaves its live recipe through one ordered queue.
+    # A completed build must not overwrite newer edits with its launch snapshot.
+    # Headless callers retain the existing save-on-build behaviour by default.
+    if save_project_config:
+        save_conversion(source_context, source_conversion)
     emit_stage(8, "complete", "Build complete.", current=1, total=1)
     return BuildResult(
         unpacked_dir=output_root,

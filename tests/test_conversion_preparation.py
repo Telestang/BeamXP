@@ -11,10 +11,41 @@ import pytest
 from beamxp.conversion_preparation import ConversionPreparer, snapshot_key
 
 
+def test_unchecked_edit_keeps_shared_texture_work_then_skips_obsolete_generation():
+    from beamxp.conversion_preparation import GENERATION_STAGE, TEXTURE_STAGE
+
+    started, release = Event(), Event()
+    context = object()
+    def prepare(_context, settings, cancelled, progress):
+        if settings['parts']['panel']['mode'] == 'skip':
+            progress(TEXTURE_STAGE)
+            started.set()
+            assert release.wait(3) and not cancelled.is_set()
+            progress(GENERATION_STAGE)
+            assert cancelled.is_set()
+        return settings
+
+    service = ConversionPreparer(prepare=prepare)
+    try:
+        before = {'parts': {'panel': {'mode': 'skip'}}}
+        after = {'parts': {'panel': {'mode': 'mirror'}}}
+        old = service.submit(context, before)
+        assert started.wait(3)
+        service.cancel(replacing=(context, after))
+        current = service.submit(context, after)
+        release.set()
+        assert current.result(3) == after
+        with pytest.raises(CancelledError):
+            old.result(3)
+    finally:
+        release.set()
+        service.close()
+
+
 def conversion():
     return {
         "fixJbeamStructures": True,
-        "structureSymmetryToleranceMm": 50,
+        "structureSymmetryTolerancePercent": 50,
         "parts": {"dashboard": {"mode": "mirror", "viewerVisible": True, "viewerSolo": False}},
         "variants": {"manual": {"build": True}, "automatic": {"build": False}},
         "triggers": [{"part": "dashboard", "mode": "mirror"}],
@@ -48,6 +79,13 @@ def test_duplicate_submissions_do_not_copy_conversion_again(monkeypatch):
     try:
         pending = worker.submit(context, settings)
         assert started.wait(3)
+        plate_edit = deepcopy(settings)
+        plate_edit.update(defaultRegistration="EDIT 7", plate={"mode": "set", "setId": "uk"})
+        plate_edit["variants"]["manual"].update(registration="TRIM", plate={"mode": "native", "partId": "stock"})
+        assert worker.submit(context, plate_edit) is pending
+        physical = deepcopy(plate_edit)
+        physical["variants"]["manual"]["rearPlate"] = "none"
+        assert snapshot_key(context, physical) != snapshot_key(context, settings)
         for _ in range(3):
             assert worker.submit(context, settings, refresh=True) is pending
             snapshot_key(context, settings)
@@ -72,7 +110,7 @@ def test_snapshot_tracks_every_conversion_input(change):
     elif change == "structures":
         changed["fixJbeamStructures"] = False
     elif change == "tolerance":
-        changed["structureSymmetryToleranceMm"] = 51
+        changed["structureSymmetryTolerancePercent"] = 51
     elif change == "variant":
         changed["variants"]["automatic"]["build"] = True
     elif change == "trigger":
@@ -138,7 +176,8 @@ def test_build_joins_active_revision_then_refreshes_completed_validation():
         worker.close()
 
 
-def test_adopting_running_work_updates_notification_identity_without_restarting():
+@pytest.mark.parametrize("after", ["after adoption", {"phase": "prepare_jbeam", "current": 2, "total": 4}])
+def test_adopting_running_work_updates_notification_identity_without_restarting(after):
     started, release, completed = Event(), Event(), Queue()
     context, settings = object(), conversion()
 
@@ -146,7 +185,7 @@ def test_adopting_running_work_updates_notification_identity_without_restarting(
         progress("before adoption")
         started.set()
         assert release.wait(3)
-        progress("after adoption")
+        progress(after)
         return "ready"
 
     worker = ConversionPreparer(lambda *args: completed.put(args), prepare)
@@ -157,7 +196,7 @@ def test_adopting_running_work_updates_notification_identity_without_restarting(
         assert worker.submit(context, settings, refresh=True, notification_key="build") is active
         release.set()
         assert active.result(timeout=3) == "ready"
-        assert completed.get(timeout=3) == ("build", {"progress": "after adoption"}, None)
+        assert completed.get(timeout=3) == ("build", {"progress": after}, None)
         assert completed.get(timeout=3) == ("build", "ready", None)
     finally:
         release.set()

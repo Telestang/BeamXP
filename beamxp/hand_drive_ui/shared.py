@@ -42,12 +42,6 @@ RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", APP_ROOT))
 SOURCE_ROOT_DIR = APP_ROOT.parent
 BLENDER_PREVIEW_SCRIPT = RESOURCE_DIR / "blender_preview_backend.py"
 APP_ICON_NAME = "assets/BeamXP_icon.ico"
-BLENDER_CANDIDATES = (
-    Path(r"C:\Program Files\Blender Foundation\Blender 4.2\blender.exe"),
-    Path(r"C:\Program Files\Blender Foundation\Blender 4.3\blender.exe"),
-    Path(r"C:\Program Files\Blender Foundation\Blender 4.4\blender.exe"),
-    Path(r"C:\Program Files\Blender Foundation\Blender 5.1\blender.exe"),
-)
 
 UI_STALL_LOG_MS = float(os.environ.get("BEAMXP_UI_STALL_LOG_MS", "100"))
 
@@ -125,6 +119,7 @@ def mode_label(mode: str) -> str:
     return {
         core.MODE_SKIP: "Skip",
         core.MODE_TRANSLATE: "Move",
+        core.MODE_FOLLOW: "Follow",
         core.MODE_MIRROR_POSITION: "Mirror Move",
         core.MODE_MIRROR: "Mirror",
         core.MODE_MIRROR_STRUCTURAL: "Swap Mesh",
@@ -161,6 +156,8 @@ MODE_CYCLE_VALUES = [
 ]
 MODE_VALUES_BY_LABEL = {mode_label(mode): mode for mode in MODE_CYCLE_VALUES}
 MODE_HOTKEYS = dict(zip("qwery", MODE_CYCLE_VALUES))
+# 2026-11-18: F uses the shared guarded handler, but applies only to triggers.
+MODE_HOTKEYS["f"] = core.MODE_FOLLOW
 
 # Widgets that are being typed into. A letter key belongs to whatever is
 # being typed, so the transform hotkeys stand down for these.
@@ -235,7 +232,6 @@ __all__ = [
     "APP_ICON_NAME",
     "NO_VEHICLE_LOADED",
     "APP_ROOT",
-    "BLENDER_CANDIDATES",
     "BLENDER_PREVIEW_SCRIPT",
     "BUILD_LABELS",
     "INACTIVE_LABEL",

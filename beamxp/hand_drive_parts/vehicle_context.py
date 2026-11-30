@@ -177,7 +177,10 @@ def load_vehicle_context(
     vehicle_id: str | None = None,
     *,
     use_cache: bool = True,
+    cancel_check=None,
 ) -> VehicleContext:
+    check = cancel_check or (lambda: None)
+    check()
     source_zip = Path(source_zip)
     vehicle_ids = vehicle_ids_in_zip(source_zip)
     if not vehicle_ids:
@@ -187,9 +190,11 @@ def load_vehicle_context(
     if entry is None:
         raise RuntimeError(f"Vehicle {selected_vehicle_id!r} not found in {source_zip}")
     source_vehicle_id = entry.source_vehicle_id
+    check()
 
     if use_cache:
         cached = load_cached_vehicle_context(source_zip, selected_vehicle_id)
+        check()
         if cached is not None:
             cached.loaded_from_cache = True
             return cached
@@ -209,18 +214,20 @@ def load_vehicle_context(
     objects: dict[str, DaeObject] = {}
     preview_by_id: dict[str, dict[str, object]] = {}
     for dae_path in dae_paths:
+        check()
         # Parse once and feed both helpers; each used to re-parse the file.
         tree = parse_dae(source_zip, dae_path)
         for object_id, obj in dae_objects_from_tree(
             tree, dae_path, dae_source_zip=source_zip
         ).items():
             objects.setdefault(object_id, obj)
-        for object_id, preview in preview_data_from_tree(tree).items():
+        for object_id, preview in preview_data_from_tree(tree, cancel_check=check).items():
             preview_by_id.setdefault(object_id, preview)
 
     variants: dict[str, VariantInfo] = {}
     allowed_configs = set(entry.config_names)
     for pc_path in direct_vehicle_files(source_zip, source_vehicle_id, ".pc"):
+        check()
         config_name = Path(pc_path).stem
         if allowed_configs and config_name not in allowed_configs:
             continue
@@ -234,13 +241,15 @@ def load_vehicle_context(
         )
 
     jbeam_texts, part_body_index, node_positions = load_resolver_inputs(
-        source_zip, source_vehicle_id
+        source_zip, source_vehicle_id, cancel_check=check,
     )
     common_objects, common_previews, common_daes = load_common_dae_objects(
         source_zip,
         referenced_mesh_names(part_body_index),
         objects,
+        cancel_check=check,
     )
+    check()
     objects.update(common_objects)
     preview_by_id.update(common_previews)
     mesh_pivots = {
@@ -255,6 +264,7 @@ def load_vehicle_context(
         part_body_index,
     )
     objects.update(prop_objects)
+    check()
     preview_by_id.update(prop_previews)
     # Snapshot authored centres before apply_resolved_mesh_positions rewrites
     # preview_by_id below -- resolving a bare flexbody row's position needs
@@ -271,6 +281,7 @@ def load_vehicle_context(
         objects, part_body_index, mesh_pivots
     )
     project_dir = project_dir_for(source_zip, selected_vehicle_id)
+    check()
 
     context = VehicleContext(
         source_zip=source_zip,
@@ -290,7 +301,7 @@ def load_vehicle_context(
     )
     # Resolving positions needs a finished context (variants, part index,
     # pivots), so it runs here rather than inline above.
-    representative, variant_dependent = representative_mesh_positions(context)
+    representative, variant_dependent = representative_mesh_positions(context, cancel_check=check)
     apply_resolved_mesh_positions(
         context.objects,
         context.preview_by_id,
@@ -299,6 +310,7 @@ def load_vehicle_context(
         context.jbeam_positioned_flexbodies,
     )
     context.variant_dependent_meshes = variant_dependent
+    check()
     save_vehicle_context_cache(context)
     context.loaded_from_cache = False
     return context
@@ -622,19 +634,8 @@ def selected_mesh_transform_instances_for_config(
     )
 
 
-def _reused_prop_instances(
-    context: VehicleContext,
-    selected: dict[str, object],
-) -> list[MeshTransformInstance]:
-    """Placements of a prop mesh that more than one part instance mounts.
-
-    2026-10-19: BeamNG 0.40 fills every seat with a copy of the shared
-    occupant_generic part, whose head is a prop: four ``character_head``
-    placements in a four-seat car, one per ``seat_occupant_*`` slot. The
-    preview already draws each as ``mesh@@slot_path``, so without a row per
-    placement here a click on a head named nothing in the mesh table. A prop
-    mounted once keeps its single row, exactly as before.
-    """
+def _prop_transform_instances(context, selected):
+    """2026-11-26: Keep the mount identity even on trims fitting a single copy."""
     node_positions = selected_node_positions_for_parts(
         selected, context.jbeam_texts, context.part_body_index
     )
@@ -646,7 +647,7 @@ def _reused_prop_instances(
             continue
         inherited_options = part_instance_options(part_instance)
         variables = part_instance_variable_scope(selected, part_instance)
-        for row in iter_resolved_rows(props, variables):
+        for index, row in indexed_resolved_rows(props, variables):
             mesh = prop_row_mesh(row)
             if not mesh or mesh not in context.objects:
                 continue
@@ -663,15 +664,13 @@ def _reused_prop_instances(
                     instance_id=mesh_instance_ref(mesh, slot_path),
                     mesh_id=mesh,
                     part_id=part_id,
+                    section="props", row_index=index,
                     slot_id=str(part_instance.get("slot_id") or ""),
                     slot_path=slot_path,
                     position=position,
                 )
             )
-    paths: dict[str, set[str]] = {}
-    for instance in found:
-        paths.setdefault(instance.mesh_id, set()).add(instance.slot_path)
-    return [instance for instance in found if len(paths[instance.mesh_id]) > 1]
+    return found
 
 
 def selected_mesh_transform_instances_for_selection(
@@ -695,7 +694,7 @@ def selected_mesh_transform_instances_for_selection(
         variables = part_instance_variable_scope(selected, part_instance)
         slot_id = str(part_instance.get("slot_id") or "")
         slot_path = str(part_instance.get("slot_path") or "")
-        for row in iter_resolved_rows(flexbodies, variables):
+        for index, row in indexed_resolved_rows(flexbodies, variables):
             mesh = flexbody_row_mesh(row)
             if not mesh:
                 continue
@@ -716,16 +715,19 @@ def selected_mesh_transform_instances_for_selection(
                     instance_id=mesh_instance_ref(mesh, slot_path),
                     mesh_id=mesh,
                     part_id=part_id,
+                    section="flexbodies", row_index=index,
                     slot_id=slot_id,
                     slot_path=slot_path,
                     position=position,
                     matrices=(tuple(tuple(line) for line in matrix),),
                 )
             )
-    instances.extend(_reused_prop_instances(context, selected))
+    instances.extend(_prop_transform_instances(context, selected))
 
+    refs: dict[str, int] = {}
     counts: dict[str, int] = {}
     for instance in instances:
+        refs[instance.instance_id] = refs.get(instance.instance_id, 0) + 1
         counts[instance.mesh_id] = counts.get(instance.mesh_id, 0) + 1
     ordinals: dict[str, int] = {}
     out: list[MeshTransformInstance] = []
@@ -735,7 +737,9 @@ def selected_mesh_transform_instances_for_selection(
         count = counts[instance.mesh_id]
         out.append(
             MeshTransformInstance(
-                instance_id=instance.instance_id,
+                instance_id=(f"{instance.instance_id}#{instance.section}{instance.row_index}"
+                             if refs[instance.instance_id] > 1 else instance.instance_id),
+                section=instance.section, row_index=instance.row_index,
                 mesh_id=instance.mesh_id,
                 part_id=instance.part_id,
                 slot_id=instance.slot_id,
@@ -827,6 +831,7 @@ def preview_entries_for_config(
 
 def representative_mesh_positions(
     context: VehicleContext,
+    *, cancel_check=None,
 ) -> tuple[dict[str, ResolvedMeshPosition], set[str]]:
     """One position per mesh for callers with no trim in hand, plus the set of
     meshes for which that position is only a representative.
@@ -844,6 +849,8 @@ def representative_mesh_positions(
     grouped: dict[str, dict[tuple[float, ...], list[str]]] = {}
     entries: dict[str, dict[tuple[float, ...], ResolvedMeshPosition]] = {}
     for config_name in sorted(context.variants):
+        if cancel_check is not None:
+            cancel_check()
         for mesh, entry in resolved_mesh_positions_for_config(context, config_name).items():
             key = tuple(round(value, 6) for value in entry.position)
             grouped.setdefault(mesh, {}).setdefault(key, []).append(config_name)

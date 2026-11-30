@@ -73,6 +73,7 @@ def motion_option_updates(
     section: str,
     effective: Mapping[str, object],
     reflected: bool = True,
+    *, preserve_input_direction: bool = False,
 ) -> tuple[dict[str, object] | None, str]:
     """Return row-local updates, or None when the response cannot be proven.
 
@@ -92,12 +93,15 @@ def motion_option_updates(
         if not isinstance(source, str) or not source or "$" in source:
             raise ValueError("Actuator input channel is unresolved.")
         steering = source in STEERING_INPUTS
+        preserve_direction = steering or preserve_input_direction
 
         # 2026-10-21: hydros.lua init aliases steering to steering_input.
         # Driver steering must retain its vehicle-space turn direction, so
         # reflected steering follows S*q(-u). Other channels follow S*q(u).
         # Length is reflection-even; signed torsion displacement is odd.
-        if section == "hydros" and not steering:
+        # 2026-11-22: Registered H-pattern X channels also follow S*q(-u)
+        # so gear columns keep their original left/right order. Y stays S*q(u).
+        if section == "hydros" and not preserve_direction:
             return {}, "Linear actuator length is unchanged by reflection for the same input."
         _centered_input(effective)
         factor_key = _factor_key(effective)
@@ -110,7 +114,8 @@ def motion_option_updates(
 
         if section == "hydros":
             updates[factor_key or "inputFactor"] = -factor
-            return updates, "Linear steering reverses its input response to preserve vehicle turn direction."
+            return updates, ("Linear steering reverses its input response to preserve vehicle turn direction."
+                             if steering else "Linear H-pattern response preserves the manual gate order.")
 
         # 2026-10-21: hydros.lua init/updateGFX use signed angular limits and
         # update decreases state at inRate and increases it at outRate.
@@ -118,7 +123,7 @@ def motion_option_updates(
         # The second input sign cancels the angular sign on a symmetric curve.
         if "forceLimit" in effective:
             raise ValueError("Torsion forceLimit uses beam-stress feedback; its angular counterpart is unverified.")
-        if not steering:
+        if not preserve_direction:
             updates[factor_key or "inputFactor"] = -factor
         if not factor_key:
             low, high, low_key, high_key = _angular_limits(effective)
@@ -132,7 +137,8 @@ def motion_option_updates(
             updates["inRate"], updates["outRate"] = out_rate, in_rate
         return updates, (
             "Signed angular response preserves steering direction."
-            if steering else "Signed angular response follows the reflected actuator motion."
+            if steering else "Signed angular response preserves the manual H-pattern gate order."
+            if preserve_input_direction else "Signed angular response follows the reflected actuator motion."
         )
     except ValueError as error:
         return None, str(error)

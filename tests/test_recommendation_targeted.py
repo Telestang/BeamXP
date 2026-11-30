@@ -122,9 +122,9 @@ def test_new_trigger_resolves_explicit_coenabled_host_without_overriding_accepte
                                                 target_ids={"option_knob"}, seed_rows=seeds, trigger_keys={key})
     trigger = next(row for row in rows if row["kind"] == "trigger")
     assert trigger["host_id"] == "option_switch"
-    assert trigger["mode"] == ("skip" if accepted else "translate")
+    assert trigger["mode"] == "follow"
     host = next(row for row in rows if row["kind"] == "single" and row["object_id"] == "option_switch")
-    assert host["mode"] == trigger["mode"]
+    assert host["mode"] == ("skip" if accepted else "translate")
     if accepted:
         assert host == seeds[0]
 

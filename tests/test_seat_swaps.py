@@ -104,6 +104,36 @@ def test_cross_seat_constraints_and_triangle_winding_follow_the_source():
     assert group == next(r["group"] for r in records(output["beta"], "nodes") if r["id"] == "betaFR")
 
 
+def test_published_tree_retains_driver_and_passenger_names_from_swapped_assemblies():
+    from beamxp.conversion_family import publish
+
+    documents = seats()
+    documents['alpha']['information']['name'] = 'Driver Seat'
+    documents['beta']['information']['name'] = 'Passenger Seat'
+    documents['cab']['slots2'] = [['name', 'allowTypes', 'denyTypes', 'default', 'description'],
+        ['alpha', ['alpha'], [], 'alpha', 'Front Left Seat'],
+        ['beta', ['beta'], [], 'beta', 'Front Right Seat']]
+    swapped = run(documents)
+    documents['person'] = {'slotType': 'seat_occupant', 'information': {'name': 'Occupant'}}
+    context, _selected = context_for(documents)
+    context.part_body_index = core.build_part_body_index({'seats.jbeam': sjson.encode_beamng_json(documents)})
+    identities = {core.generated_part_name(part, 'RHD'): (part, 'RHD') for part in swapped}
+    bodies = [core.clone_part_for_target(sjson.encode_beamng_json({part: document})[1:-1],
+        part, 'RHD', core.generated_part_name(part, 'RHD'), {}, {}, {}, {}, {}, {})
+        for part, document in swapped.items()]
+    before = sjson.decode('{' + ','.join(bodies) + '}')
+    bodies, _configs, _manifest = publish(core, context, bodies, identities,
+        [('config', 'RHD', {'mainPartName': 'cab', 'parts': {}})])
+    output = sjson.decode('{' + ','.join(bodies) + '}')
+    assert output['alpha_xp_rhd']['information']['name'] == 'Passenger Seat'
+    assert output['beta_xp_rhd']['information']['name'] == 'Driver Seat'
+    for part in identities:
+        assert output[part]['nodes'] == before[part]['nodes']
+        assert output[part].get('rails') == before[part].get('rails')
+    assert documents['alpha']['information']['name'] == 'Driver Seat'
+    assert documents['beta']['information']['name'] == 'Passenger Seat'
+
+
 def test_partial_swap_is_rejected_and_skip_keeps_seats_unchanged():
     assert run(modes={}) == {}
     with pytest.raises(ValueError, match="every mesh"):

@@ -14,6 +14,7 @@ from pathlib import Path
 from beamxp import transform_helpers
 from beamxp.core import sjson
 from beamxp.optional_cargo_roles import neutral_cargo
+from beamxp.optional_preview_cache import FITMENT_VERSION
 
 _VARIABLE = re.compile(r"\$[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 
@@ -111,6 +112,8 @@ def _patched_pc(base, overrides):
 def _flatten_components(value, prefix="$components"):
     result = {}
     if isinstance(value, dict):
+        # 2026-11-18: A provider may enable a row through table existence alone.
+        result[prefix] = value
         for key, child in value.items():
             result.update(_flatten_components(child, prefix + "." + str(key)))
     else:
@@ -119,7 +122,7 @@ def _flatten_components(value, prefix="$components"):
 
 
 def _source_index(core, context):
-    key = (2, id(context.part_body_index), len(context.part_body_index),
+    key = (3, id(context.part_body_index), len(context.part_body_index),
            tuple((name, variant.pc_path) for name, variant in sorted(context.variants.items())))
     cached = getattr(context, "_optional_fitment_source_index", None)
     if cached is not None and cached[0] == key:
@@ -211,6 +214,41 @@ def _mesh_may_target(mesh, targets, component_values=()):
                if name in names and isinstance(value, str))
 
 
+def _nearest_routes(core, index, selected, target, limit, check):
+    """2026-11-18: Fit an optional part below an already-equipped ancestor."""
+    allowed, pending = {target}, [target]
+    while pending:
+        for parent in index['reverse'].get(pending.pop(), ()):
+            if parent not in allowed:
+                allowed.add(parent)
+                pending.append(parent)
+    queue = deque()
+    for instance in sorted(core.selected_part_instances(selected),
+                           key=lambda item: str(item.get('slot_path') or '/')):
+        part = str(instance.get('part_id') or '')
+        if part in allowed:
+            queue.append((part, str(instance.get('slot_path') or '/'), (), frozenset({part})))
+    found, depth = [], None
+    while queue:
+        check()
+        part, path, choices, ancestry = queue.popleft()
+        if depth is not None and len(choices) > depth:
+            break
+        if part == target:
+            found.append(choices)
+            depth = len(choices)
+            if len(found) >= limit:
+                break
+            continue
+        if len(ancestry) >= 50:
+            continue
+        for slot, child in index['graph'].get(part, ()):
+            if child in allowed and child not in ancestry:
+                child_path = path + slot + '/'
+                queue.append((child, child_path, (*choices, (child_path, child)), ancestry | {child}))
+    return sorted(set(found))
+
+
 def _dependencies(core, context, owner, targets, component_values):
     dependencies, placement = set(), set()
     groups, frames = set(), set()
@@ -241,7 +279,27 @@ def _dependencies(core, context, owner, targets, component_values):
     return dependencies, placement
 
 
-def _enabled_targets(core, context, selected, requested, owners):
+def unresolved_placement(core, row, options, variables):
+    """2026-11-18: Share the fitted-source expression check with Inactive."""
+    values = sjson.decode(row)
+    fields = values[-1] if values and isinstance(values[-1], dict) else {}
+    spatial = {"pos", "rot", "scale", "baseRotation", "baseRotationGlobal", "baseTranslation",
+               "baseTranslationGlobal", "baseTranslationGlobalElastic", "baseTranslationGlobalRigid",
+               "rotation", "translation", "translationOffset", "offset", "multiplier", "min", "max"}
+    transforms = {}
+    for inherited in [*(sjson.decode(core.resolve_jbeam_row_strings(text, variables)) for text in options), fields]:
+        for key, value in inherited.items():
+            if core.node_transform_kind(key) is None:
+                continue
+            if isinstance(value, dict):
+                transforms.setdefault(key, {}).update(value)
+            else:
+                transforms.pop(key, None)
+    return (any("$" in json.dumps(value) for key, value in fields.items() if key in spatial)
+            or "$" in json.dumps(transforms))
+
+
+def _enabled_targets(core, context, selected, requested, owners, *, require_placement=False, unbound_groups=None):
     candidate_rows = []
     for instance in core.selected_part_instances(selected):
         part = str(instance.get("part_id") or "")
@@ -267,19 +325,25 @@ def _enabled_targets(core, context, selected, requested, owners):
             for row in core.iter_resolved_rows(array, variables):
                 mesh = core.flexbody_row_mesh(row) if section == "flexbodies" else core.prop_row_mesh(row)
                 if mesh in wanted and mesh not in unknown:
+                    if require_placement and unresolved_placement(core, row, core.part_instance_options(instance), variables):
+                        continue
                     candidate_rows.append((mesh, section, row))
     if not candidate_rows:
         return frozenset()
-    groups = core.node_groups_for_selection(selected, lambda part, section: core.part_named_array_for_context(context, part, section))
+    from beamxp.source_analysis_inputs import source_analysis_inputs
+    inputs = source_analysis_inputs(context)
+    groups = inputs.groups(core, context, selected)
     nodes = None
     enabled = set()
     for mesh, section, row in candidate_rows:
         if section == "flexbodies":
             if core.flexbody_row_is_bound(row, groups):
                 enabled.add(mesh)
+            elif unbound_groups is not None:
+                unbound_groups[mesh].update(core.flexbody_row_groups(row))
         else:
             if nodes is None:
-                nodes = core.selected_node_positions_for_parts(selected, context.jbeam_texts, context.part_body_index)
+                nodes = inputs.nodes(core, context, selected)
             if core.prop_row_nodes_present(row, nodes):
                 enabled.add(mesh)
     return frozenset(enabled)
@@ -313,6 +377,8 @@ def _equivalent_provider_routes(core, context, index, routes):
 
 
 def _can_enable(core, context, selected, owner, wanted, forced, domains):
+    from beamxp.source_analysis_inputs import source_analysis_inputs
+
     if any(isinstance(value, (dict, list)) or isinstance(value, str) and value.startswith("$")
            for value in forced.values()):
         return True
@@ -329,10 +395,17 @@ def _can_enable(core, context, selected, owner, wanted, forced, domains):
             variables = {**source, **dict(zip(remaining, combination)), **forced}
             for section in ("flexbodies", "props"):
                 array = core.part_named_array_for_context(context, owner, section) or "[]"
-                for row in core.iter_resolved_rows(array, variables):
-                    mesh = core.flexbody_row_mesh(row) if section == "flexbodies" else core.prop_row_mesh(row)
-                    if mesh in wanted:
-                        return True
+                mesh_for_row = core.flexbody_row_mesh if section == "flexbodies" else core.prop_row_mesh
+                # 2026-11-18: Provider trials repeatedly ask about the same
+                # declarations. Reuse only rows with identical source and
+                # consumed variable values; bindings still need a real fitment.
+                meshes = source_analysis_inputs(context).get(
+                    core, ("fitment_enabled_meshes", section), (array,), variables,
+                    lambda array=array, variables=variables, mesh_for_row=mesh_for_row:
+                        frozenset(mesh_for_row(row) for row in core.iter_resolved_rows(array, variables)),
+                )
+                if wanted.intersection(meshes):
+                    return True
     return False
 
 
@@ -506,9 +579,22 @@ def _intern_selection(selected, scopes, options):
     # 2026-11-05: Resolved instance scopes are read through copying facade
     # accessors. Sharing equal private scopes avoids retaining a full duplicate
     # variable dictionary for every part of every virtual source fitment.
+    # 2026-11-18: Parent component tables are shared by many scopes. Serialize
+    # each once per selection, retaining the object to prevent identity reuse.
+    containers = {}
+
+    def value_key(value):
+        if isinstance(value, (dict, list)):
+            cached = containers.get(id(value))
+            if cached is None:
+                cached = value, json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+                containers[id(value)] = cached
+            return cached[1]
+        return value
+
     for scope_field in ("part_variables", "part_instance_variables"):
         for identity, values in selected.get(scope_field, {}).items():
-            key = tuple((name, type(value).__name__, value) for name, value in sorted(values.items()))
+            key = tuple((name, type(value).__name__, value_key(value)) for name, value in sorted(values.items()))
             try:
                 hash(key)
             except TypeError:
@@ -525,7 +611,35 @@ def _intern_selection(selected, scopes, options):
     return selected
 
 
-def optional_fitments(core, context, meshes, config_names=(), *, max_attempts=1024, max_routes=256):
+def fitment_inventory_key(context, meshes, config_names=(), *, max_attempts=1024, max_routes=256,
+                          representative=False):
+    # 2026-11-11: A child result uses the parent's identities when adopted;
+    # process-local object IDs must never become the parent's cache key.
+    requested = frozenset(str(mesh) for mesh in meshes if mesh in context.objects)
+    configs = tuple(sorted(set(config_names) or set(context.variants)))
+    return (FITMENT_VERSION, id(context.part_body_index), len(context.part_body_index), id(context.objects),
+            configs, tuple(sorted(requested)), max_attempts, max_routes, representative)
+
+
+def _restore_witnesses(core, context, saved, check):
+    bases, scopes, options = {}, {}, {}
+    witnesses = []
+    for identifier, config, targets, overrides in saved["recipes"]:
+        check()
+        if config not in bases:
+            source, selected = _source_selection(core, context, config)
+            bases[config] = _canonical_pc(core, context, source, selected), selected
+        base, selected = bases[config]
+        pc = _patched_pc(base, overrides)
+        if pc["parts"] != base["parts"]:
+            selected = _resolve(core, context, pc)
+            _intern_selection(selected, scopes, options)
+        witnesses.append(FitmentWitness(identifier, config, pc, selected, targets, overrides))
+    return FitmentInventory(tuple(witnesses), saved["unresolved"], saved["attempts"])
+
+
+def optional_fitments(core, context, meshes, config_names=(), *, max_attempts=1024, max_routes=256,
+                      representative=False, cancel_check=None, disk_source=None):
     """Return validated source witnesses; incomplete searches remain explicit.
 
     2026-11-05: slotSystem.lua/fillSlots_rec admits only recursively reached
@@ -534,16 +648,32 @@ def optional_fitments(core, context, meshes, config_names=(), *, max_attempts=10
     """
     requested = frozenset(str(mesh) for mesh in meshes if mesh in context.objects)
     configs = tuple(sorted(set(config_names) or set(context.variants)))
-    key = (2, id(context.part_body_index), len(context.part_body_index), id(context.objects),
-           configs, tuple(sorted(requested)), max_attempts, max_routes)
-    cached = getattr(context, "_optional_fitment_inventory", None)
+    check = cancel_check or getattr(context, "_recommendation_cancel_check", lambda: None)
+    check()
+    key = fitment_inventory_key(context, requested, configs, max_attempts=max_attempts, max_routes=max_routes,
+                                representative=representative)
+    cache_attr = "_inactive_fitment_inventory" if representative else "_optional_fitment_inventory"
+    cached = getattr(context, cache_attr, None)
     if cached is not None and cached[0] == key:
         return cached[1]
     if not requested or not configs:
         return FitmentInventory(unresolved=dict.fromkeys(requested, "No source configuration is available."))
+    cache = None
+    if representative and disk_source is not None:
+        from beamxp.optional_preview_cache import project_cache, record_key
+        cache = project_cache(context)
+        disk_key = record_key("fitments", key[0], disk_source, key[4:])
+        if cache is not None and (saved := cache.load(disk_key)) is not None:
+            result = _restore_witnesses(core, context, saved, check)
+            check()
+            setattr(context, cache_attr, (key, result))
+            return result
     index = _source_index(core, context)
-    excluded_roles = _wheel_role_proofs(core, context, index, requested, configs)
-    excluded_roles.update(neutral_cargo(core, context, index, requested - excluded_roles.keys()))
+    # 2026-11-18: Inactive needs one real placement, including neutral hardware.
+    # Recommendation still requires consensus and keeps its role-based exclusions.
+    excluded_roles = {} if representative else _wheel_role_proofs(core, context, index, requested, configs)
+    if not representative:
+        excluded_roles.update(neutral_cargo(core, context, index, requested - excluded_roles.keys()))
     requested = requested - excluded_roles.keys()
     owners = defaultdict(set)
     for mesh in requested:
@@ -562,10 +692,15 @@ def optional_fitments(core, context, meshes, config_names=(), *, max_attempts=10
     installation_cache, installations = {}, {}
     scope_pool, option_pool = {}, {}
     deferred = {mesh: "Multiple declaring part owners; no single fitted placement is established."
-                for mesh in requested if len(index["owners"].get(mesh, ())) > 1}
+                for mesh in requested if not representative and len(index["owners"].get(mesh, ())) > 1}
     attempts = 0
     incomplete = set()
+    represented = set()
+    unbound_groups = defaultdict(set) if representative else None
     for config in configs:
+        check()
+        if representative and requested <= represented:
+            break
         source, source_selected = _source_selection(core, context, config)
         base = _canonical_pc(core, context, source, source_selected)
         base_key = json.dumps({key: base.get(key) for key in ("mainPartName", "parts", "vars")},
@@ -583,7 +718,10 @@ def optional_fitments(core, context, meshes, config_names=(), *, max_attempts=10
                     pending.append(child)
         owner_order = sorted(jobs, key=lambda item: (distance.get(item[0], float("inf")), item[0], tuple(sorted(item[1]))))
         for owner, wanted, dependencies, placement in owner_order:
+            check()
             wanted = wanted - deferred.keys()
+            if representative:
+                wanted = wanted - represented
             if not wanted:
                 continue
             component_dependencies = {name for name in dependencies if name.startswith("$components.")}
@@ -603,6 +741,12 @@ def optional_fitments(core, context, meshes, config_names=(), *, max_attempts=10
                     return [tuple(sorted(((path, choice) for path, choice in selected_paths.items()
                                           if path != "/" and location.startswith(path)),
                                          key=lambda item: (item[0].count("/"), item[0]))) for location in existing]
+                if representative:
+                    # 2026-11-18: Starting at equipped ancestors avoids walking
+                    # every unrelated chassis/cab combination before reaching
+                    # an empty optional slot. The resolved trial still validates
+                    # every choice and checks that the mesh is enabled and bound.
+                    return _nearest_routes(core, index, source_selected, part, max_routes, check)
                 route_key = root, part
                 if route_key not in route_cache:
                     route_cache[route_key] = _routes(index, root, part, max_routes)
@@ -618,7 +762,7 @@ def optional_fitments(core, context, meshes, config_names=(), *, max_attempts=10
                 return [route for route in result if costs[route] == best]
 
             owner_routes = routes(owner)
-            if len(owner_routes) > 1:
+            if len(owner_routes) > 1 and not representative:
                 for mesh in wanted:
                     deferred[mesh] = "Multiple source installation paths or parent options; no single placement is established."
                 continue
@@ -634,6 +778,9 @@ def optional_fitments(core, context, meshes, config_names=(), *, max_attempts=10
             queue = deque((dict(route), frozenset()) for route in fresh_routes)
             visited = set()
             while queue:
+                check()
+                if representative and wanted <= represented:
+                    break
                 overrides, changed = queue.popleft()
                 signature = tuple(sorted(overrides.items()))
                 if signature in visited:
@@ -650,19 +797,37 @@ def optional_fitments(core, context, meshes, config_names=(), *, max_attempts=10
                     if trial_key == base_key:
                         selected = source_selected
                     else:
-                        selected = _intern_selection(_resolve(core, context, pc), scope_pool, option_pool)
+                        selected = _resolve(core, context, pc)
                         attempts += 1
                         config_attempts += 1
+                    if representative and selected["missing_parts"] and not selected["cycles"]:
+                        # 2026-11-25: slotSystem.lua/fillSlots_rec leaves a child
+                        # slot empty when its default cannot be loaded. Replay that
+                        # choice in the private PC, then validate the entire tree.
+                        empty = {path: "" for path, part in selected.get("missing_by_path", selected["selected_by_path"]).items()
+                                 if part in selected["missing_parts"]}
+                        if empty and "/" not in empty and empty.keys().isdisjoint(overrides):
+                            queue.appendleft(({**overrides, **empty}, changed))
+                            continue
                     valid = (not selected.get("missing_parts") and not selected.get("cycles")
-                             and all(selected.get("selected_by_path", {}).get(path) == part for path, part in overrides.items()))
-                    enabled = _enabled_targets(core, context, selected, requested, owners) if valid else frozenset()
+                             and all(selected["selected_by_path"].get(path, "") == part for path, part in overrides.items()))
+                    enabled = (_enabled_targets(core, context, selected, requested, owners,
+                                                require_placement=representative, unbound_groups=unbound_groups)
+                               if valid else frozenset())
                     trial = selected, enabled
                     if enabled or trial_key == base_key:
+                        # 2026-11-18: Failed trials are discarded immediately;
+                        # only retained witnesses need scope deduplication.
+                        if trial_key != base_key:
+                            _intern_selection(selected, scope_pool, option_pool)
                         trial_cache[trial_key] = trial
                 selected, enabled = trial
                 if wanted & enabled:
                     identity = hashlib.sha256(trial_key.encode()).hexdigest()[:20]
                     witnesses[identity] = FitmentWitness("optional-" + identity, config, pc, selected, enabled, dict(overrides))
+                    represented.update(enabled)
+                if representative and wanted <= represented:
+                    break
                 missing = wanted - enabled
                 for provider, route in provider_routes:
                     if provider in changed:
@@ -681,10 +846,19 @@ def optional_fitments(core, context, meshes, config_names=(), *, max_attempts=10
                  for identity, w in witnesses.items() if w.targets - deferred.keys()}
     covered = set().union(*(w.targets for w in witnesses.values())) if witnesses else set()
     for mesh in requested - covered:
-        unresolved.setdefault(mesh, "No valid source fitment enabled and bound this declaration.")
-    for mesh in incomplete:
+        if unbound_groups and mesh in unbound_groups:
+            groups = sorted(unbound_groups[mesh])
+            noun = "group" if len(groups) == 1 else "groups"
+            unresolved[mesh] = f"No equipped nodes found in JBeam {noun} {', '.join(groups)}."
+        else:
+            unresolved.setdefault(mesh, "No valid source fitment enabled and bound this declaration.")
+    for mesh in incomplete - (covered if representative else set()):
         unresolved[mesh] = "Fitment search limit reached; placement coverage is incomplete."
     unresolved.update(deferred)
     result = FitmentInventory(tuple(witnesses[key] for key in sorted(witnesses)), unresolved, attempts, excluded_roles)
-    context._optional_fitment_inventory = key, result
+    check()
+    if cache is not None:
+        cache.store(disk_key, {"recipes": [(w.id, w.base_config, w.targets, w.overrides) for w in result.witnesses],
+                               "unresolved": unresolved, "attempts": attempts})
+    setattr(context, cache_attr, (key, result))
     return result

@@ -80,6 +80,7 @@ def test_corrected_geometry_uses_the_existing_placement_once(tmp_path, monkeypat
     bundle = {"source": {"source_zip": "car.zip", "dae_member": "car.dae"}, "directory": str(tmp_path),
               "materials": [], "geometry": [{"names": ["panel"], "path": "generated.dae", "nodes": ["carrier"]}]}
     corrected, _ = apply_corrections(scene, [], [bundle])
+    assert corrected.corrected_geometry_meshes == ['panel']
     np.testing.assert_array_equal(corrected.verts_converted[3:], scene.verts_converted)
     np.testing.assert_array_equal(corrected.verts_stock[:3], scene.verts_stock)
     assert corrected.pick_names == ["panel", "panel"]
@@ -97,6 +98,7 @@ def test_request_uses_only_selected_corrections_and_whole_prop_domains():
     job, = corrected_preview.request_jobs(scene)
     assert set(job["dependencies"]) == {"dash", "knob", "shared"}
     assert "knob" in job["forced"] and "shared" not in job["forced"]
+    assert job['adoptable_props'] == ['knob']
     assert job["source"]["glyph_nodes"] == ("dash",)
 
 
@@ -248,20 +250,28 @@ def test_bundle_restores_evicted_display_pixels_and_rejects_corrupt_geometry(tmp
         corrected_preview._load_bundle(tmp_path)
 
 
-def test_tk_completion_uploads_both_variants_without_resetting_camera(tmp_path, monkeypatch):
-    import time
+@pytest.fixture(scope='module')
+def preview_root():
     import tkinter as tk
-    from tkinter import ttk
-
-    from beamxp.core.texture_cache import DecodedTextureCache
-    from beamxp.hand_drive_ui.build_and_preview import BuildAndPreviewMixin
-    from beamxp.preview_surfaces import Surface
 
     try:
         root = tk.Tk()
     except tk.TclError as exc:
         pytest.skip(str(exc))
     root.withdraw()
+    yield root
+    root.destroy()
+
+
+def test_tk_completion_uploads_both_variants_without_resetting_camera(tmp_path, monkeypatch, preview_root):
+    import time
+    from tkinter import ttk
+
+    from beamxp.core.texture_cache import DecodedTextureCache
+    from beamxp.hand_drive_ui.build_and_preview import BuildAndPreviewMixin
+    from beamxp.preview_surfaces import Surface
+
+    root = preview_root
     errors = []
     root.report_callback_exception = lambda *error: errors.append(error)
     cache = DecodedTextureCache(tmp_path / "pixels")
@@ -361,6 +371,19 @@ def test_tk_completion_uploads_both_variants_without_resetting_camera(tmp_path, 
         assert all(call.args == ((),) for call in grey.call_args_list)
         assert not app.busy_progress.winfo_manager()
 
+        # 2026-11-15: A delayed GPU completion belongs to the previous edit;
+        # it cannot clear a newer edit's selective waiting mask.
+        new_key = cache.store_pixels(np.full((32, 32, 4), (0, 0, 255, 255), np.uint8))
+        newer = [{**result['render_materials'][0], 'key': new_key}]
+        viewer.set_texture_materials(newer)
+        viewer.set_texture_pending(True)
+        viewer.set_texture_correction_pending({'panel'})
+        deadline = time.monotonic() + 3
+        while viewer._texture_uploading and time.monotonic() < deadline:
+            root.update()
+        assert not viewer._texture_uploading
+        assert viewer.renderer.textures.pending_meshes == {'panel'}
+
         # 2026-11-08: Untextured previews and scenes with no texture sources
         # likewise leave the foreground loading bar unmapped.
         viewer.render_state_var.set("Untextured")
@@ -371,4 +394,77 @@ def test_tk_completion_uploads_both_variants_without_resetting_camera(tmp_path, 
         assert not app.busy_progress.winfo_manager()
     finally:
         viewer.destroy()
-        root.destroy()
+
+
+def test_tk_warm_edit_rebinds_retained_textures_and_only_greys_edited_mesh(tmp_path, monkeypatch, preview_root):
+    import copy
+    import json
+    import time
+
+    from beamxp.core.texture_cache import DecodedTextureCache
+    from beamxp.preview_surfaces import Surface
+
+    root = preview_root
+    viewer = mesh_preview.MeshPreview(root)
+    cache = DecodedTextureCache(tmp_path / 'pixels')
+    monkeypatch.setattr('beamxp.preview_texture_renderer.decoded_texture_cache', lambda: cache)
+    try:
+        vertices = np.array([[-.5, 0, .5], [.5, 0, .5], [.5, 0, 1.5], [-.5, 0, 1.5]], np.float32)
+        raw = {'dae_files': [{'zip': 'car.zip', 'dae_path': 'car.dae'}], 'instances': [
+            {'dae': 0, 'mesh': mesh, 'node': 'panel', 'mode': 'mirror'} for mesh in ('panel', 'other')],
+            'texture_correction_meshes': ['panel', 'other']}
+        scene = mesh_preview.SceneData(
+            vertices, vertices.copy(), np.array([[0, 1, 2], [0, 2, 3]], np.int32), np.zeros(4, np.float32),
+            {'panel': [(0, 1, 0, 4)], 'other': [(1, 2, 0, 4)]}, {'panel': 'mirror', 'other': 'mirror'},
+            uvs=np.array([[0, 0], [1, 0], [1, 1], [0, 1]], np.float32), texture_payload=raw,
+            surfaces=(Surface('car.zip', 'car.dae', 'panel', 'paint', 'paint', 0, 1, 'panel'),
+                      Surface('car.zip', 'car.dae', 'panel', 'paint', 'paint', 1, 2, 'other')))
+        source = cache.store_pixels(np.full((16, 16, 4), (255, 0, 0, 255), np.uint8))
+        corrected = cache.store_pixels(np.full((16, 16, 4), (0, 255, 0, 255), np.uint8))
+        materials = [{'source_zip': 'car.zip', 'dae_member': 'car.dae', 'nodes': ['panel'], 'material': 'paint',
+                      'key': corrected, 'stock_key': source, 'uncorrected_key': source, 'cutoff': .5, 'translucent': False}]
+        viewer.show_scene(scene)
+        viewer.render_state_var.set('Ignition off')
+        viewer._set_render_state()
+        viewer.set_texture_materials(materials)
+        deadline = time.monotonic() + 3
+        while viewer._texture_uploading and time.monotonic() < deadline:
+            root.update()
+        assert not viewer._texture_uploading
+        app = TexturePreparationMixin()
+        app.context, app.viewer, app.worker_running = object(), viewer, False
+        before = json.dumps({'conversion': {'parts': {'panel': {'mode': 'mirror', 'textureCorrection': True}}}})
+        after = json.dumps({'conversion': {'parts': {'panel': {'mode': 'mirror', 'textureCorrection': False}}}})
+        app._preview_update_key = (id(app.context), before)
+        app._begin_preview_update(after)
+        assert viewer.renderer.textures.pending_meshes == {'panel'}
+        interim = replace(scene, texture_payload=copy.deepcopy(raw))
+        interim.texture_payload['texture_correction_meshes'] = ['other']
+        interim.retained_texture_materials = materials
+        app._show_texture_transition(interim)
+        assert viewer.renderer.textures.pending_meshes == {'panel'}
+        assert viewer.renderer.textures.pending_count == 3
+        assert sum(batch[4] for batch in viewer.renderer.textures.batches) == 3
+        assert {key for key in viewer.renderer.textures.resident} == {source, corrected}
+        image = np.asarray(viewer.renderer.render(200, 200, target=(0, 0, 1), yaw=0, pitch=0,
+                                                  distance=2, show_textures=True)).astype(int)
+        assert np.ptp(image[125, 125, :3]) <= 1
+        assert image[75, 75, 1] > image[75, 75, 0] + 150
+        assert viewer._texture_pending
+        interim.prepared_texture_result = {'render_materials': materials}
+        app._show_texture_transition(interim, partial=True)
+        assert viewer.renderer.textures.pending_count == 0
+        assert sum(batch[4] for batch in viewer.renderer.textures.batches) == 6
+        assert not viewer._texture_pending
+        # 2026-11-15: A second edit keeps the first hidden if its final pixels
+        # have completed on the CPU but are still arriving on the GPU.
+        viewer.set_texture_correction_pending({'panel'})
+        viewer._texture_uploading = True
+        app._preview_pending_meshes = frozenset()
+        last = json.dumps({'conversion': {'parts': {
+            'panel': {'mode': 'mirror', 'textureCorrection': False}, 'other': {'mode': 'skip'}}}})
+        app._begin_preview_update(last)
+        assert viewer.renderer.textures.pending_meshes == {'panel', 'other'}
+        viewer._texture_uploading = False
+    finally:
+        viewer.destroy()

@@ -1,9 +1,16 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import sys
 from pathlib import Path
 
 
 ROOT = Path(SPECPATH).parent
+sys.path.insert(0, str(ROOT))
+from beamxp.plates.bundled_fonts import bundled_font_datas
+
+font_datas = bundled_font_datas()
+if not font_datas:
+    print("beamxp/plates/fonts/UKNumberPlate.ttf is absent. This build will use system and user-supplied fonts.")
 
 a = Analysis(
     [str(ROOT / "beamxp" / "hand_drive_tool.py")],
@@ -12,13 +19,16 @@ a = Analysis(
     datas=[
         # 2026-10-31: Native-load plate assets are copied into generated mods at export time.
         (str(ROOT / "beamxp" / "plates" / "runtime"), "beamxp/plates/runtime"),
+        (str(ROOT / "beamxp" / "runtime"), "beamxp/runtime"),
         (str(ROOT / "beamxp" / "blender_preview_backend.py"), "."),
         (str(ROOT / "assets" / "BeamXP_icon.ico"), "assets"),
         # Composited onto generated config previews; xp_sticker_path() looks
         # for it in sys._MEIPASS in frozen builds.
         (str(ROOT / "assets" / "xp_sticker.png"), "assets"),
         (str(ROOT / "assets" / "beamxp_imported_by_sticker.png"), "assets"),
-    ],
+        (str(ROOT / "assets" / "beamxp_imported_by_sticker.svg"), "assets"),
+        (str(ROOT / "THIRD_PARTY_NOTICES.txt"), "."),
+    ] + font_datas,
     hiddenimports=[
         # Texture Fix is reached through a function-level import wrapped in a
         # try/except (build_pipeline.texture_correction_report), and
@@ -28,6 +38,11 @@ a = Analysis(
         # them so that cannot happen quietly.
         "mesh_segmentation_transform.mirror_texture_for_rhd",
         "mesh_segmentation_transform.beamxp_transform_sym_mesh_POC",
+        "mesh_segmentation_transform.racing_texture_export",
+        "mesh_segmentation_transform.racing_texture_recipes",
+        "beamxp.core.racing_texture_sources",
+        # 2026-11-13: Optional FP32 clearance compute, loaded lazily by a sweep.
+        "mesh_segmentation_transform.gpu_clearance",
         "ispc_texcomp",
         # 2026-09-07: optional integer compute backend used by glyph_lab.
         "glyph_lab.mask_compute",

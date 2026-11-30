@@ -1,5 +1,6 @@
 """2026-11-08: Tk yields while process owners release handles before exit."""
 
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -62,3 +63,29 @@ def test_idle_close_destroys_without_delayed_poll_and_cancels_old_ui_callbacks()
     assert [call.args[0] for call in app.after_cancel.call_args_list] == ["after#1", "after#2"]
     app.destroy.assert_called_once_with()
     assert not app.callbacks
+
+
+def test_close_waits_for_vehicle_load_to_release_its_processes():
+    app = App()
+    app.prepared = True
+    app.uploading = False
+    loading = True
+    app._vehicle_load_threads = [SimpleNamespace(is_alive=lambda: loading)]
+    app._on_close()
+    app.destroy.assert_not_called()
+    loading = False
+    app.tick()
+    app.destroy.assert_called_once_with()
+
+
+def test_close_yields_until_focused_preview_process_has_released_handles():
+    app = App()
+    app.prepared, app.uploading = True, False
+    worker = app._focused_preview_process = SimpleNamespace(close=Mock(), closed=Event())
+    app._on_close()
+    worker.close.assert_called_once_with()
+    assert app._focused_preview_process is None
+    app.destroy.assert_not_called()
+    worker.closed.set()
+    app.tick()
+    app.destroy.assert_called_once_with()

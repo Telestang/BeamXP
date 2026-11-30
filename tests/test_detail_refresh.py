@@ -23,7 +23,6 @@ class DetailApp(PartsWorkflowMixin, PartEditingMixin):
         self._swap_source_label = lambda *_args: ""
         self._texture_correction_display = lambda *_args: "N"
         self._table_position = Mock(return_value=((.3, 1., 2.), False))
-        self._refresh_derived_output_summary = Mock()
         self._schedule_mesh_scene = Mock()
         self._refresh_viewer = Mock()
 
@@ -38,7 +37,6 @@ def test_display_only_refresh_uses_current_placement_and_mode_without_scheduling
     app._refresh_detail()
     current = app.detail_var.set.call_args.args[0]
     assert "Selector switch: Skip" in current and "x -0.300000" in current
-    assert app._refresh_derived_output_summary.call_count == 2
     app._schedule_mesh_scene.assert_not_called()
 
 

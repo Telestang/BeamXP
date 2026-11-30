@@ -199,12 +199,33 @@ def scene_surroundings(loaded, part, references):
     lookup = {name: p for p in loaded.parts for name in (p.key, p.node_id, p.node_name)}
     source, target, seen = [], [], set()
     for *_, entries in references:
-        for mesh, kind, flat, scale, delta in entries:
-            identity = (mesh, kind, tuple(flat), scale, delta)
+        for entry in entries:
+            mesh, kind, flat = entry[:3]
+            identity = tuple(tuple(v) if isinstance(v, list) else v for v in entry)
             other = lookup.get(mesh)
             if identity in seen or other is None or other.key == part.key:
                 continue
             seen.add(identity)
+            if len(entry) == 6:
+                target_mesh, target_kind, target_flat = entry[3:]
+                posed = _posed_triangles(g, loaded, other, kind, flat)
+                replacement = lookup.get(target_mesh)
+                if replacement is None:
+                    # 2026-11-12: A twin outside this DAE is unavailable to the
+                    # sweep. Retain the nearby-unknown rejection, never grant
+                    # clearance by silently omitting the missing replacement.
+                    if _near_reference(posed, references):
+                        return None, None
+                    continue
+                converted = _posed_triangles(g, loaded, replacement, target_kind, target_flat)
+                if not len(converted) and _near_reference(posed, references):
+                    return None, None
+                source.append(posed)
+                # 2026-11-12: The sweep measures in the reflected target frame.
+                converted[:, :, 0] *= -1
+                target.append(converted[:, [0, 2, 1]])
+                continue
+            scale, delta = entry[3:]
             triangles = g._world_triangles(loaded, other)
             if not len(triangles):
                 continue
@@ -225,9 +246,7 @@ def scene_surroundings(loaded, part, references):
             if kind.startswith("unsupported_"):
                 # 2026-11-02: An unknown nearby replacement cannot be treated
                 # as a guessed mirror when granting clearance to the column.
-                low, high = posed.min(axis=(0, 1)), posed.max(axis=(0, 1))
-                if any(np.linalg.norm(np.maximum(low - centre, np.maximum(np.asarray(centre) - high, 0)))
-                       < 1.5 * radius for centre, _, radius, _ in references):
+                if _near_reference(posed, references):
                     return None, None
                 continue
             source.append(posed)
@@ -240,3 +259,28 @@ def scene_surroundings(loaded, part, references):
             target.append(converted)
     empty = np.empty((0, 3, 3), float)
     return (np.concatenate(source) if source else empty, np.concatenate(target) if target else empty)
+
+
+def _near_reference(triangles, references):
+    if not len(triangles):
+        return False
+    low, high = triangles.min(axis=(0, 1)), triangles.max(axis=(0, 1))
+    return any(np.linalg.norm(np.maximum(low - centre, np.maximum(np.asarray(centre) - high, 0)))
+               < 1.5 * radius for centre, _, radius, _ in references)
+
+
+def _posed_triangles(geometry, loaded, part, kind, flat):
+    """2026-11-12: Apply the renderer's local-geometry rebase to an engine pose."""
+    triangles = geometry._world_triangles(loaded, part)
+    own = np.asarray(part.matrix, float).copy()
+    own[:3, 3] *= loaded.unit_scale
+    rebase = np.eye(4)
+    if kind == "prop":
+        local = np.diag([*np.linalg.norm(own[:3, :3], axis=0), 1.])
+        local[:3, 3] = own[:3, 3]
+        rebase = local @ np.linalg.inv(own)
+    elif kind == "flex_local":
+        rebase[:3, 3] = -own[:3, 3]
+    matrix = np.asarray(flat).reshape(4, 4) @ rebase
+    posed = triangles @ matrix[:3, :3].T + matrix[:3, 3]
+    return posed[:, [0, 2, 1]] if np.linalg.det(matrix[:3, :3]) < 0 else posed

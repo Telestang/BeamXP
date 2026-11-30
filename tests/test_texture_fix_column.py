@@ -51,7 +51,6 @@ class Harness(PartEditingMixin):
     def _refresh_part_texture_correction_cells(self, _ids) -> None:
         self.refreshed += 1
 
-    def _refresh_derived_output_summary(self) -> None: ...
     def _update_detail(self) -> None: ...
     def _part_display_name(self, object_id: str) -> str:
         return object_id

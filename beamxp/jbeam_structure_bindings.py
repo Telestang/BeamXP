@@ -8,6 +8,11 @@ import math
 from collections import Counter, defaultdict
 
 from beamxp.jbeam_structure_motion import option_replacements
+from beamxp.jbeam_structure_tolerance import (
+    node_tolerance,
+    support_measurement,
+    support_severity,
+)
 
 # 2026-10-25: A mirror image this close is the same node, give or take float
 # noise in the authored coordinates. The user's symmetry tolerance can widen
@@ -23,6 +28,36 @@ def groups_for(nodes):
     return groups
 
 
+def generated_node_groups(core, rows):
+    # 2026-11-29: loader.lua creates wheel, rope and camera nodes before
+    # links.lua/resolveGroupLinks takes the union. Their positions are absent
+    # from the authored graph, even when a named node shares their group.
+    wheels = {"wheels", "monoHubWheels", "hubWheelsTSV", "hubWheelsTSI", "hubWheels", "pressureWheels"}
+    result = set()
+    for row in rows:
+        if row.section in wheels:
+            fields = ("group", "hubGroup", "hubcapGroup")
+        elif row.section in {"ropes", "camerasInternal"}:
+            fields = ("group",)
+        else:
+            continue
+        for field in fields:
+            value = row.effective.get(field)
+            names = core.jbeam_group_names(value)
+            if (isinstance(value, dict) and value) or any("$" in name for name in names):
+                result.add(None)
+            result.update(names)
+    return result
+
+
+def bound_members(labels, groups, generated):
+    if not labels or any(label in generated or "$" in label for label in labels):
+        return set()
+    if None in generated and any(label not in groups for label in labels):
+        return set()
+    return {name for label in labels for name in groups.get(label, ())}
+
+
 def _signature(node):
     # 2026-10-25: The declaring part is not compared. A handed twin is always
     # another part (Percheron door_L/door_R), so keying on it refused every
@@ -31,16 +66,20 @@ def _signature(node):
                  ("nodeWeight", "nodeMaterial", "collision", "selfCollision", "fixed"))
 
 
-def _node_counterparts(nodes, members, transform, tolerance, diagnostics=None):
-    tolerance = max(tolerance, EXACT_MIRROR_TOLERANCE)
+def _node_counterparts(nodes, members, transform, tolerance, diagnostics=None, *, signatures=None, candidates=None):
+    tolerance = max(node_tolerance(tolerance, nodes, members), EXACT_MIRROR_TOLERANCE)
+    if signatures is None:
+        signatures = {name: _signature(node) for name, node in nodes.items()}
+    if candidates is None:
+        candidates = nodes
     mapping = {}
     found = {}
     for name in sorted(members):
         point = nodes[name].position
         expected = (transform[0] * point[0] + transform[1], point[1], point[2])
-        matches = [(math.dist(node.position, expected), other) for other, node in nodes.items()
-                   if _signature(node) == _signature(nodes[name])
-                   and math.dist(node.position, expected) < tolerance]
+        matches = [(distance, other) for other in candidates
+                   if signatures[other] == signatures[name]
+                   and (distance := math.dist(nodes[other].position, expected)) < tolerance]
         compatible = bool(matches)
         if len(matches) > 1:
             # 2026-10-25: a wider tolerance may take in neighbours; only an
@@ -48,7 +87,7 @@ def _node_counterparts(nodes, members, transform, tolerance, diagnostics=None):
             matches = [match for match in matches if match[0] < EXACT_MIRROR_TOLERANCE]
         if len(matches) != 1:
             if diagnostics is not None:
-                geometric = [other for other, node in nodes.items() if math.dist(node.position, expected) < tolerance]
+                geometric = any(math.dist(nodes[other].position, expected) < tolerance for other in candidates)
                 diagnostics.update(failure="node-properties" if geometric and not compatible else "node-geometry",
                                    node=name)
             return None
@@ -60,13 +99,17 @@ def _node_counterparts(nodes, members, transform, tolerance, diagnostics=None):
 
 
 def equivalent_group(nodes, rows, groups, source, transform, tolerance=EXACT_MIRROR_TOLERANCE, deviations=None,
-                     diagnostics=None):
+                     diagnostics=None, *, signatures=None, target_groups=None, candidates=None, correspondence=None,
+                     swap_parts=()):
     """Match the complete bound set and its internal passive constraints."""
-    matched = _node_counterparts(nodes, groups[source], transform, tolerance, diagnostics)
+    matched = _node_counterparts(nodes, groups[source], transform, tolerance, diagnostics,
+                                 signatures=signatures, candidates=candidates)
     if matched is None:
         return None
     mapping, found = matched
-    matches = [group for group, names in groups.items() if names == set(mapping.values())]
+    destination = set(mapping.values())
+    matches = [group for group in (groups if target_groups is None else target_groups)
+               if groups[group] == destination]
     if source in matches:
         # 2026-10-25: Rebinding to exactly the same nodes changes neither
         # physics nor visual support; asymmetric internal beam tuning stays
@@ -78,8 +121,107 @@ def equivalent_group(nodes, rows, groups, source, transform, tolerance=EXACT_MIR
         return None
     if deviations is not None:
         deviations.update({name: error for name, error in found.items() if error >= EXACT_MIRROR_TOLERANCE})
-    if target == source:
-        return source
+    if target != source and not _matching_constraints(rows, groups[source], groups[target], mapping, diagnostics,
+                                                       nodes=nodes, swap_parts=swap_parts):
+        return None
+    if correspondence is not None:
+        correspondence.update(mapping)
+    return target
+
+
+def _rigid_beam_framework(points, edges):
+    """2026-11-29: Independent rest-length constraints leave only six rigid-body motions."""
+    import numpy as np
+
+    count = len(points)
+    rank = 3 * count - 6
+    if len(edges) < rank:
+        return False
+    i, j = np.asarray(edges).T
+    directions = points[i] - points[j]
+    lengths = np.linalg.norm(directions, axis=1)
+    if np.any(lengths <= 1e-9):
+        return False
+    matrix = np.zeros((len(edges), count, 3))
+    matrix[np.arange(len(edges)), i] = directions / lengths[:, None]
+    matrix[np.arange(len(edges)), j] = -directions / lengths[:, None]
+    return np.linalg.matrix_rank(matrix.reshape(len(edges), -1), tol=1e-7) == rank
+
+
+def _normal_spring(options):
+    spring = options.get("beamSpring")
+    return options.get("beamType") in (None, "|NORMAL") and type(spring) in (int, float) and spring > 0
+
+
+def _common_rigid_framework(common, nodes, mapping):
+    import numpy as np
+
+    targets = list(mapping.values())
+    indices = {n: i for i, n in enumerate(targets)}
+    edges = {tuple(indices[n] for n in refs) for section, refs, options in common
+             if section == "beams" and len(refs) == 2 and _normal_spring(json.loads(options))}
+    pairs = sorted(edges)
+    return all(_rigid_beam_framework(np.asarray([nodes[n].position for n in names]), pairs)
+               for names in (mapping, targets))
+
+
+def _passive_external_brace(key, row, nodes):
+    options = json.loads(key[2])
+    passive_fields = {"beamSpring", "beamDamp", "beamDeform", "beamStrength", "beamType", "beamPrecompression",
+                      "beamLongBound", "beamShortBound", "deformLimit", "deformLimitExpansion", "coreSlot"}
+    return (len(row.refs) == 2 and row.refs[0] != row.refs[1] and all(nodes[n].part == row.part for n in row.refs)
+            and _normal_spring(options) and math.isfinite(options["beamSpring"]) and options["beamPrecompression"] == 1
+            and not row.effective.get("breakGroup") and not row.effective.get("deformGroup")
+            and options.keys() <= passive_fields)
+
+
+def _retained_braces(before, after, nodes, mapping, swap_parts, beam_rows):
+    """2026-11-29: Verify extra passive bracing on a cage borrowed by a swapped flexbody."""
+    # 2026-11-29: Retain strict equivalence for large cages to bound the dense rank check in preview.
+    if not 4 <= len(mapping) <= 64 or not (before < after or after < before):
+        return ()
+    if any(nodes[n].part in swap_parts for n in (*mapping, *mapping.values())):
+        return ()
+    common = before & after
+    extras = (before - after) or (after - before)
+    common_beams = {refs for section, refs, _ in common if section == "beams"}
+    extra_edges = {refs for section, refs, _ in extras if section == "beams"}
+    if len(extra_edges) != extras.total() or extra_edges & common_beams:
+        return ()
+    if not all(_passive_external_brace(key, beam_rows[key], nodes) for key in extras):
+        return ()
+    return sorted(extra_edges) if _common_rigid_framework(common, nodes, mapping) else ()
+
+
+def _retained_springs(before, after, nodes, mapping, swap_parts, beam_rows):
+    """Verify different stock stiffnesses on redundant braces outside both swapped parts."""
+    if not 4 <= len(mapping) <= 64 or before.total() != after.total():
+        return ()
+    common = before & after
+    common_edges = {refs for section, refs, _ in common if section == "beams"}
+
+    def changed_braces(difference):
+        braces = {}
+        for key, count in difference.items():
+            section, refs, options = key
+            if section != "beams" or count != 1 or refs in braces or refs in common_edges:
+                return None
+            row = beam_rows[key]
+            if row.part in swap_parts or not _passive_external_brace(key, row, nodes):
+                return None
+            properties = json.loads(options)
+            del properties["beamSpring"]
+            braces[refs] = properties
+        return braces
+
+    old = changed_braces(before - common)
+    if not old or old != changed_braces(after - common):
+        return ()
+    return sorted(old) if _common_rigid_framework(common, nodes, mapping) else ()
+
+
+def _matching_constraints(rows, source, target, mapping, diagnostics, *, nodes=None, swap_parts=()):
+    beam_rows = {}
 
     def constraints(names, remap):
         result = Counter()
@@ -107,22 +249,42 @@ def equivalent_group(nodes, rows, groups, source, transform, tolerance=EXACT_MIR
                 # checkNum(beam.beamPrecompression, 1). Explicit unity and
                 # an absent value are equivalent; other force-law fields stay.
                 options.setdefault("beamPrecompression", 1)
-            result[(row.section, refs, json.dumps(options, sort_keys=True))] += 1
+                if swap_parts:
+                    # 2026-11-29: stage2.lua/addBeamByData sets this damage-event
+                    # threshold separately from the beam force law. Swap Mesh
+                    # keeps the fitted beams and their authored damage response.
+                    options.pop("deformationTriggerRatio", None)
+            key = row.section, refs, json.dumps(options, sort_keys=True)
+            result[key] += 1
+            if swap_parts and row.section == "beams":
+                beam_rows[key] = row
         return result
 
-    before = constraints(groups[source], mapping)
-    after = constraints(groups[target], {})
-    if before and after and before != after and diagnostics is not None:
+    before = constraints(source, mapping)
+    after = constraints(target, {})
+    if not before or not after:
+        return False
+    if before == after:
+        return True
+    if swap_parts and (braces := _retained_braces(before, after, nodes, mapping, swap_parts, beam_rows)):
+        if diagnostics is not None:
+            diagnostics.setdefault('retainedBraces', set()).update(braces)
+        return True
+    if swap_parts and (springs := _retained_springs(before, after, nodes, mapping, swap_parts, beam_rows)):
+        if diagnostics is not None:
+            diagnostics.setdefault("retainedSprings", set()).update(springs)
+        return True
+    if diagnostics is not None:
         old = {(section, refs): json.loads(options) for section, refs, options in before}
         new = {(section, refs): json.loads(options) for section, refs, options in after}
         fields = sorted({key for record in old.keys() & new.keys()
                          for key in old[record].keys() | new[record].keys()
                          if old[record].get(key) != new[record].get(key)})
         diagnostics.update(failure="constraint-properties" if fields else "constraint-topology", fields=fields)
-    return target if before and before == after else None
+    return False
 
 
-def swapped_support(core, nodes, rows, groups, row, twin, tolerance=EXACT_MIRROR_TOLERANCE):
+def swapped_support(core, nodes, rows, groups, row, twin, tolerance=EXACT_MIRROR_TOLERANCE, *, signatures=None):
     """Whether a Swap Mesh row's own groups support its twin's reflected art.
 
     2026-10-25: generation.py renames a swapped flexbody to ``<twin>_xp_rhd``
@@ -140,26 +302,45 @@ def swapped_support(core, nodes, rows, groups, row, twin, tolerance=EXACT_MIRROR
                 "reason": "Swap Mesh twin is not bound in this trim."}
     misses = []
     failures = []
+    # 2026-11-26: meshs.lua/processFlexbodies uses this fitted row's [group].
+    # Nearby nodes outside that binding cannot support the swapped art.
+    candidates = set().union(*(groups[group] for group in names))
     for other in twin_rows:
         twin_groups = list(core.jbeam_group_names(other.effective.get("[group]:")))
         if not twin_groups or any(group not in groups for group in twin_groups):
             continue
         deviations = {}
         diagnostic = {}
-        reflected = [equivalent_group(nodes, rows, groups, group, (-1.0, 0.0), tolerance, deviations, diagnostic)
+        swap_parts = (row.part, other.part)
+        correspondence = {} if len(twin_groups) > 1 else None
+        reflected = [equivalent_group(nodes, rows, groups, group, (-1.0, 0.0), tolerance, deviations, diagnostic,
+                                     signatures=signatures, target_groups=names, candidates=candidates,
+                                     correspondence=correspondence, swap_parts=swap_parts)
                      for group in twin_groups]
-        if diagnostic:
-            failures.append(diagnostic)
-        if sorted(map(str, reflected)) == sorted(names):
+        twin_nodes = set().union(*(groups[group] for group in twin_groups))
+        complete = None not in reflected and sorted(reflected) == sorted(names) and len(twin_nodes) == len(candidates)
+        if complete and correspondence is not None and twin_nodes != candidates:
+            # 2026-11-26: Individually equivalent groups can still have
+            # different beams or actuators connecting one group to another.
+            complete = _matching_constraints(rows, twin_nodes, candidates, correspondence, diagnostic,
+                                             nodes=nodes, swap_parts=swap_parts)
+        if complete:
             decision = {"meshes": [row.effective.get("mesh")], "status": "existing",
                         "reason": "Verified the twin's physical groups mirror this row's own.",
                         "sourceGroups": twin_groups, "targetGroups": names}
             if deviations:
                 decision["mirrorDeviations"] = {name: round(error, 6) for name, error in sorted(deviations.items())}
+            if diagnostic.get('retainedBraces'):
+                decision["reason"] = "Verified existing node support on both sides. Each cage retains its stock bracing."
+                decision["retainedBraceCount"] = len(diagnostic['retainedBraces'])
+            if diagnostic.get("retainedSprings"):
+                decision["reason"] = "Verified matching mounts and rigid support. Each side retains its stock brace stiffness."
+                decision["retainedSpringCount"] = len(diagnostic["retainedSprings"])
             return decision
+        if "failure" in diagnostic:
+            failures.append({k: v for k, v in diagnostic.items() if k not in {"retainedBraces", "retainedSprings"}})
         if len(twin_groups) == len(names):
-            misses.append(mirror_miss(nodes, set().union(*(groups[group] for group in twin_groups)),
-                                      set().union(*(groups[group] for group in names))))
+            misses.append(mirror_miss(nodes, twin_nodes, candidates))
     decision = {"meshes": [row.effective.get("mesh")], "status": "visual-only",
                 "reason": "Swap Mesh twin's physical groups are not a mirror image of this row's own."}
     property_failure = next((item for item in failures if item["failure"] == "constraint-properties"), None)
@@ -170,6 +351,12 @@ def swapped_support(core, nodes, rows, groups, row, twin, tolerance=EXACT_MIRROR
         decision.update(reason="Swap Mesh support has different physical node properties.", equivalenceFailure=failures[0])
     if misses and math.isfinite(min(misses)):
         decision["mirrorMiss"] = round(min(misses), 6)
+        if (len(twin_rows) == 1 and len(twin_groups) == len(names) == 1 and failures
+                and failures[0]["failure"] == "node-geometry"):
+            allowed = max(node_tolerance(tolerance, nodes, twin_nodes), EXACT_MIRROR_TOLERANCE)
+            if misses[0] > allowed:
+                decision["reason"] = (f"Reflected support nodes fall outside the fitted group's "
+                                      f"{allowed * 1000:g} mm tolerance.")
     return decision
 
 
@@ -191,6 +378,9 @@ def mirror_miss(nodes, source, target):
 def existing_bindings(core, nodes, rows, transform_for, excluded_parts, tolerance=EXACT_MIRROR_TOLERANCE,
                       swap_sources=None):
     groups = groups_for(nodes)
+    # 2026-11-15: Source node properties stay fixed for this planning pass.
+    # Reuse their exact signatures across all group/counterpart searches.
+    signatures = {name: _signature(node) for name, node in nodes.items()}
     edits, decisions, handled = {}, [], set()
     memberships = defaultdict(set)
     for row in rows:
@@ -198,7 +388,8 @@ def existing_bindings(core, nodes, rows, transform_for, excluded_parts, toleranc
             continue
         mesh = row.effective.get("mesh")
         if mesh in (swap_sources or {}):
-            decision = swapped_support(core, nodes, rows, groups, row, swap_sources[mesh], tolerance)
+            decision = swapped_support(core, nodes, rows, groups, row, swap_sources[mesh], tolerance,
+                                       signatures=signatures)
             if decision is not None:
                 decisions.append(decision)
                 handled.add(row.key)
@@ -213,13 +404,14 @@ def existing_bindings(core, nodes, rows, transform_for, excluded_parts, toleranc
         if any(nodes[name].part in excluded_parts for name in bound):
             continue
         deviations = {}
-        replacements = [equivalent_group(nodes, rows, groups, group, transform, tolerance, deviations) for group in names]
+        replacements = [equivalent_group(nodes, rows, groups, group, transform, tolerance, deviations,
+                                         signatures=signatures) for group in names]
         proposed = {name: set(values) for name, values in memberships.items()}
         virtual = {}
         for index, source in enumerate(names):
             if replacements[index] is not None:
                 continue
-            match = _node_counterparts(nodes, groups[source], transform, tolerance)
+            match = _node_counterparts(nodes, groups[source], transform, tolerance, signatures=signatures)
             if match is None:
                 continue
             destination = set(match[0].values())
@@ -234,7 +426,7 @@ def existing_bindings(core, nodes, rows, transform_for, excluded_parts, toleranc
             if target in groups and groups[target] != destination:
                 continue
             if equivalent_group(nodes, rows, {**groups, target: destination}, source, transform,
-                                tolerance, deviations) != target:
+                                tolerance, deviations, signatures=signatures) != target:
                 continue
             virtual[target] = destination
             replacements[index] = target
@@ -306,8 +498,21 @@ def _distances(points, nodes_xyz):
     return np.sqrt(np.maximum(squared, 0.0))
 
 
+def _prop_frames_by_part(rows):
+    from beamxp.jbeam_structure_visuals import _frame_ids
+
+    frames = defaultdict(set)
+    for row in rows:
+        if row.section == "props":
+            try:
+                frames[row.part].add(frozenset(_frame_ids(row.effective)))
+            except ValueError:
+                continue
+    return frames
+
+
 def vertex_support_bindings(core, nodes, rows, after, transform_for, meshes, riders, excluded_parts, row_cloud,
-                            tolerance=EXACT_MIRROR_TOLERANCE, row_correspondence=None):
+                            tolerance=EXACT_MIRROR_TOLERANCE, row_correspondence=None, *, generated_groups=None):
     """Verify, or rebind, the visual support of meshes no physical plan moved.
 
     2026-10-25: meshs.lua/processFlexbodies skins a flexbody to its declared
@@ -323,7 +528,9 @@ def vertex_support_bindings(core, nodes, rows, after, transform_for, meshes, rid
     that fits it best: the column, where Move and mirror coincide, or the
     console, moved by the same Move. A replacement may reach no further than
     ``SUPPORT_REACH_ALLOWANCE`` times the current support, and the current
-    groups stay unless another fits better.
+    groups stay unless another fits better. 2026-11-10: A replacement also
+    retains complete prop frames authored on this part's original binding;
+    geometric proximity cannot separate a panel from its attached props.
 
     ``row_cloud(row)`` gives that row's own vertex placement, so a mesh on two
     axles is measured on both. Every row of a mesh must pass. Returns
@@ -333,6 +540,8 @@ def vertex_support_bindings(core, nodes, rows, after, transform_for, meshes, rid
     from scipy.spatial import cKDTree
 
     groups = groups_for(nodes)
+    generated = generated_node_groups(core, rows) if generated_groups is None else generated_groups
+    prop_frames = _prop_frames_by_part(rows)
     names = sorted(nodes)
     position = {name: index for index, name in enumerate(names)}
     before_points = np.array([nodes[name].position for name in names], dtype=float)
@@ -343,7 +552,6 @@ def vertex_support_bindings(core, nodes, rows, after, transform_for, meshes, rid
     for row in rows:
         if row.section == "flexbodies" and row.effective.get("mesh") in meshes:
             flexbodies[row.effective["mesh"]].append(row)
-    allowed = max(tolerance, SUPPORT_EXACT)
     edits, decisions = {}, []
     for mesh, mesh_rows in sorted(flexbodies.items()):
         transform = transform_for(mesh)
@@ -352,10 +560,17 @@ def vertex_support_bindings(core, nodes, rows, after, transform_for, meshes, rid
         outcomes = []
         for row in mesh_rows:
             current = list(core.jbeam_group_names(row.effective.get("[group]:")))
+            bound = bound_members(current, groups, generated)
             cloud = row_cloud(row)
-            if (not current or any(group not in groups for group in current) or "[group]:" not in row.header
+            if (not bound or "[group]:" not in row.header
                     or cloud is None or len(cloud) == 0):
                 break
+            partial = any(group not in groups for group in current)
+            if partial:
+                points = before_points[[position[n] for n in sorted(bound)]]
+                if (any(nodes[n].part in excluded_parts for n in bound)
+                        or len(points) < 3 or np.linalg.matrix_rank(points - points[0]) < 2):
+                    break
             source = np.asarray(cloud, dtype=float)[:, :3]
             moved = source.copy()
             moved[:, 0] = transform[0] * moved[:, 0] + transform[1]
@@ -373,11 +588,21 @@ def vertex_support_bindings(core, nodes, rows, after, transform_for, meshes, rid
                     change = min(change, alternative)
                 return change, float(near.mean())
 
-            kept_change, kept_reach = support(sorted({position[name] for group in current for name in groups[group]}))
+            allowed = max(node_tolerance(tolerance, nodes, bound), SUPPORT_EXACT)
+            kept_change, kept_reach = support(sorted(position[name] for name in bound))
+            attached_frames = [frame for frame in prop_frames[row.part] if frame <= bound]
             best = None
-            if mesh in riders:
+            if mesh in riders and not partial:
                 for group, index in columns.items():
-                    if group in current:
+                    if group in current or group in generated:
+                        continue
+                    # 2026-11-10: meshs.lua/processFlexbodies binds the panel
+                    # to [group], while processProps/setRefNodes binds its
+                    # props to their own triads. Keep an authored shared frame
+                    # together: Percheron's gauges must not follow the column
+                    # while their needles still follow the dashboard. This
+                    # fallback does not remap or compensate prop references.
+                    if any(not frame <= groups[group] for frame in attached_frames):
                         continue
                     change, reach = support(index)
                     if reach > SUPPORT_REACH_ALLOWANCE * kept_reach or change > allowed:
@@ -393,9 +618,12 @@ def vertex_support_bindings(core, nodes, rows, after, transform_for, meshes, rid
                 outcomes.append((row, current, [best[2]], best[0], best[1]))
             else:
                 break
+            measurement = {"vertices": len(source), "maxDistanceChange": outcomes[-1][3],
+                           **support_measurement(tolerance, nodes, bound, outcomes[-1][3])}
+            outcomes[-1] += (measurement,)
         else:
             rebound = False
-            for row, current, target, _, _ in outcomes:
+            for row, current, target, _, _, _ in outcomes:
                 if target != current:
                     edits[row.key] = {row.header.index("[group]:"): target}
                     rebound = True
@@ -408,6 +636,8 @@ def vertex_support_bindings(core, nodes, rows, after, transform_for, meshes, rid
                         "supportReach": round(max(outcome[4] for outcome in outcomes), 6)}
             if change > SUPPORT_EXACT:
                 decision["supportChange"] = round(change, 6)
+            if "tolerancePercent" in outcomes[0][5]:
+                decision["meshSupport"] = {mesh: max((o[5] for o in outcomes), key=support_severity)}
             decisions.append(decision)
     return edits, decisions
 

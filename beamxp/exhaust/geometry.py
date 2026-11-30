@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import tempfile
 import zipfile
 from pathlib import Path
 
@@ -11,11 +10,15 @@ import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
 
+from beamxp.core.artifact_lock import preparation_lock
+from beamxp.core.temporary_work import temporary_directory
+
 from .mesh_io import load, write_dae
 from .splice import combine, intersection_pairs, validation
 from .sweep import FaceGraph, authored_loops, select_splice
 
-VERSION = 1
+# 2026-11-09: Version 1 DAEs omit material effects and crash the native importer.
+VERSION = 2
 
 
 def endpoint_seeds(mesh):
@@ -69,41 +72,44 @@ def prepare_geometry(context, mesh_id, flow_start, flow_finish, check=lambda: No
                     list(flow_start), list(flow_finish)]
         key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         folder = context.project_dir/'exhaust_cache'/key
-        manifest = folder/'report.json'
-        if manifest.exists() and (folder/'splice.dae').exists() and (folder/'mapping.npz').exists():
-            check()
-            return folder, json.loads(manifest.read_text())
-        folder.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='prepare-', dir=folder) as temporary:
-            work = Path(temporary)
-            source = work/'source.dae'
-            source.write_bytes(z.read(obj.dae_path))
-            original = load(source, obj.id)
-            inlet_seed, outlet_seed = oriented_seeds(original, np.array(flow_start), np.array(flow_finish))
-            inlet, outlet, bridge, centers, selection = select_splice(
-                original, inlet_seed, outlet_seed*np.array([-1, 1, 1]), progress=lambda *a, **kw: None, check=check)
-            result = combine(inlet, outlet, bridge)
-            before, after = validation(original), validation(result)
-            for field in ('boundary_edges', 'nonmanifold_edges', 'components'):
-                if after[field] != before[field]:
-                    raise ValueError(f'Exhaust splice changes {field}')
-            if after['degenerate_faces'] or after['inconsistent_winding_edges'] or not after['finite_attributes']:
-                raise ValueError('Invalid exhaust splice topology')
-            if intersection_pairs(bridge, bridge, same=True) or intersection_pairs(bridge, combine(inlet, outlet)):
-                raise ValueError('Exhaust splice intersects retained geometry')
-            if not selection['retained_attributes_bitwise_unchanged']:
-                raise ValueError('Exhaust splice changed retained source faces')
-            path = source_path(original, inlet_seed, outlet_seed, check)
-            name = f'{mesh_id}_xp_exhaust_{key[:16]}'
-            write_dae(work/'splice.dae', result, name)
-            np.savez_compressed(work/'mapping.npz', source_path=path, bridge=centers,
-                                inlet=np.array(selection['inlet_loop']).mean(0),
-                                outlet=np.array(selection['outlet_loop']).mean(0)*[-1, 1, 1])
-            report = {'version': VERSION, 'key': key, 'mesh': mesh_id, 'node': name, 'source_node': obj.id,
-                      'inlet_seed': inlet_seed.tolist(), 'outlet_seed': outlet_seed.tolist(),
-                      'source': before, 'result': after, 'selection': selection}
-            (work/'report.json').write_text(json.dumps(report, indent=2))
-            check()
-            for filename in ('splice.dae', 'mapping.npz', 'report.json'):
-                os.replace(work/filename, folder/filename)
-        return folder, report
+        # 2026-11-09: Trims share exhaust artifacts. Join the first writer
+        # before reading or publishing its complete set of files.
+        with preparation_lock(folder.parent, key, check):
+            manifest = folder/'report.json'
+            if manifest.exists() and (folder/'splice.dae').exists() and (folder/'mapping.npz').exists():
+                check()
+                return folder, json.loads(manifest.read_text())
+            folder.mkdir(parents=True, exist_ok=True)
+            with temporary_directory(dir=folder) as temporary:
+                work = Path(temporary)
+                source = work/'source.dae'
+                source.write_bytes(z.read(obj.dae_path))
+                original = load(source, obj.id)
+                inlet_seed, outlet_seed = oriented_seeds(original, np.array(flow_start), np.array(flow_finish))
+                inlet, outlet, bridge, centers, selection = select_splice(
+                    original, inlet_seed, outlet_seed*np.array([-1, 1, 1]), progress=lambda *a, **kw: None, check=check)
+                result = combine(inlet, outlet, bridge)
+                before, after = validation(original), validation(result)
+                for field in ('boundary_edges', 'nonmanifold_edges', 'components'):
+                    if after[field] != before[field]:
+                        raise ValueError(f'Exhaust splice changes {field}')
+                if after['degenerate_faces'] or after['inconsistent_winding_edges'] or not after['finite_attributes']:
+                    raise ValueError('Invalid exhaust splice topology')
+                if intersection_pairs(bridge, bridge, same=True) or intersection_pairs(bridge, combine(inlet, outlet)):
+                    raise ValueError('Exhaust splice intersects retained geometry')
+                if not selection['retained_attributes_bitwise_unchanged']:
+                    raise ValueError('Exhaust splice changed retained source faces')
+                path = source_path(original, inlet_seed, outlet_seed, check)
+                name = f'{mesh_id}_xp_exhaust_{key[:16]}'
+                write_dae(work/'splice.dae', result, name)
+                np.savez_compressed(work/'mapping.npz', source_path=path, bridge=centers,
+                                    inlet=np.array(selection['inlet_loop']).mean(0),
+                                    outlet=np.array(selection['outlet_loop']).mean(0)*[-1, 1, 1])
+                report = {'version': VERSION, 'key': key, 'mesh': mesh_id, 'node': name, 'source_node': obj.id,
+                          'inlet_seed': inlet_seed.tolist(), 'outlet_seed': outlet_seed.tolist(),
+                          'source': before, 'result': after, 'selection': selection}
+                (work/'report.json').write_text(json.dumps(report, indent=2))
+                check()
+                for filename in ('splice.dae', 'mapping.npz', 'report.json'):
+                    os.replace(work/filename, folder/filename)
+            return folder, report

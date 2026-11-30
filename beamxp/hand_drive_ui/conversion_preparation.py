@@ -3,7 +3,12 @@
 from threading import Lock
 from weakref import WeakSet
 
+from beamxp.build_progress import progress_detail, stage_label, work_counts
 from beamxp.conversion_preparation import ConversionPreparer, snapshot_key
+
+# 2026-11-09: Reserve a foreground slice for adopted JBeam preparation. Build
+# stages use the remainder, so their first event never stalls behind this bar.
+PREPARATION_PROGRESS_SHARE = 0.25
 
 
 class _PreparationLeases:
@@ -12,10 +17,12 @@ class _PreparationLeases:
     def __init__(self):
         self.lock = Lock()
         self.services = set()
+        self.futures = {}
 
     def adopt(self, service, future, queue, notification_key):
         with self.lock:
             self.services.add(service)
+            self.futures[future] = service
 
         def settled(completed):
             result, error = None, None
@@ -30,15 +37,23 @@ class _PreparationLeases:
             with self.lock:
                 close = service in self.services
                 self.services.discard(service)
+                self.futures.pop(future, None)
             if close:
                 service.close()
 
         future.add_done_callback(settled)
 
+    def cancel(self, future):
+        with self.lock:
+            service = self.futures.get(future)
+        if service is not None:
+            service.close()
+
     def close(self):
         with self.lock:
             services = tuple(self.services)
             self.services.clear()
+            self.futures.clear()
         for service in services:
             service.close()
 
@@ -68,11 +83,14 @@ class ConversionPreparationMixin:
             self.after_cancel(callback)
             self._conversion_preparation_after = None
 
-    def _cancel_conversion_preparation(self):
+    def _cancel_conversion_preparation(self, *, replacing=None):
         self._cancel_conversion_debounce()
         self._conversion_preparation_generation = getattr(self, "_conversion_preparation_generation", 0) + 1
         if getattr(self, "_conversion_preparer", None) is not None:
-            self._conversion_preparer.cancel()
+            if replacing is None:
+                self._conversion_preparer.cancel()
+            else:
+                self._conversion_preparer.cancel(replacing=replacing)
         self._conversion_preparation_key = None
         self._foreground_preparation_key = None
         self._conversion_preparation_result = None
@@ -93,13 +111,15 @@ class ConversionPreparationMixin:
         return all(service.closed for service in tuple(getattr(self, "_conversion_preparation_services", ())))
 
     def _schedule_conversion_preparation(self):
+        if save := getattr(self, "_schedule_config_autosave", None):
+            save()
         if (self.context is None or self.worker_running
                 or not self.variant_detection_complete):
             return
         key = snapshot_key(self.context, self.conversion)
         if key == getattr(self, "_conversion_preparation_key", None):
             return
-        self._cancel_conversion_preparation()
+        self._cancel_conversion_preparation(replacing=(self.context, self.conversion))
         self._conversion_preparation_key = key
         # 2026-11-07: Table and scene edits remain immediate; expensive shared
         # preparation starts only after the user's latest edits have settled.
@@ -157,13 +177,28 @@ class ConversionPreparationMixin:
             return
         if result is not None and "progress" in result:
             if key == getattr(self, "_foreground_preparation_key", None):
-                self.status_var.set(result["progress"])
+                job = getattr(self, "_foreground_job", None)
+                if job is not None and (not job.current(self) or job.cancelled.is_set()):
+                    return
+                building = job is not None and job.cancellable
+                progress = result["progress"]
+                message = progress
+                if isinstance(progress, dict):
+                    message = (progress_detail(progress, *work_counts(progress)) if building
+                               else progress.get("message", "Preparing corrections..."))
+                    if "preparation_fraction" in progress:
+                        self._advance_progress(PREPARATION_PROGRESS_SHARE * progress["preparation_fraction"])
+                    elif progress.get("phase") == "prepare_jbeam" and progress.get("total"):
+                        self._advance_progress(PREPARATION_PROGRESS_SHARE * progress["current"] / progress["total"])
+                self.status_var.set(stage_label(1, message) if building else message)
             return
         if generation == getattr(self, "_conversion_preparation_completed_generation", None):
             return
         # 2026-11-07: A very fast service may publish just before its adoption
         # callback is attached. Consume the service/callback result only once.
         self._conversion_preparation_completed_generation = generation
+        if error is None and key == getattr(self, "_foreground_preparation_key", None):
+            self._advance_progress(PREPARATION_PROGRESS_SHARE)
         self._foreground_preparation_key = None
         self._conversion_preparation_result = result
         if error is not None and not self.worker_running:

@@ -24,6 +24,7 @@ Outputs, by default next to the texture:
 from __future__ import annotations
 
 import argparse
+import copy
 import html
 import json
 import math
@@ -73,14 +74,16 @@ def _children(parent: ET.Element, name: str, ns: dict[str, str]) -> list[ET.Elem
     return parent.findall(f"c:{name}", ns) if ns else parent.findall(name)
 
 
-def _find_source(mesh: ET.Element, source_ref: str, ns: dict[str, str]) -> tuple[list[float], int]:
+def _find_source(mesh: ET.Element, source_ref: str, ns: dict[str, str]) -> tuple[np.ndarray, int]:
     source_id = source_ref[1:] if source_ref.startswith("#") else source_ref
     source = mesh.find(f"c:source[@id='{source_id}']", ns) if ns else mesh.find(f"source[@id='{source_id}']")
     if source is None:
         raise KeyError(f"TEXCOORD source not found: {source_ref}")
 
     float_array = _child(source, "float_array", ns)
-    values = [float(value) for value in (float_array.text or "").split()] if float_array is not None else []
+    # 2026-11-14: Decode directly into the array consumed by indexed gathers.
+    tokens = (float_array.text or "").split() if float_array is not None else ()
+    values = np.fromiter(map(float, tokens), dtype=float)
     technique_common = _child(source, "technique_common", ns)
     accessor = _child(technique_common, "accessor", ns)
     stride = int(accessor.get("stride", "2")) if accessor is not None else 2
@@ -129,7 +132,7 @@ def _position_source(
     mesh: ET.Element,
     vertex_ref: str,
     ns: dict[str, str],
-) -> tuple[list[float], int] | None:
+) -> tuple[np.ndarray, int] | None:
     """Resolve the POSITION array a primitive's VERTEX input points at."""
     vertices_id = vertex_ref[1:] if vertex_ref.startswith("#") else vertex_ref
     vertices = (
@@ -156,6 +159,50 @@ def _surface_key(values: list[float], stride: int, index: int) -> tuple[int, int
         int(round(values[offset + axis] * SURFACE_WELD_KEYS_PER_UNIT))
         for axis in range(3)
     )
+
+
+def _rounded_rows(values: np.ndarray, scale: int) -> list[tuple[int, ...]]:
+    """2026-11-14: Batch Python's ties-to-even keys without an int64 size limit."""
+    rounded = np.rint(values * scale)
+    if np.all(np.isfinite(rounded)) and np.all(np.abs(rounded) < 2.0 ** 63):
+        return list(map(tuple, rounded.astype(np.int64).tolist()))
+    return [tuple(int(value) for value in row) for row in rounded]
+
+
+def _corner_ids(triangles, surfaces) -> list[list[int]]:
+    """2026-11-14: Compact corner identities before welding and counting edges."""
+    uv = np.rint(np.asarray(triangles).reshape(-1, 2) * UV_WELD_KEYS_PER_UNIT)
+    points = None if isinstance(surfaces, np.ndarray) else [
+        surfaces[index][corner]
+        if index < len(surfaces) and corner < len(surfaces[index]) else None
+        for index, triangle in enumerate(triangles) for corner in range(len(triangle))
+    ]
+    try:
+        if not (np.all(np.isfinite(uv)) and np.all(np.abs(uv) < 2.0 ** 63)):
+            raise OverflowError
+        keys = np.empty((len(uv), 6), dtype=np.int64)
+        keys[:, :2] = uv
+        if points is None:
+            keys[:, 2:] = surfaces.reshape(-1, 4)
+        else:
+            keys[:, 2] = [point is not None for point in points]
+            keys[:, 3:] = [point if point is not None else (0, 0, 0) for point in points]
+    except (OverflowError, ValueError):
+        # 2026-11-14: Python keys have no integer range limit; preserve it for
+        # unusual sources that cannot be represented by the compact matrix.
+        identities = {}
+        result = []
+        if points is None:
+            points = [tuple(row[1:]) if row[0] else None for row in surfaces.reshape(-1, 4)]
+        for triangle, offset in zip(triangles, range(0, len(points), 3)):
+            row = []
+            for corner, (u, v) in enumerate(triangle):
+                key = _corner_key(u, v, points[offset + corner])
+                row.append(identities.setdefault(key, len(identities)))
+            result.append(row)
+        return result
+    _, inverse = np.unique(keys, axis=0, return_inverse=True)
+    return inverse.reshape(-1, 3).tolist()
 
 
 def _clip_polygon_axis(
@@ -218,9 +265,11 @@ def _triangles_for_material(
     root: ET.Element,
     material: str,
     geometry_ids: frozenset[str] | None = None,
+    *,
+    _packed: bool = False,
 ) -> tuple[
-    list[list[tuple[float, float]]],
-    list[list[tuple[int, int, int] | None]],
+    list[list[tuple[float, float]]] | np.ndarray,
+    list[list[tuple[int, int, int] | None]] | np.ndarray,
     dict[str, object],
 ]:
     """Return a material's UV triangles and, per corner, its surface point.
@@ -231,8 +280,8 @@ def _triangles_for_material(
     """
     ns = _namespace(root)
     geometries = root.findall(".//c:library_geometries/c:geometry", ns) if ns else root.findall(".//library_geometries/geometry")
-    triangles: list[list[tuple[float, float]]] = []
-    surfaces: list[list[tuple[int, int, int] | None]] = []
+    triangles = []
+    surfaces = []
     geometry_count = 0
     uv_min = [float("inf"), float("inf")]
     uv_max = [float("-inf"), float("-inf")]
@@ -244,6 +293,10 @@ def _triangles_for_material(
         if mesh is None:
             continue
         geometry_used = False
+        # 2026-11-14: Primitive groups frequently share source arrays. Decode
+        # each once in this mesh, then gather whole triangles with NumPy.
+        tex_sources = {}
+        position_sources = {}
         for primitive in _children(mesh, "triangles", ns):
             if primitive.get("material") != material:
                 continue
@@ -254,44 +307,62 @@ def _triangles_for_material(
             tex_input = tex_inputs[0]
             tex_offset = int(tex_input.get("offset", "0"))
             primitive_stride = max(int(node.get("offset", "0")) for node in inputs) + 1
-            values, tex_stride = _find_source(mesh, tex_input.get("source", ""), ns)
+            tex_ref = tex_input.get("source", "")
+            if tex_ref not in tex_sources:
+                values, tex_stride = _find_source(mesh, tex_ref, ns)
+                tex_sources[tex_ref] = (np.asarray(values), tex_stride)
+            values, tex_stride = tex_sources[tex_ref]
             vertex_inputs = [node for node in inputs if node.get("semantic") == "VERTEX"]
-            position = (
-                _position_source(mesh, vertex_inputs[0].get("source", ""), ns)
-                if vertex_inputs
-                else None
-            )
+            vertex_ref = vertex_inputs[0].get("source", "") if vertex_inputs else None
+            if vertex_ref not in position_sources:
+                position = _position_source(mesh, vertex_ref, ns) if vertex_ref is not None else None
+                position_sources[vertex_ref] = (
+                    (np.asarray(position[0]), position[1]) if position is not None else None
+                )
+            position = position_sources[vertex_ref]
             vertex_offset = (
                 int(vertex_inputs[0].get("offset", "0")) if vertex_inputs else 0
             )
             index_node = _child(primitive, "p", ns)
             indices = [int(value) for value in (index_node.text or "").split()] if index_node is not None else []
-            for start in range(0, len(indices), primitive_stride * 3):
-                triangle: list[tuple[float, float]] = []
-                surface: list[tuple[int, int, int] | None] = []
-                for corner in range(3):
-                    base = start + corner * primitive_stride
-                    tex_index = indices[base + tex_offset]
-                    u, v = _uv_at(values, tex_stride, tex_index)
-                    uv_min[0] = min(uv_min[0], u)
-                    uv_min[1] = min(uv_min[1], v)
-                    uv_max[0] = max(uv_max[0], u)
-                    uv_max[1] = max(uv_max[1], v)
-                    triangle.append((u, v))
-                    surface.append(
-                        _surface_key(position[0], position[1], indices[base + vertex_offset])
-                        if position is not None
-                        else None
-                    )
-                triangles.append(triangle)
-                surfaces.append(surface)
-                geometry_used = True
+            if not indices:
+                continue
+            corners = np.asarray(indices, dtype=np.intp).reshape(-1, 3, primitive_stride)
+            offsets = corners[:, :, tex_offset] * tex_stride
+            uv = values[offsets[:, :, None] + np.arange(2)]
+            uv_min = np.minimum(uv_min, uv.min(axis=(0, 1))).tolist()
+            uv_max = np.maximum(uv_max, uv.max(axis=(0, 1))).tolist()
+            triangles.append(uv)
+            if position is None:
+                surfaces.append(np.zeros((*corners.shape[:2], 4), dtype=np.int64))
+            else:
+                # 2026-11-14: Repeated indexed corners share one quantisation.
+                vertex_ids, inverse = np.unique(corners[:, :, vertex_offset], return_inverse=True)
+                offsets = vertex_ids[:, None] * position[1] + np.arange(3)
+                rounded = np.rint(position[0][offsets] * SURFACE_WELD_KEYS_PER_UNIT)
+                compact = np.all(np.isfinite(rounded)) and np.all(np.abs(rounded) < 2.0 ** 63)
+                keys = (rounded.astype(np.int64) if compact else
+                        np.asarray(_rounded_rows(position[0][offsets], SURFACE_WELD_KEYS_PER_UNIT), dtype=object))
+                corner_keys = np.ones((*corners.shape[:2], 4), dtype=keys.dtype)
+                corner_keys[:, :, 1:] = keys[inverse.reshape(corners.shape[:2])]
+                surfaces.append(corner_keys)
+            geometry_used = True
         if geometry_used:
             geometry_count += 1
 
     if not triangles:
         raise ValueError(f"No triangles found for material: {material}")
 
+    triangle_array = np.concatenate(triangles)
+    surface_array = np.concatenate(surfaces)
+    # 2026-11-14: Seam welding keeps numeric buffers until corner identities
+    # are assigned; the plotting helpers retain their list/tuple interface.
+    if _packed:
+        triangles, surfaces = triangle_array, surface_array
+    else:
+        triangles = [list(map(tuple, triangle)) for triangle in triangle_array.tolist()]
+        surfaces = [[tuple(row[1:]) if row[0] else None for row in triangle]
+                    for triangle in surface_array.tolist()]
     return triangles, surfaces, {
         "geometries": geometry_count,
         "triangles": len(triangles),
@@ -713,6 +784,17 @@ def _island_extent_px(
     computed from the polygons instead of from a raster so that sizing 800
     islands does not mean allocating 800 masks.
     """
+    coordinates = np.asarray(triangles, dtype=float)
+    # 2026-11-13: Strictly below 1 preserves the tile enumeration at integer
+    # boundaries. Wrapped charts retain the original clipping and rounding.
+    if len(coordinates) and np.all(coordinates >= 0.0) and np.all(coordinates < 1.0):
+        low = coordinates.reshape(-1, 2).min(axis=0)
+        high = coordinates.reshape(-1, 2).max(axis=0)
+        x0 = round(float(low[0]) * (width - 1))
+        x1 = round(float(high[0]) * (width - 1))
+        y0 = round((1.0 - float(high[1])) * (height - 1))
+        y1 = round((1.0 - float(low[1])) * (height - 1))
+        return float(math.sqrt((x1 - x0 + 1) * (y1 - y0 + 1)))
     x0 = y0 = float("inf")
     x1 = y1 = float("-inf")
     for triangle in triangles:
@@ -737,12 +819,122 @@ def _island_extent_px(
     return float(math.sqrt((x1 - x0 + 1) * (y1 - y0 + 1)))
 
 
+# 2026-11-13: Prepared seams retain source geometry, never resolution-specific
+# footprints or pixel arrays. Rendering still rounds and sorts at each size.
+UvPoint = tuple[float, float]
+UvSegment = tuple[UvPoint, UvPoint]
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedSeamChart:
+    triangles: tuple[tuple[UvPoint, ...], ...]
+    segments: tuple[UvSegment, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedSeamGeometry:
+    charts: tuple[PreparedSeamChart, ...]
+    stats: dict[str, object]
+    region_segments: tuple[UvSegment, ...]
+
+
+def prepare_discontinuous_edges(
+    root: ET.Element,
+    material: str,
+    collect_regions: bool = False,
+    geometry_ids: frozenset[str] | None = None,
+) -> PreparedSeamGeometry:
+    """2026-11-13: Extract, weld and find chart edges once for all atlas sizes."""
+    triangles, surfaces, stats = _triangles_for_material(
+        root, material, geometry_ids, _packed=True,
+    )
+
+    keyed = _corner_ids(triangles, surfaces)
+    if isinstance(triangles, np.ndarray):
+        triangles = [list(map(tuple, triangle)) for triangle in triangles.tolist()]
+    # One representative per distinct triangle, by corner set so that a copy
+    # wound the other way is still recognised as the same triangle.
+    representative: dict[tuple, int] = {}
+    for index, keys in enumerate(keyed):
+        representative.setdefault(tuple(sorted(keys)), index)
+    kept = sorted(representative.values())
+
+    # Islands, welded on shared corners -- deliberately the rule
+    # ``uv_island_masks`` uses, so the charts sized here are the charts it
+    # rasterises.
+    parents = list(range(len(triangles)))
+
+    def find(index: int) -> int:
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    def union(left: int, right: int) -> None:
+        left, right = find(left), find(right)
+        if left != right:
+            parents[right] = left
+
+    owner: dict[int, int] = {}
+    for index in kept:
+        for key in keyed[index]:
+            previous = owner.setdefault(key, index)
+            if previous != index:
+                union(index, previous)
+
+    islands: dict[int, list[int]] = {}
+    for index in kept:
+        islands.setdefault(find(index), []).append(index)
+
+    # 2026-11-13: Geometry and insertion order are independent of atlas size.
+    charts = []
+    region_segments = []
+    open_total = 0
+    edge_total = 0
+    for members in islands.values():
+        carriers: dict[tuple, int] = {}
+        placement: dict[tuple, tuple[tuple[float, float], tuple[float, float]]] = {}
+        for index in members:
+            keys = keyed[index]
+            for corner in range(3):
+                follows = (corner + 1) % 3
+                first, second = keys[corner], keys[follows]
+                edge = (first, second) if first <= second else (second, first)
+                carriers[edge] = carriers.get(edge, 0) + 1
+                if edge not in placement:
+                    placement[edge] = (
+                        triangles[index][corner], triangles[index][follows]
+                    )
+        segments = [
+            placement[edge] for edge, count in carriers.items() if count < 2
+        ]
+        region_segments = [
+            placement[edge] for edge, count in carriers.items() if count % 2 != 0
+        ] if collect_regions else []
+        edge_total += len(carriers)
+        open_total += len(segments)
+        if segments:
+            charts.append(PreparedSeamChart(
+                tuple(tuple(triangles[i]) for i in members), tuple(segments),
+            ))
+
+    return PreparedSeamGeometry(tuple(charts), {
+        **stats,
+        "unique_triangles": len(kept),
+        "charts": len(islands),
+        "edges": edge_total,
+        "discontinuous_edges": open_total,
+    }, tuple(region_segments))
+
+
 def discontinuous_edge_extents(
     root: ET.Element,
     material: str,
     size: tuple[int, int],
     collect_regions: bool = False,
     geometry_ids: frozenset[str] | None = None,
+    *,
+    prepared: PreparedSeamGeometry | None = None,
 ) -> tuple[np.ndarray, dict[str, object]]:
     """Every edge the mesh does not carry through, tagged with its chart's size.
 
@@ -789,83 +981,15 @@ def discontinuous_edge_extents(
     same texels, so continuity across one of those texels is one fact however
     many parts read it.
     """
-    width, height = size
-    triangles, surfaces, stats = _triangles_for_material(
-        root, material, geometry_ids,
+    geometry = prepared if prepared is not None else prepare_discontinuous_edges(
+        root, material, collect_regions, geometry_ids,
     )
-
-    keyed: list[tuple[tuple[int, ...], ...]] = []
-    for index, triangle in enumerate(triangles):
-        surface = surfaces[index] if index < len(surfaces) else ()
-        keyed.append(tuple(
-            _corner_key(u, v, surface[corner] if corner < len(surface) else None)
-            for corner, (u, v) in enumerate(triangle)
-        ))
-    # One representative per distinct triangle, by corner set so that a copy
-    # wound the other way is still recognised as the same triangle.
-    representative: dict[tuple, int] = {}
-    for index, keys in enumerate(keyed):
-        representative.setdefault(tuple(sorted(keys)), index)
-    kept = sorted(representative.values())
-
-    # Islands, welded on shared corners -- deliberately the rule
-    # ``uv_island_masks`` uses, so the charts sized here are the charts it
-    # rasterises.
-    parents = list(range(len(triangles)))
-
-    def find(index: int) -> int:
-        while parents[index] != index:
-            parents[index] = parents[parents[index]]
-            index = parents[index]
-        return index
-
-    def union(left: int, right: int) -> None:
-        left, right = find(left), find(right)
-        if left != right:
-            parents[right] = left
-
-    owner: dict[tuple[int, ...], int] = {}
-    for index in kept:
-        for key in keyed[index]:
-            previous = owner.setdefault(key, index)
-            if previous != index:
-                union(index, previous)
-
-    islands: dict[int, list[int]] = {}
-    for index in kept:
-        islands.setdefault(find(index), []).append(index)
-
-    # Per island: its open edges, and the footprint to tag them with.
-    sized: list[tuple[float, list[tuple[tuple[float, float], tuple[float, float]]]]] = []
-    open_total = 0
-    edge_total = 0
-    for members in islands.values():
-        carriers: dict[tuple, int] = {}
-        placement: dict[tuple, tuple[tuple[float, float], tuple[float, float]]] = {}
-        for index in members:
-            keys = keyed[index]
-            for corner in range(3):
-                follows = (corner + 1) % 3
-                first, second = keys[corner], keys[follows]
-                edge = (first, second) if first <= second else (second, first)
-                carriers[edge] = carriers.get(edge, 0) + 1
-                if edge not in placement:
-                    placement[edge] = (
-                        triangles[index][corner], triangles[index][follows]
-                    )
-        segments = [
-            placement[edge] for edge, count in carriers.items() if count < 2
-        ]
-        region_segments = [
-            placement[edge] for edge, count in carriers.items() if count % 2 != 0
-        ] if collect_regions else []
-        edge_total += len(carriers)
-        open_total += len(segments)
-        if segments:
-            sized.append((
-                _island_extent_px([triangles[i] for i in members], width, height),
-                segments,
-            ))
+    width, height = size
+    sized = [(_island_extent_px(chart.triangles, width, height), chart.segments)
+             for chart in geometry.charts]
+    # 2026-11-13: Preserve the pre-existing collect_regions selection as well
+    # as the production seam map while separating preparation from drawing.
+    region_segments = geometry.region_segments
 
     # Largest first, so a smaller chart's edges overwrite where they coincide.
     sized.sort(key=lambda item: -item[0])
@@ -922,11 +1046,7 @@ def discontinuous_edge_extents(
 
     extents = np.asarray(canvas).astype(np.uint16)
     return extents, {
-        **stats,
-        "unique_triangles": len(kept),
-        "charts": len(islands),
-        "edges": edge_total,
-        "discontinuous_edges": open_total,
+        **copy.deepcopy(geometry.stats),
         "drawn_segments": drawn,
         "seam_texels": int(np.count_nonzero(extents)),
         **({

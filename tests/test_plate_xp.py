@@ -133,8 +133,15 @@ class PlateXpTests(unittest.TestCase):
             }}))
         plate_generator.prepare_native_plate_designs(context, mods)
         self.assertEqual(plate_generator.native_plate_designs(context)["shared_dealer"], "Shared Dealer")
+        from beamxp.preparation_process import _source_snapshot
+        from beamxp.preview_plates import plate_inputs
+
+        worker = _source_snapshot(context)
         conversion = core.base_conversion_config(context)
         conversion["plate"] = {"mode": "native", "partId": "shared_dealer"}
+        self.assertEqual(plate_inputs(worker, conversion, "base", {}, {}),
+                         plate_inputs(context, conversion, "base", {}, {}))
+        self.assertTrue(plate_inputs(worker, conversion, "base", {}, {})["archive"])
         core.set_variant_build_mode(conversion["variants"]["base"], core.BUILD_ORIGINAL)
         result = core.build_batch(context, conversion, write_zip=False)
         pc = json.loads((result.unpacked_dir / "vehicles/test/base_plates.pc").read_text())
@@ -148,9 +155,14 @@ class PlateXpTests(unittest.TestCase):
         conversion["plate"] = {"mode": "native", "partId": "dealer_design"}
         settings = conversion["variants"]["base"]
         core.set_variant_build_mode(settings, core.BUILD_ORIGINAL)
+        conversion["defaultRegistration"] = "VEHICLE"
         settings["registration"] = "MY EV3"
-        core.save_conversion(context, conversion)
+        saved = json.loads(core.save_conversion(context, conversion).read_text())
+        self.assertEqual(saved["defaultRegistration"], "VEHICLE")
+        imported, _ = core.import_matching_conversion(context, core.base_conversion_config(context), saved)
+        self.assertEqual(imported["defaultRegistration"], "VEHICLE")
         reloaded, _ = core.load_or_create_conversion(context)
+        self.assertEqual(reloaded["defaultRegistration"], "VEHICLE")
         self.assertEqual(reloaded["plate"]["partId"], "dealer_design")
         self.assertEqual(reloaded["variants"]["base"]["registration"], "MY EV3")
         result = core.build_batch(context, reloaded, write_zip=False)
@@ -164,7 +176,7 @@ class PlateXpTests(unittest.TestCase):
         conversion = core.base_conversion_config(context)
         settings = conversion["variants"]["base"]
         core.set_variant_build_mode(settings, core.BUILD_ORIGINAL)
-        settings["registration"] = "JUST REG"
+        conversion["defaultRegistration"] = "JUST REG"
         result = core.build_batch(context, conversion, write_zip=False)
         pc = json.loads((result.unpacked_dir / "vehicles/test/base_plates.pc").read_text())
         self.assertEqual(pc["licenseName"], "JUST REG")
@@ -193,7 +205,9 @@ class PlateXpTests(unittest.TestCase):
         conversion["plate"] = {"mode": "set", "setId": "shared"}
         settings = conversion["variants"]["base"]
         core.set_variant_build_mode(settings, core.BUILD_ORIGINAL)
-        for override, expected in (("", "DEFAULT"), ("  EXACT 42  ", "EXACT 42")):
+        for vehicle, override, expected in (("", "", "DEFAULT"), ("GLOBAL 7", "", "GLOBAL 7"),
+                                            ("GLOBAL 7", "  EXACT 42  ", "EXACT 42"), ("", "", "DEFAULT")):
+            conversion["defaultRegistration"] = vehicle
             settings["registration"] = override
             result = core.build_batch(context, conversion, write_zip=False)
             pc = json.loads((result.unpacked_dir / "vehicles/test/base_plates.pc").read_text())
@@ -829,6 +843,16 @@ class PlateXpTests(unittest.TestCase):
     def test_export_all_plate_sets_is_none_for_empty_library(self) -> None:
         self.assertIsNone(plate_generator.export_all_plate_sets())
 
+    def test_dealer_wordmark_persists_and_switching_it_off_restores_the_export_key(self) -> None:
+        record = plate_generator.save_plate_set({"id": "dealer", "name": "Dealer"})
+        original = plate_generator._plate_export_fingerprint([record])
+        for enabled in (True, False):
+            record["config"]["dealerWordmark"] = enabled
+            plate_generator.save_plate_set(record)
+            record = plate_generator.plate_set_by_id("dealer")
+            self.assertEqual(bool(record["config"].get("dealerWordmark")), enabled)
+            self.assertEqual(plate_generator._plate_export_fingerprint([record]) != original, enabled)
+
     def test_export_all_plate_sets_reuses_unchanged_cached_zip(self) -> None:
         config = plate_generator.default_plate_config()
         config["enabled"] = True
@@ -953,6 +977,39 @@ class BackgroundImageTests(unittest.TestCase):
             preview = plate_generator.render_plate_preview(cfg, "AB12 CDE")
             centre = preview.getpixel((preview.width // 2, int(preview.height * 0.9)))
             self.assertGreater(centre[1], 120, f"{family} background should show the image")
+
+    def test_dealer_imprint_preserves_custom_art_and_breaks_only_the_lower_border(self) -> None:
+        from PIL import Image, ImageChops
+
+        path = self.root / "gradient.png"
+        Image.linear_gradient("L").rotate(90).convert("RGB").save(path)
+        for family in plate_generator.PLATE_SIZES:
+            for fmt in ("52-11", "30-15"):
+                with self.subTest(family=family, fmt=fmt):
+                    cfg = plate_generator.normalized_plate_config({
+                        "size": family, "dealerWordmark": True,
+                        "background": {"frontImage": str(path)},
+                        "border": {"offset": 3, "thickness": 6},
+                        "jp": {"region": "TOKYO", "classification": "300", "kana": "A"},
+                    })
+                    cfg["dealerWordmark"] = False
+                    plain = plate_generator.render_plate_preview(cfg, "", fmt=fmt)
+                    cfg["dealerWordmark"] = True
+                    marked = plate_generator.render_plate_preview(cfg, "", fmt=fmt)
+                    bare_mark = ImageChops.difference(plain.convert("RGB"), marked.convert("RGB")).getbbox()
+                    self.assertTrue(bare_mark)
+                    self.assertEqual(bare_mark[3], plain.height - 6)
+
+                    cfg["border"]["enabled"] = True
+                    styled = plate_generator.render_plate_preview(cfg, "", fmt=fmt)
+                    row = plain.height - 10
+                    x = bare_mark[0] - 5
+                    self.assertEqual(styled.getpixel((x, row)), plain.getpixel((x, row)))
+                    self.assertNotEqual(styled.getpixel((x - 10, row)), plain.getpixel((x - 10, row)))
+                    self.assertNotEqual(styled.getpixel((x, 9)), plain.getpixel((x, 9)))
+                    for layer in plate_generator._render_border_mode_images(cfg, plain.size, 2):
+                        self.assertEqual(layer.getpixel((x, row)), layer.getpixel((x, plain.height // 2)))
+                        self.assertEqual(layer.getpixel((x - 10, row))[-1], 255)
 
 
 if __name__ == "__main__":

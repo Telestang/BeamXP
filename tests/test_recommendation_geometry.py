@@ -3,8 +3,13 @@ from __future__ import annotations
 
 import unittest
 import xml.etree.ElementTree as ET
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import numpy as np
 
@@ -81,10 +86,26 @@ class SymmetryTests(unittest.TestCase):
             <matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix><instance_geometry url="#g"/>
           </node></visual_scene></library_visual_scenes>
         </COLLADA>'''))
-        with patch("beamxp.hand_drive_ui.recommendation_geometry.core.parse_dae", return_value=tree) as read:
+        scene = tree.getroot().find(".//{*}visual_scene")
+        twin = deepcopy(scene[0])
+        twin.set("id", "other")
+        scene.append(twin)
+        context.objects["other"] = replace(context.objects["panel"], id="other", name="other")
+        context.preview_by_id["other"] = {"center": (3, 0, 0)}
+        with TemporaryDirectory() as directory, patch("beamxp.hand_drive_ui.recommendation_archives.parse", wraps=ET.parse) as read:
+            context.source_zip = Path(directory) / "vehicle.zip"
+            with ZipFile(context.source_zip, "w") as archive:
+                archive.writestr(context.objects["panel"].dae_path, ET.tostring(tree.getroot()))
             result = geometry_for_ids(context, ["panel"])["panel"]
             self.assertAlmostEqual(np.ptp(result["points"][:, 0]), 2.)
             self.assertIs(result, geometry_for_ids(context, ["panel"])["panel"])
+            self.assertEqual(read.call_count, 1)
+            geometry_for_ids(context, ["panel"], appearance=True)
+            self.assertEqual(read.call_count, 1)
+            # 2026-11-11: A later mesh batch reuses the same read-only source
+            # index, while its fitted centre still controls its placement.
+            other = geometry_for_ids(context, ["other"])["other"]
+            self.assertAlmostEqual((other["points"][:, 0].min() + other["points"][:, 0].max()) / 2, 3.)
             self.assertEqual(read.call_count, 1)
 
     def test_both_projections_must_agree(self):

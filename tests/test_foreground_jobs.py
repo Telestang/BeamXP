@@ -95,15 +95,15 @@ def test_build_still_finishes_original_snapshot_when_a_new_load_starts(monkeypat
     def build(captured_context, captured_conversion, **options):
         assert captured_context is context and captured_conversion is conversion
         app.vehicle_load_seq += 1
-        options["progress"]("Packaging old build")
-        options["progress_events"]({"stage": 8})
+        assert options.get("progress") is None
+        options["progress_events"]({"stage": 8, "stage_total": 8, "message": "Packaging old build"})
         return result()
 
     work = Mock(side_effect=build)
     monkeypatch.setattr(build_and_preview.core, "build_batch", work)
     app._build_worker(context, conversion, False, None, None, job)
     work.assert_called_once()
-    assert app.worker_queue.qsize() == 3
+    assert app.worker_queue.qsize() == 2
     app.drain()
     app._set_busy.assert_not_called()
     app.status_var.set.assert_not_called()

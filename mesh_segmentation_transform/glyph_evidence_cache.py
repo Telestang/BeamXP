@@ -20,7 +20,9 @@ from beamxp.core.xml_cache import xml_cache_digest
 
 # 2026-11-01: XML identity normalization preserves standard app entries without
 # changing detection/domain rules, so their version remains valid.
-CACHE_VERSION = 2
+# 2026-11-18: Preserve per-mesh opacity fallback alongside ordinary evidence;
+# invalidate prepared pixels and preview bundles that used atlas-wide suppression.
+CACHE_VERSION = 4  # 2026-11-22: Hidden paint cannot suppress opacity glyph fallback.
 DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 
 
@@ -159,7 +161,8 @@ class GlyphEvidenceCache:
                     if len(rotations) != len(regions):
                         return None
                     source = entry["source"]
-                    result.append(((source[0], source[1], tuple(source[2])), SharedLayerRegionEvidence(
+                    source_key = (source[0], source[1], tuple(source[2]), *source[3:])
+                    result.append((source_key, SharedLayerRegionEvidence(
                         tuple(entry["size"]), regions, rotations, masks,
                         None if entry["targets"] is None else tuple(entry["targets"]),
                         tuple(entry["opacity_sources"]), entry["opacity_fallback"],

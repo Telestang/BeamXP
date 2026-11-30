@@ -12,12 +12,19 @@ class WindowingMixin:
     """Window lifecycle, monitor placement, modal helpers, and Treeview sorting."""
 
     def _on_close(self) -> None:
+        from beamxp.preview_process import close as close_preview
+        from beamxp.preview_process import closed as preview_closed
+
         from .file_tasks import close as close_files
         from .workflow_tasks import close
 
         if getattr(self, "_closing", False):
             return
+        if (wait := getattr(self, "_wait_for_config_save_before_close", None)) and wait():
+            return
         self._closing = True
+        if job := getattr(self, "_foreground_job", None):
+            job.cancel()
         # 2026-11-08: Hide immediately and stop queued UI work before waiting
         # for background process owners to release their Windows handles.
         if hasattr(self, "withdraw"):
@@ -27,6 +34,7 @@ class WindowingMixin:
                 self.after_cancel(callback)
         close_files(self)
         close(self)
+        close_preview(self)
         if close_preparation := getattr(self, "_close_conversion_preparation", None):
             close_preparation()
         if getattr(self, "_texture_preparer", None) is not None:
@@ -46,7 +54,9 @@ class WindowingMixin:
         def finish_close():
             prepared = getattr(self, "_conversion_preparation_shutdown_complete", lambda: True)()
             texture_thread = getattr(getattr(self, "_texture_preparer", None), "_thread", None)
-            if not prepared or (texture_thread is not None and texture_thread.is_alive()):
+            loading = any(thread.is_alive() for thread in getattr(self, "_vehicle_load_threads", ()))
+            building = any(thread.is_alive() for thread in getattr(self, "_build_threads", ()))
+            if not prepared or not preview_closed(self) or loading or building or (texture_thread is not None and texture_thread.is_alive()):
                 # 2026-11-08: Never join workers on Tk. Let their cancellation
                 # finish before mainloop exits and multiprocessing atexit joins
                 # the same children; closing handles concurrently races there.
@@ -523,8 +533,11 @@ class WindowingMixin:
             tree.move(iid, "", index)
             tree.item(iid, tags=self._row_tags(index))
 
-    @staticmethod
-    def _tree_body_click(tree: ttk.Treeview, event: tk.Event) -> bool:
+    def _tree_body_click(self, tree: ttk.Treeview, event: tk.Event) -> bool:
+        # 2026-11-12: Early rows can be browsed/scrolled while loading, but
+        # editing their provisional transforms would race the final defaults.
+        if getattr(self, "model_load_busy", False) is True:
+            return False
         return tree.identify_region(event.x, event.y) in {"tree", "cell"}
 
     def _update_sort_indicators(self, tree: ttk.Treeview) -> None:

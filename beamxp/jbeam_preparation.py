@@ -13,8 +13,11 @@ import zipfile
 from pathlib import Path
 
 from beamxp.core import sjson
+from beamxp.jbeam_structure_tolerance import StructureTolerance
 
-VERSION = 1
+# 2026-11-15: Validate static global lights per instance and scalar latch modifiers.
+# 2026-11-15: Re-evaluate assemblies blocked only by mirrored reference corners.
+VERSION = 20  # 2026-11-29: Recalibrate translated hydro-driven sliders on stationary rails.
 _UNSET = object()
 
 
@@ -32,15 +35,25 @@ class PreparedStructure:
         return self.bodies.get(part, source)
 
 
-def _canonical(value):
+def _canonical(value, dictionaries=None):
+    # 2026-11-18: Preserve complete component-table evidence without repeatedly
+    # normalizing the same shared table for every selected part's variable scope.
+    if dictionaries is None:
+        dictionaries = {}
     if dataclasses.is_dataclass(value):
-        return _canonical(dataclasses.asdict(value))
+        return _canonical(dataclasses.asdict(value), dictionaries)
     if isinstance(value, dict):
-        return ["dict", sorted((_canonical(key), _canonical(item)) for key, item in value.items())]
+        cached = dictionaries.get(id(value))
+        if cached is not None:
+            return cached[1]
+        encoded = ["dict", sorted((_canonical(key, dictionaries), _canonical(item, dictionaries))
+                                  for key, item in value.items())]
+        dictionaries[id(value)] = value, encoded
+        return encoded
     if isinstance(value, (set, frozenset)):
-        return ["set", sorted(_canonical(item) for item in value)]
+        return ["set", sorted(_canonical(item, dictionaries) for item in value)]
     if isinstance(value, (tuple, list)):
-        return ["sequence", [_canonical(item) for item in value]]
+        return ["sequence", [_canonical(item, dictionaries) for item in value]]
     if isinstance(value, Path):
         return ["path", str(value)]
     if isinstance(value, float):
@@ -62,7 +75,7 @@ def _stamp(path):
         return str(path), None
 
 
-def _key(core, context, config, selected, modes, magnitudes, hand, excluded, tolerance, swaps):
+def _key(core, context, config, selected, modes, magnitudes, hand, excluded, tolerance, swaps, *, seat_candidates=()):
     parts = sorted({str(instance.get("part_id") or "") for instance in core.selected_part_instances(selected)}
                    | {str(part) for part in selected.get("parts", ())})
     sources = {part: found[0] for part in parts if (found := core.part_body_for_context(context, part)) is not None}
@@ -78,7 +91,7 @@ def _key(core, context, config, selected, modes, magnitudes, hand, excluded, tol
     # depends on source data outside the selected JBeam text.
     objects = {mesh: context.objects[mesh] for mesh in meshes if mesh in context.objects}
     archives = {context.source_zip, *(obj.dae_source_zip or context.source_zip for obj in objects.values())}
-    value = (VERSION, context.vehicle_id, context.vehicle_path, config, selected, sources,
+    value = (VERSION, set(seat_candidates), context.vehicle_id, context.vehicle_path, config, selected, sources,
              positions, relevant_modes,
              {mesh: magnitudes.get(mesh, 0.0) for mesh in relevant_modes}, hand, set(excluded), tolerance,
              {mesh: source for mesh, source in (swaps or {}).items() if mesh in meshes}, objects,
@@ -138,14 +151,14 @@ def _prune_completed(context, protected, *, limit=256):
 
 def prepare_structure_plan(core, context, config, selected, modes, magnitudes, hand,
                            excluded_parts=(), symmetry_tolerance=0.0, swap_sources=None,
-                           *, cancel_check=None):
+                           *, cancel_check=None, seat_candidates=(), capture_attempts=False):
     """Return isolated completed edits; publish only a fully prepared result."""
     from beamxp.jbeam_structures import plan_jbeam_structures
 
     check = cancel_check or (lambda: None)
     check()
     key, sources = _key(core, context, config, selected, modes, magnitudes, hand,
-                        excluded_parts, symmetry_tolerance, swap_sources)
+                        excluded_parts, symmetry_tolerance, swap_sources, seat_candidates=seat_candidates)
     directory = Path(context.project_dir) / "prepared" / "jbeam" / key
     memory = getattr(context, "_prepared_jbeam_structures", {})
     serialized = memory.get(key)
@@ -157,8 +170,27 @@ def prepare_structure_plan(core, context, config, selected, modes, magnitudes, h
     if serialized is not None:
         try:
             stored_key, plan, bodies, stored_sources = pickle.loads(serialized)
-            if stored_key == key and stored_sources == sources:
+            if (stored_key == key and stored_sources == sources
+                    and (not capture_attempts or hasattr(plan, 'fallback_attempts'))):
                 check()
+                from beamxp.jbeam_visual_support import (
+                    refresh as refresh_visual_support,
+                )
+
+                if refresh_visual_support(core, context, config, selected, modes, magnitudes, hand, excluded_parts, plan):
+                    serialized = pickle.dumps((key, plan, bodies, sources), protocol=5)
+                    _atomic_write(directory / 'structure.pickle', serialized)
+                    memory[key] = serialized
+                    context._prepared_jbeam_structures = memory
+                # 2026-11-09: Another worker's revision can evict an artifact
+                # still held in this worker's private cache. Batch replies name
+                # disk artifacts, so restore the completed files before reuse.
+                if not all((directory / name).is_file() for name in ("structure.jbeam", "structure.pickle")):
+                    document = {part: sjson.decode(body)[part] for part, body in bodies.items()}
+                    prepared_text = sjson.encode_beamng_json(document, indent=2)
+                    check()
+                    _atomic_write(directory / "structure.jbeam", prepared_text.encode("utf-8"))
+                    _atomic_write(directory / "structure.pickle", serialized)
                 try:
                     os.utime(directory / "structure.pickle", None)
                 except OSError:
@@ -166,8 +198,18 @@ def prepare_structure_plan(core, context, config, selected, modes, magnitudes, h
                 return PreparedStructure(key, plan, bodies, sources, directory)
         except (EOFError, pickle.UnpicklingError, TypeError, ValueError, AttributeError):
             pass
-    plan = plan_jbeam_structures(core, context, config, selected, modes, magnitudes, hand,
-                                excluded_parts, symmetry_tolerance, swap_sources)
+    if capture_attempts:
+        from beamxp.jbeam_structure_diagnostics import collect
+
+        # 2026-11-14: Fallback selection, diagnostics and export consume this
+        # same completed plan, so retain its evidence without planning twice.
+        with collect(check) as attempts:
+            plan = plan_jbeam_structures(core, context, config, selected, modes, magnitudes, hand,
+                                        excluded_parts, symmetry_tolerance, swap_sources, seat_candidates=seat_candidates)
+        plan.fallback_attempts = attempts
+    else:
+        plan = plan_jbeam_structures(core, context, config, selected, modes, magnitudes, hand,
+                                    excluded_parts, symmetry_tolerance, swap_sources, seat_candidates=seat_candidates)
     check()
     bodies = {part: plan.rewrite(part, sources[part]) for part in sorted(plan.required_parts) if part in sources}
     serialized = pickle.dumps((key, plan, bodies, sources), protocol=5)
@@ -178,7 +220,7 @@ def prepare_structure_plan(core, context, config, selected, modes, magnitudes, h
     prepared_text = sjson.encode_beamng_json(document, indent=2)
     check()
     current_key, _ = _key(core, context, config, selected, modes, magnitudes, hand,
-                           excluded_parts, symmetry_tolerance, swap_sources)
+                           excluded_parts, symmetry_tolerance, swap_sources, seat_candidates=seat_candidates)
     if current_key != key:
         raise RuntimeError("Vehicle source changed during JBeam preparation; reload the vehicle")
     _atomic_write(directory / "structure.jbeam", prepared_text.encode("utf-8"))
@@ -192,14 +234,26 @@ def prepare_structure_plan(core, context, config, selected, modes, magnitudes, h
 
 def prepare_config_structure(core, context, conversion, config, *, inputs, selected=None,
                              authored_parts=None, exhaust_plan=_UNSET, seat_bodies=None,
-                             cancel_check=None):
+                             cancel_check=None, planner=None):
     """Use export's exclusions and exact resolved modes for one selected trim."""
-    if conversion.get("fixJbeamStructures") is not True:
+    if not core.jbeam_fixes_enabled(conversion):
         return None
+    from beamxp.instance_transforms import project
+    source_context = context
+    context, conversion = project(core, context, conversion, cancel_check or (lambda: None))
+    if context is not source_context:
+        selected = None
     from beamxp.exhaust.service import prepare as prepare_exhaust
     from beamxp.seat_swaps import plan as plan_seat_swaps
 
     selected = selected if selected is not None else core.selected_parts_for_config(context, config)
+    if authored_parts is None and exhaust_plan is _UNSET and seat_bodies is None:
+        from beamxp.prepared_support import prepare_support
+
+        authored_parts, exhaust_plan, seat_bodies = prepare_support(
+            core, context, conversion, config, inputs=inputs, selected=selected,
+            check=cancel_check or (lambda: None),
+        )
     if authored_parts is None:
         authored_parts = core.authored_group_source_parts(inputs.authored_groups.get(config))
         authored_parts |= core.authored_group_source_parts(inputs.slot_pair_plans.get(config))
@@ -209,40 +263,98 @@ def prepare_config_structure(core, context, conversion, config, *, inputs, selec
     exhaust_parts = exhaust_plan.structure.required_parts if exhaust_plan else set()
     if exhaust_parts & authored_parts:
         raise ValueError("Exhaust rerouting overlaps an authored or relocated part")
+    if getattr(exhaust_plan, 'prepared_structure', None) is not None:
+        from beamxp.jbeam_visual_support import refresh as refresh_visual_support
+
+        prepared = exhaust_plan.prepared_structure
+        refresh_visual_support(core, context, config, selected, inputs.object_modes, inputs.translate_magnitudes,
+                               inputs.variant_targets[config], getattr(prepared.plan, 'pipe_excluded_parts', set()), prepared.plan)
+        return prepared
     hand = inputs.variant_targets[config]
     if seat_bodies is None:
         seat_bodies = plan_seat_swaps(core, context, config, selected, inputs.object_modes,
                                      inputs.structural_sources, hand, authored_parts | exhaust_parts)
     excluded = set(authored_parts) | exhaust_parts | seat_bodies.keys()
+    managed = set(excluded)
     parts = {str(instance.get("part_id") or "") for instance in core.selected_part_instances(selected)}
     parts.update(str(part) for part in selected.get("parts", ()))
     for part in parts:
         found = core.part_body_for_context(context, part)
         if found is None or core.generated_clone_excluded(part, found[0], inputs.node_mirror_map):
             excluded.add(part)
-    return prepare_structure_plan(
+    from beamxp.jbeam_structure_seats import eligible_parts, managed_slot_parts
+    managed.update(managed_slot_parts(core, selected,
+                   (inputs.authored_groups.get(config), inputs.slot_pair_plans.get(config))))
+    seat_candidates = eligible_parts(core, context, selected, excluded, managed)
+    return (planner or prepare_structure_plan)(
         core, context, config, selected, inputs.object_modes, inputs.translate_magnitudes, hand, excluded,
-        core.normalized_symmetry_tolerance_mm(conversion.get("structureSymmetryToleranceMm")) / 1000.0,
+        StructureTolerance(core.normalized_symmetry_tolerance_percent(conversion.get("structureSymmetryTolerancePercent"))),
         {mesh: source for mesh, source in inputs.structural_sources.items()
          if inputs.object_modes.get(mesh) == core.MODE_MIRROR_STRUCTURAL}, cancel_check=cancel_check,
+        seat_candidates=seat_candidates,
     )
 
 
-def prepare_jbeam_revision(core, context, conversion, *, inputs=None, cancel_check=None, progress=None):
+def prepare_jbeam_revision(core, context, conversion, *, inputs=None, cancel_check=None, progress=None,
+                           workers=None, retain_results=True):
     """Prepare all converted outputs without touching installed/build output."""
-    if conversion.get("fixJbeamStructures") is not True:
+    if not core.jbeam_fixes_enabled(conversion):
         return {}
     from beamxp.build_preparation import prepare_build_inputs
-
+    from beamxp.instance_transforms import project
+    from beamxp.jbeam_workers import JbeamWorkers, worker_count
+    context, conversion = project(core, context, conversion, cancel_check or (lambda: None))
     inputs = inputs or prepare_build_inputs(core, context, conversion)
     check = cancel_check or (lambda: None)
+    configs = sorted(inputs.variant_targets)
+    count = min(len(configs), workers or worker_count(len(configs)))
+
+    def completed(config, current, total):
+        if progress:
+            progress({"phase": "prepare_jbeam", "current": current, "total": total, "workers": count,
+                      "message": f"Preparing JBeam: {current}/{total} configurations complete"
+                                 + (f" — {config}" if config else "")})
+
+    check()
+    completed(None, 0, len(configs))
+    remote = getattr(context, "_prepare_jbeam_batch", None)
+    if count > 1:
+        if remote is not None:
+            references = remote(conversion, inputs, configs, count)
+        else:
+            import multiprocessing
+
+            from beamxp.preparation_process import _source_snapshot
+
+            # 2026-11-09: App preparation delegates to siblings owned by its
+            # parent. Other daemon callers cannot create children; stay serial.
+            if multiprocessing.current_process().daemon:
+                count = 1
+            else:
+                pool = JbeamWorkers(pickle.dumps(_source_snapshot(context), protocol=5))
+                try:
+                    references = pool.run(conversion, inputs, configs, check=check,
+                                          completed=completed, workers=count)
+                finally:
+                    pool.close()
+        if count > 1:
+            check()
+            results = {}
+            if retain_results:
+                for config, (key, directory) in references.items():
+                    check()
+                    stored_key, plan, bodies, sources = pickle.loads((directory / "structure.pickle").read_bytes())
+                    if stored_key != key:
+                        raise ValueError(f"Prepared JBeam artifact changed: {config}")
+                    results[config] = PreparedStructure(key, plan, bodies, sources, directory)
+            _prune_completed(context, {key for key, _directory in references.values()})
+            return results
     results = {}
-    for config in sorted(inputs.variant_targets):
+    for config in configs:
         check()
         results[config] = prepare_config_structure(core, context, conversion, config, inputs=inputs,
                                                   cancel_check=check)
-        if progress:
-            progress(f"Preparing JBeam: {config} ({len(results)}/{len(inputs.variant_targets)})")
+        completed(config, len(results), len(configs))
     check()
     _prune_completed(context, {result.key for result in results.values()})
-    return results
+    return results if retain_results else {}

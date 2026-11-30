@@ -55,6 +55,7 @@ def _timed_ui(label: str):
 MODE_COLORS = {
     "skip": (0.62, 0.64, 0.67),
     "translate": (0.36, 0.62, 0.92),
+    "follow": (0.36, 0.82, 0.65),
     "mirrorPosition": (0.25, 0.78, 0.82),
     "mirror": (0.95, 0.60, 0.25),
     "mirrorStructural": (0.85, 0.45, 0.75),
@@ -268,7 +269,11 @@ def derotated_matrix(matrix: np.ndarray) -> np.ndarray:
 
 def parse_dae_geometry(path: Path) -> DaeGeometry:
     tree = ET.parse(path)
-    root = tree.getroot()
+    return geometry_from_root(tree.getroot())
+
+
+def geometry_from_root(root: ET.Element) -> DaeGeometry:
+    """2026-11-18: Share composed, metre-scaled geometry with trigger attachment."""
     geoms: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     uvs, symbols, normals = {}, {}, {}
     for geom in root.iter():
@@ -414,6 +419,17 @@ class SceneData:
     texture_uv_scope: dict = field(default_factory=dict)
     normals_converted: np.ndarray | None = None
     normals_stock: np.ndarray | None = None
+    # 2026-11-25: First triangle of each fitted plate surface -> whether its
+    # converted and stock transforms reverse the COLLADA winding, respectively.
+    plate_winding: dict[int, tuple[bool, bool]] = field(default_factory=dict)
+
+    def set_plate_winding_from_stock(self, name, mirrored):
+        winding = self.plate_winding.copy()
+        for first, end, _, _ in self.groups.get(name, ()):
+            for start, (_, stock) in self.plate_winding.items():
+                if first <= start < end:
+                    winding[start] = (stock ^ mirrored, stock)
+        self.plate_winding = winding
 
     @property
     def triangle_count(self) -> int:
@@ -491,6 +507,7 @@ def build_scene(payload: dict, cache_dir: Path | None = None, *, _mesh_counts=No
     tris: list[np.ndarray] = []
     color_ids: list[np.ndarray] = []
     uv_chunks, uv1_chunks, surfaces = [], [], []
+    plate_winding = {}
     normals_conv, normals_stock = [], []
     groups: dict[str, list[tuple[int, int, int, int]]] = {}
     modes: dict[str, str] = {}
@@ -603,6 +620,7 @@ def build_scene(payload: dict, cache_dir: Path | None = None, *, _mesh_counts=No
         inst_vert_start = vert_base
         inst_tri_start = tri_base
         draw_entries = []
+        plate_entry_windings = []
         mirror_position_stock_points = []
         for entry_index, (node_matrix, gid) in enumerate(node_entries):
             verts, triangles = geometry.geoms[gid]
@@ -624,8 +642,13 @@ def build_scene(payload: dict, cache_dir: Path | None = None, *, _mesh_counts=No
             normals = getattr(geometry, "normals", {}).get(gid)
             if normals is None:
                 normals = vertex_normals(verts, triangles)
-            nc = transform_normals(normals, full_stock if mode == "mirrorPosition" else full_conv)
+            draw_matrix = full_stock if mode == "mirrorPosition" else full_conv
+            nc = transform_normals(normals, draw_matrix)
             ns = transform_normals(normals, full_stock)
+            if inst.get("plate_side"):
+                stock_reversed = bool(np.linalg.det(full_stock[:3, :3]) < 0)
+                converted_reversed = bool(np.linalg.det(draw_matrix[:3, :3]) < 0)
+                plate_entry_windings.append((converted_reversed, stock_reversed))
             draw_entries.append((conv, stock, triangles, gid, entry_bindings, nc, ns))
         if mode == "mirrorPosition" and mirror_position_stock_points:
             stock_points = np.vstack(mirror_position_stock_points)
@@ -642,10 +665,12 @@ def build_scene(payload: dict, cache_dir: Path | None = None, *, _mesh_counts=No
                 else (np.repeat(stock[:1], len(stock), axis=0), stock, triangles, gid, bindings, nc, ns)
                 for conv, stock, triangles, gid, bindings, nc, ns in draw_entries
             ]
-        for conv, stock, triangles, gid, bindings, nc, ns in draw_entries:
+        for index, (conv, stock, triangles, gid, bindings, nc, ns) in enumerate(draw_entries):
             uv = np.zeros((len(conv), 2), dtype=np.float32)
             uv1 = geometry.uvs.get(gid, {}).get(1, np.zeros_like(uv))
             for first, end, symbol in geometry.symbols.get(gid, ()):
+                if plate_entry_windings:
+                    plate_winding[tri_base + first] = plate_entry_windings[index]
                 material, uv_set = bindings.get(symbol, (symbol, 0))
                 material = next((target for original, target in inst.get("material_overrides", {}).items()
                                  if normalise(original) == normalise(material)), material)
@@ -765,6 +790,7 @@ def build_scene(payload: dict, cache_dir: Path | None = None, *, _mesh_counts=No
         uvs=np.vstack(uv_chunks),
         uvs1=np.vstack(uv1_chunks),
         surfaces=tuple(surfaces),
+        plate_winding=plate_winding,
         normals_converted=np.vstack(normals_conv),
         normals_stock=np.vstack(normals_stock),
     )
@@ -806,6 +832,8 @@ uniform vec3 palette[PALETTE_SIZE];
 uniform vec3 background;
 uniform float dimmed_opacity;
 uniform float alpha_scale;
+uniform bool diagnostic_transparency;
+uniform float transparency_distance;
 uniform sampler2D albedo;
 uniform bool use_texture;
 uniform bool pending_texture;
@@ -817,11 +845,14 @@ in float v_selected;
 in float v_dimmed;
 in vec2 v_uv;
 in vec2 v_uv1;
-out vec4 frag;
+layout(location = 0) out vec4 frag;
+layout(location = 1) out float optical_depth;
 // LAYER_FUNCTIONS
 // LIGHTING_FUNCTIONS
 void main() {
     vec3 normal = normalize(cross(dFdx(v_viewpos), dFdy(v_viewpos)));
+    // 2026-11-15: Smooth the diagnostic shell without changing normal shading.
+    if (diagnostic_transparency) normal = unit_vector(v_normal, normal);
     float diffuse = abs(normal.z);                       // headlight
     float rim = pow(1.0 - abs(normal.z), 2.0) * 0.10;
     int index = clamp(int(v_color + 0.5), 0, PALETTE_LAST);
@@ -845,9 +876,18 @@ void main() {
     }
     // Dimmed (out-of-filter) parts recede toward the background but stay solid.
     color = mix(background, color, mix(1.0, dimmed_opacity, dimmed));
-    // alpha_scale is the trigger pass painting itself half see-through; every
-    // other pass leaves it at 1.0 and so draws fully opaque.
-    frag = vec4(color, alpha_scale * texel.a);
+    float alpha = clamp(alpha_scale * texel.a, 0.0, 1.0);
+    optical_depth = 0.0;
+    if (diagnostic_transparency) {
+        // 2026-11-15: Positive, camera-relative weights favour the near shell
+        // without depending on vehicle size or triangle submission order.
+        float depth = max(-v_viewpos.z / transparency_distance, 0.01);
+        float weight = clamp(1.0 / pow(depth, 4.0), 0.01, 32.0);
+        frag = vec4(color * alpha, alpha) * weight;
+        optical_depth = -log(max(1.0 - alpha, 0.00001));
+    } else {
+        frag = vec4(color, alpha_scale * texel.a);
+    }
 }
 """
 
@@ -995,6 +1035,10 @@ class GLRenderer:
         from beamxp.preview_texture_renderer import TextureRenderer
 
         self.textures = TextureRenderer(self)
+        from beamxp.preview_structures import StructureRenderer
+        self.structures = StructureRenderer(self)
+        from beamxp.preview_transparency import DiagnosticTransparency
+        self.transparency = DiagnosticTransparency(self)
         bind_layers(self.prog, None, {})
         bind_layers(self.pick_prog, None, {})
         self._vbo_uv = None
@@ -1453,6 +1497,7 @@ class GLRenderer:
     def _ensure_fbo(self, width: int, height: int) -> None:
         if (width, height) == self.size and self._fbo is not None:
             return
+        self.transparency.release()
         for fbo in (self._fbo_ms, self._fbo):
             if fbo is not None:
                 fbo.release()
@@ -1510,6 +1555,7 @@ class GLRenderer:
         distance: float,
         show_stock: bool = False,
         show_textures: bool = False,
+        show_structures: bool = False,
         background: tuple[float, float, float] = PREVIEW_BACKGROUND,
     ):
         from PIL import Image
@@ -1540,15 +1586,22 @@ class GLRenderer:
 
         vao = self._vao_stock if show_stock else self._vao_conv
         self.prog["use_texture"].value = False
+        self.prog["alpha_scale"].value = 1.0
         if vao is not None and self._index_count:
-            # Solid geometry: depth writes stay on for correct sorting.
             self.prog["mvp"].write(mvp.T.copy().tobytes())
             self.prog["view"].write(view.astype(np.float32).T.copy().tobytes())
-            if show_textures:
+            if show_structures and self.structures.model is not None:
+                with self.transparency.surfaces(fbo, distance) as translucent_fbo:
+                    if show_textures:
+                        self.textures.render(show_stock, view, translucent_fbo, diagnostic=True)
+                    else:
+                        vao.render(mode=self._moderngl.TRIANGLES, vertices=self._index_count)
+            elif show_textures:
                 self.textures.render(show_stock, view, fbo)
             else:
                 vao.render(mode=self._moderngl.TRIANGLES, vertices=self._index_count)
         self.prog["use_texture"].value = False
+        self.prog["alpha_scale"].value = 1.0
 
         # Trigger boxes last and half see-through, with depth writes off. Last
         # so they blend over the geometry they surround rather than depending
@@ -1588,6 +1641,12 @@ class GLRenderer:
             outline_vao.render(mode=self._moderngl.LINES, vertices=self._outline_index_count)
             self.ctx.enable(self._moderngl.DEPTH_TEST)
 
+        if show_structures:
+            aliases = self.scene.alias_to_mesh if self.scene is not None else {}
+            selection = {aliases.get(name, name) for name in self._selected_names}
+            visible = ({aliases.get(name, name) for name in visible_group_names(self.scene, self._visible_names, False)}
+                       if self.scene is not None and self._visible_names is not None else None)
+            self.structures.draw(mvp, width, height, selection, show_stock, visible)
         if self._fbo_ms is not None:
             self.ctx.copy_framebuffer(self._fbo, self._fbo_ms)
         data = self._fbo.read(components=3)
@@ -1685,7 +1744,7 @@ class MeshPreview:
     Exposes the same set_visible_ids/set_selected_ids API the old
     bounding-box viewer had (ids are mesh names), plus show_scene()."""
 
-    def __init__(self, parent) -> None:
+    def __init__(self, parent, *, diagnostics=None) -> None:
         import tkinter as tk
         from tkinter import ttk
 
@@ -1698,6 +1757,9 @@ class MeshPreview:
         self.dimmed_ids: set[str] = set()
         self.show_stock = False
         self.show_textures = False
+        self.show_structures = False
+        self.on_structure_toggle = None
+        self._structure_snapshot = None
         self._texture_upload_generation = 0
         self._texture_materials = ()
         self._correction_status = "Preparing textures"
@@ -1742,6 +1804,12 @@ class MeshPreview:
             variable=self.stock_var,
             command=self._toggle_stock,
         ).pack(side="right", padx=(0, 10))
+        self.structure_var = tk.BooleanVar(value=False)
+        # 2026-11-15: Reserve the status width so pending/failed feedback is
+        # visible beside the toggle without resizing the preview or diagnostics.
+        self.structure_label_var = tk.StringVar(value='JBeam / Nodes')
+        ttk.Checkbutton(toolbar, textvariable=self.structure_label_var, width=24, variable=self.structure_var,
+                        command=self._toggle_structures).pack(side="right", padx=(0, 10))
         from beamxp.preview_vehicle_state import RENDER_STATES
         self.render_state_var = tk.StringVar(value="Untextured")
         render_mode = ttk.Combobox(toolbar, textvariable=self.render_state_var,
@@ -1752,12 +1820,26 @@ class MeshPreview:
         self.canvas = tk.Canvas(self.frame, width=420, height=420, background="#131519", highlightthickness=1)
         self.canvas.grid(row=1, column=0, sticky="nsew")
         self.texture_status_var = tk.StringVar(value="")
-        ttk.Label(self.frame, textvariable=self.texture_status_var, foreground="#888888").grid(row=2, column=0, sticky="w")
         self._image_item = self.canvas.create_image(0, 0, anchor="nw")
+        self.structure_status_var = tk.StringVar(value='')
+        self.trigger_status_var = tk.StringVar(value='')
+        self.fitment_status_var = tk.StringVar(value='')
+        if diagnostics is None:
+            from beamxp.preview_diagnostics import PreviewDiagnostics
+
+            diagnostics = PreviewDiagnostics(self.frame)
+            diagnostics.grid(row=2, column=0, sticky="ew")
+        self.diagnostics = diagnostics
+        diagnostics.attach("textures", self.texture_status_var)
+        diagnostics.attach("structures", self.structure_status_var, enabled=lambda: self.show_structures)
+        diagnostics.attach('triggers', self.trigger_status_var)
+        diagnostics.attach('fitments', self.fitment_status_var)
         self._message_item = self.canvas.create_text(
             12, 12, anchor="nw", fill="#9aa3ab", text="", font=("Segoe UI", 9)
         )
         self.canvas.bind("<Configure>", lambda _e: self.request_render())
+        self.canvas.bind('<Motion>', self._structure_hover)
+        self.canvas.bind('<Leave>', lambda _event: self._structure_legend())
         self.canvas.bind("<ButtonPress-1>", lambda e: self._start_drag(e, "rotate"))
         self.canvas.bind("<B1-Motion>", self._drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_left_release)
@@ -1782,10 +1864,16 @@ class MeshPreview:
 
     def destroy(self) -> None:
         self._texture_upload_generation += 1
+        self.diagnostics.detach("textures")
+        self.diagnostics.detach("structures")
+        self.diagnostics.detach('triggers')
+        self.diagnostics.detach('fitments')
         if getattr(self, "_texture_upload_preparer", None) is not None:
             self._texture_upload_preparer.close()
         try:
             self.renderer.textures.cancel_uploads()
+            self.renderer.structures.release()
+            self.renderer.transparency.release()
             self.renderer.ctx.release()
         except Exception:
             pass
@@ -1796,6 +1884,25 @@ class MeshPreview:
         self.canvas.itemconfigure(self._message_item, text=text if self.scene is None else "")
 
     # --- scene management -------------------------------------------------
+    def update_scene_pose(self, scene) -> bool:
+        # 2026-11-19: A resident pose edit keeps materials, uploads, camera and
+        # indices alive. Only the changed vertex/normal/colour ranges are sent.
+        if not self.renderer._update_scene_buffers(scene):
+            return False
+        self.scene = scene
+        # 2026-11-24: Moving a stock piece out of a corrected layout can also
+        # change its material. Rebind only if it actually used a corrected map.
+        source_meshes = frozenset(getattr(scene, 'pose_source_texture_meshes', ())).intersection(
+            getattr(scene, 'immediate_pose_meshes', ()))
+        if (source_meshes and getattr(self, '_texture_materials', ()) and
+                any('uncorrected_key' in material and (material['key'] != material['uncorrected_key']
+                    or material.get('layers') is not material.get('uncorrected_layers'))
+                    and scene.alias_to_mesh.get(surface.mesh, surface.mesh) in source_meshes
+                    for surface, material in self.renderer.textures.matches)):
+            self.set_texture_materials(self._texture_materials, pending=True)
+        self.request_render()
+        return True
+
     def show_scene(
         self,
         scene: SceneData,
@@ -1807,6 +1914,16 @@ class MeshPreview:
         with _timed_ui("MeshPreview.show_scene"):
             self._texture_upload_generation += 1
             self.scene = scene
+            if hasattr(self, 'fitment_status_var'):
+                missing = (getattr(scene, 'texture_payload', None) or {}).get('inactive_unpositioned', {})
+                by_reason = {}
+                for mesh, reason in sorted(missing.items()):
+                    by_reason.setdefault(reason, []).append(mesh)
+                self.fitment_status_var.set('\n'.join(f"{', '.join(meshes)} — {reason}" for reason, meshes in by_reason.items()))
+            if hasattr(self, 'trigger_status_var'):
+                payload = getattr(scene, 'texture_payload', None) or {}
+                unresolved = [str(box['id']) for box in payload.get('trigger_boxes', []) if box.get('follow_unresolved')]
+                self.trigger_status_var.set('Follow attachment unresolved (kept in place): ' + ', '.join(unresolved) if unresolved else '')
             # 2026-11-07: A worker-prepared edit already has its final materials;
             # binding the old set first can evict maps that are still needed.
             ready = getattr(scene, "prepared_texture_result", None)
@@ -1836,6 +1953,8 @@ class MeshPreview:
         self.visible_ids = set(object_ids) if object_ids is not None else None
         if self.scene is not None:
             self.renderer.set_visible(self.visible_ids)
+        if getattr(self, 'show_structures', False):
+            self._structure_legend()
         if reset:
             self.reset_view()
         else:
@@ -1846,6 +1965,8 @@ class MeshPreview:
         if self.scene is not None:
             self.renderer.set_selection(self.selected_ids)
             self.request_render()
+        if getattr(self, 'show_structures', False):
+            self._structure_legend()
 
     def set_dimmed_ids(self, object_ids) -> None:
         self.dimmed_ids = set(object_ids)
@@ -1866,6 +1987,52 @@ class MeshPreview:
     def _toggle_stock(self) -> None:
         self.show_stock = bool(self.stock_var.get())
         self.request_render()
+
+    def _toggle_structures(self):
+        self.show_structures = bool(self.structure_var.get())
+        if not self.show_structures:
+            self.structure_label_var.set('JBeam / Nodes')
+        self.diagnostics.refresh()
+        if self.on_structure_toggle:
+            self.on_structure_toggle()
+        self.request_render()
+
+    def set_structure_preview(self, model, message='', *, state='ready'):
+        if label := getattr(self, 'structure_label_var', None):
+            label.set({'working': 'JBeam / Nodes (working)', 'failed': 'JBeam / Nodes (failed)'}.get(state, 'JBeam / Nodes'))
+        self.renderer.structures.set_model(model)
+        self._structure_message = message
+        self._structure_legend_key = None
+        self._structure_legend()
+        self.request_render()
+
+    def _structure_legend(self):
+        model = self.renderer.structures.model
+        message = getattr(self, '_structure_message', '')
+        if model is not None:
+            from beamxp.jbeam_preview_status import coverage_text
+            aliases = self.scene.alias_to_mesh if self.scene is not None else {}
+            selected = frozenset(aliases.get(name, name) for name in self.selected_ids)
+            # 2026-11-17: A relocated mesh can answer to the opposite table
+            # row. Use that row's binding result only when it has no own result.
+            rows = getattr(self.scene, 'pick_to_row', {})
+            selected = frozenset(rows.get(name, name) if name not in (model.outcomes or {}) else name for name in selected)
+            visible = (frozenset(aliases.get(name, name) for name in visible_group_names(self.scene, self.visible_ids, False))
+                       if self.scene is not None and self.visible_ids is not None else None)
+            key = id(model), selected, visible
+            if getattr(self, '_structure_legend_key', None) != key:
+                self._structure_legend_text = coverage_text(model, selected, visible)
+                self._structure_legend_key = key
+            message = self._structure_legend_text
+        self.structure_status_var.set(message)
+
+    def _structure_hover(self, event):
+        if self.show_structures:
+            message = self.renderer.structures.hover(event.x, event.y)
+            if message:
+                self.structure_status_var.set(message)
+            else:
+                self._structure_legend()
 
     def _set_render_state(self, _event=None) -> None:
         self._texture_upload_generation += 1
@@ -1907,7 +2074,9 @@ class MeshPreview:
         def finished(*, success=True):
             # 2026-11-08: Keep the grey presentation until every final map is
             # resident. Partial preparation/upload must not reveal a mixture.
-            if not pending and success:
+            # 2026-11-15: An edit may start while these maps upload. Its mask
+            # belongs to the newer request, even before that scene arrives.
+            if not pending and success and not self._texture_pending:
                 self.set_texture_correction_pending(())
             if not pending and self.on_texture_progress is not None:
                 self.on_texture_progress(1.)
@@ -2171,6 +2340,7 @@ class MeshPreview:
                 distance=self.distance,
                 show_stock=self.show_stock,
                 show_textures=self.show_textures,
+                show_structures=self.show_structures,
             )
         except Exception as exc:  # keep the GUI alive on driver hiccups
             self.set_message(f"render failed: {exc}")

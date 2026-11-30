@@ -316,12 +316,27 @@ def test_automatic_fix_keeps_unsupported_mode_validation(tmp_path, monkeypatch):
         repair.repairs(parser, ctx, {"parts": {MESH: {"mode": core.MODE_MIRROR_STRUCTURAL}}})
 
 
-def test_stock_percheron_fingerprint_matches_native_verified_source():
+def test_stock_percheron_origin_matches_verified_source_revision():
     archive = Path("G:/SteamLibrary/steamapps/common/BeamNG.drive/content/vehicles/percheron.zip")
     if not archive.is_file():
         pytest.skip("Percheron source archive is not installed")
     root = core.parse_dae(archive, "vehicles/percheron/percheron.dae").getroot()
-    assert repair._source_fingerprint(root, MESH, PIVOT) == repair._KNOWN_SOURCE_REPAIRS[MESH]["fingerprint"]
-    repaired_root = copy.deepcopy(root)
-    repair.normalize_tree(repaired_root, MESH, PIVOT)
-    assert repair._source_fingerprint(repaired_root, MESH, PIVOT) != repair._KNOWN_SOURCE_REPAIRS[MESH]["fingerprint"]
+    fingerprint = repair._source_fingerprint(root, MESH, PIVOT)
+    broken = repair._KNOWN_SOURCE_REPAIRS[MESH]["fingerprint"]
+    # 2026-11-10: BeamNG 0.40.5 centres the switch vertices and places its DAE
+    # node at the prop pivot. Keep the old repair fingerprint exclusive to the
+    # broken source; future unverified revisions still fail this integration check.
+    fixed = "817cee6e6661f8c346eaa68bf478f3908c280ce2931c206ca199360dd27f90fb"
+    assert fingerprint in {broken, fixed}, "Percheron source changed; verify its prop origin before accepting it"
+    ctx = context({"shifter": prop()})
+    ctx.source_zip = archive
+    ctx.objects[MESH] = SimpleNamespace(id=MESH, dae_path="vehicles/percheron/percheron.dae", dae_source_zip=None)
+    assert repair.automatic_repairs(core, ctx) == ({MESH: PIVOT} if fingerprint == broken else {})
+    if fingerprint == broken:
+        repaired_root = copy.deepcopy(root)
+        repair.normalize_tree(repaired_root, MESH, PIVOT)
+        assert repair._source_fingerprint(repaired_root, MESH, PIVOT) != broken
+    else:
+        matrix, points, _geometry = node_art(root)
+        np.testing.assert_allclose(matrix[:3, 3], PIVOT, atol=5e-5)
+        assert np.max(np.abs(points)) < .02

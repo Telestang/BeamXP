@@ -11,7 +11,7 @@ from __future__ import annotations
 import inspect
 import unittest
 
-from beamxp.hand_drive_ui import layout
+from beamxp.hand_drive_ui import exhaust_workflow, layout, steering_workflow
 from beamxp.hand_drive_ui.build_and_preview import BuildAndPreviewMixin
 from beamxp.hand_drive_ui.vehicle_workflow import VehicleWorkflowMixin
 
@@ -74,7 +74,7 @@ class VehicleButtonGatingTests(unittest.TestCase):
         app = Harness(context=object())
         app._set_load_busy(True)
         self.assertEqual(app.states(), {"disabled"})
-        self.assertEqual(app.open_button.state, "disabled")
+        self.assertEqual(app.open_button.state, "normal")
         app._set_load_busy(False)
         self.assertEqual(app.states(), {"normal"})
         self.assertEqual(app.open_button.state, "normal")
@@ -106,7 +106,9 @@ class VehicleButtonGatingTests(unittest.TestCase):
     def test_every_named_button_is_one_the_layout_really_builds(self) -> None:
         # The refresh skips names it cannot find, so a typo in the tuple would
         # quietly leave that button ungated instead of raising.
-        source = inspect.getsource(layout)
+        # 2026-11-11: Layout delegates the steering-reference controls to
+        # SteeringWorkflowMixin; both constructors must remain covered.
+        source = inspect.getsource(layout) + inspect.getsource(steering_workflow) + inspect.getsource(exhaust_workflow)
         for name in Harness.VEHICLE_BUTTONS:
             self.assertIn(f"self.{name} = ", source, f"{name} is not built by the layout")
 

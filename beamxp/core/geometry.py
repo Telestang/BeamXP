@@ -236,6 +236,18 @@ def mirror_rotation_matrix_x(matrix: list[list[float]]) -> list[list[float]]:
     return out
 
 
+def euler_yxz_from_matrix3(matrix: list[list[float]]) -> tuple[float, float, float]:
+    """2026-11-19: Invert Ry * Rx * Rz, the flexbody initial rotation."""
+    x = math.asin(max(-1.0, min(1.0, -matrix[1][2])))
+    if abs(math.cos(x)) > 1e-8:
+        y = math.atan2(matrix[0][2], matrix[2][2])
+        z = math.atan2(matrix[1][0], matrix[1][1])
+    else:
+        y = math.atan2(-matrix[2][0], matrix[0][0])
+        z = 0.0
+    return math.degrees(x), math.degrees(y), math.degrees(z)
+
+
 def euler_from_matrix3(matrix: list[list[float]]) -> tuple[float, float, float]:
     sy = max(-1.0, min(1.0, -matrix[2][0]))
     y = math.asin(sy)

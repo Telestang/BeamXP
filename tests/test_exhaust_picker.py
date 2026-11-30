@@ -35,7 +35,7 @@ def test_table_pick_uses_inventory_even_when_preview_is_empty(double_click, has_
     app._schedule_mesh_scene = Mock()
     callback = app._part_double_click if double_click else app._part_click
     assert callback(SimpleNamespace(x=20, y=40)) == 'break'
-    assert app.conversion['exhaustReroute']['mesh'] == 'hopper_exhaust'
+    assert app.conversion['exhaustReroute']['pipes'][0]['mesh'] == 'hopper_exhaust'
     assert app.conversion['exhaustReroute']['enabled']
     assert not app._exhaust_picking
     app._schedule_mesh_scene.assert_called_once_with(immediate=True)

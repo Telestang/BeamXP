@@ -97,6 +97,27 @@ class TriggerPlacementScopeTests(unittest.TestCase):
             app._prepare_trigger_data(context, ("raised",), {})
         self.assertEqual(owners.call_args.args[-1]["ref"], (1.0, 2.0, 0.0))
 
+    def test_follow_uses_fitted_answer_before_legacy_records_in_preview_and_generation(self):
+        from beamxp.trigger_follow import FollowOwner
+
+        context = scoped_context()
+        selected = core.selected_parts_for_config(context, "road")
+        nodes = core.selected_node_positions_for_config(context, "road")
+        body = core.part_body_for_context(context, "controls")[0]
+        fitted = {"id": "switch", "at": [1.2, .3, -.4], "mode": "follow", "host": "button"}
+        legacy = {**fitted, "at": [9.2, .3, -.4], "host": "old_button"}
+        owner = FollowOwner({"host": "button", "mode": "mirror", "transform": [
+            [-1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]})
+        for records, host in (([fitted, legacy], "button"), ([legacy], "old_button")):
+            conversion = {"triggers": records}
+            with self.subTest(host=host), patch("beamxp.trigger_follow.resolve", return_value=owner) as resolve:
+                box = core.preview_trigger_boxes(context, conversion, selected)[0]
+                self.assertEqual(box["follow"], owner.data)
+                self.assertEqual(box["vertices"][0][0], -box["vertices_stock"][0][0])
+                self.assertEqual(core.trigger_modes_for_part(conversion, context, body, nodes, core.HAND_RHD,
+                                                            selected=selected)["switch"], owner)
+                self.assertEqual([call.kwargs["record"]["host"] for call in resolve.call_args_list], [host, host])
+
     def test_old_choices_follow_each_resolved_position_without_losing_offsets(self):
         context = scoped_context()
         saved = [{"id": "switch", "at": [9.2, 0.3, -0.4],

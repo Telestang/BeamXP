@@ -56,6 +56,62 @@ class Harness(ConversionPreparationMixin, TexturePreparationMixin, BuildAndPrevi
         callback()
 
 
+def test_jbeam_counts_advance_only_current_foreground_preparation():
+    app = Harness()
+    app._advance_progress = Mock()
+    app._schedule_conversion_preparation()
+    key = app._conversion_notification_key()
+    progress = {"progress": {"phase": "prepare_jbeam", "current": 2, "total": 4, "message": "2/4"}}
+    app._handle_conversion_preparation_done((key, progress, None))
+    app._advance_progress.assert_not_called()
+    app._foreground_preparation_key = app._conversion_preparation_key
+    app._handle_conversion_preparation_done((key, progress, None))
+    app._advance_progress.assert_called_once_with(.125)
+    app._handle_conversion_preparation_done((key, {"configs": 4}, None))
+    assert app._advance_progress.call_args.args == (.25,)
+    app._handle_conversion_preparation_done((key, progress, None))
+    assert app._advance_progress.call_count == 2
+
+
+def test_generation_progress_uses_remaining_preparation_share_and_stays_quiet_in_background():
+    app = Harness()
+    app._advance_progress = Mock()
+    app._schedule_conversion_preparation()
+    key = app._conversion_notification_key()
+    progress = {"progress": {"phase": "prepare_generated", "current": 2, "total": 4,
+                             "preparation_fraction": .8, "message": "Preparing configurations 2/4"}}
+    app._handle_conversion_preparation_done((key, progress, None))
+    app._advance_progress.assert_not_called()
+    app._foreground_preparation_key = app._conversion_preparation_key
+    app._handle_conversion_preparation_done((key, progress, None))
+    app._advance_progress.assert_called_once_with(.2)
+    app._handle_conversion_preparation_done((key, {"configs": 4}, None))
+    assert app._advance_progress.call_args.args == (.25,)
+
+
+def test_texture_counts_reach_only_the_adopting_build_status():
+    app = Harness()
+    app._advance_progress = Mock()
+    app._schedule_conversion_preparation()
+    key = app._conversion_notification_key()
+    progress = {"progress": {"phase": "detect_surgery_glyphs", "current": 1, "total": 2,
+                             "message": "Checked glyphs for 1/2 material groups"}}
+    app._handle_conversion_preparation_done((key, progress, None))
+    app.status_var.set.assert_not_called()
+    app._foreground_preparation_key = app._conversion_preparation_key
+    begin(app, app.context, cancellable=True)
+    app._handle_conversion_preparation_done((key, progress, None))
+    app.status_var.set.assert_called_once_with("Stage 1/8 — Glyph detection — 1/2 material groups checked")
+    app._handle_conversion_preparation_done((key, {"progress": "Reusing prepared texture correction"}, None))
+    app.status_var.set.assert_called_with("Stage 1/8 — Reusing prepared texture correction")
+    app._handle_conversion_preparation_done((key, {"progress": {
+        "phase": "correct_textures", "completed_groups": 3, "texture_groups": 7, "remaining_corrections": 8,
+        "workers": 1}}, None))
+    app.status_var.set.assert_called_with("Stage 1/8 — Texture correction — 3/7 groups complete, "
+                                         "8 map corrections remaining (1 worker)")
+    app._advance_progress.assert_not_called()
+
+
 @pytest.mark.parametrize("change", ["mesh", "config", "disable_structures", "vehicle"])
 def test_latest_edit_replaces_debounce_and_cancels_obsolete_preparation(change):
     app = Harness()
@@ -138,11 +194,13 @@ def test_build_busy_detaches_preview_presentation_without_cancelling_shared_work
 
 def test_build_before_debounce_captures_exact_context_conversion_and_destination(monkeypatch):
     app = Harness()
+    app._save_config_before_build = Mock()
     app._schedule_conversion_preparation()
     callback = app._conversion_preparation_after
     app._conversion_preparer.reset_mock()
     prepared = Future()
-    prepared.set_result({"configs": 2})
+    prepared_result = {"configs": 2, "buildPreparation": {"key": "prepared-scope"}}
+    prepared.set_result(prepared_result)
     app._conversion_preparer.submit.return_value = prepared
     adopted_service = app._conversion_preparer
     app._mods_folder = lambda: Path("C:/mods")
@@ -164,6 +222,7 @@ def test_build_before_debounce_captures_exact_context_conversion_and_destination
     monkeypatch.setattr(build_and_preview.core, "build_batch", build)
     context = app.context
     app._start_build(install=True)
+    app._save_config_before_build.assert_called_once_with()
     assert callback in app.cancelled_callbacks
     assert app._conversion_preparation_after is None
     expected = deepcopy(app.conversion)
@@ -183,8 +242,10 @@ def test_build_before_debounce_captures_exact_context_conversion_and_destination
     assert build.call_args.args == (context, expected)
     assert build.call_args.kwargs["mods_folder"] == Path("C:/mods")
     assert build.call_args.kwargs["install"] is True
+    assert build.call_args.kwargs["save_project_config"] is False
+    assert build.call_args.kwargs["prepared_build"] == prepared_result["buildPreparation"]
     assert app.worker_queue.get_nowait() == ("conversion_preparation_done", (
-        app._conversion_notification_key(), {"configs": 2}, None))
+        app._conversion_notification_key(), prepared_result, None))
     assert app.worker_queue.get_nowait() == ("foreground_event", (app._foreground_job, "build_success", "built"))
 
 

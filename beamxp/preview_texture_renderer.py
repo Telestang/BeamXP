@@ -11,12 +11,13 @@ import numpy as np
 
 from beamxp.core.texture_cache import decoded_texture_cache
 from beamxp.preview_layers import bind_layers, gpu_keys
-from beamxp.preview_materials import normalise
+from beamxp.preview_materials import enabled, normalise
 from beamxp.preview_texture_budget import (
     TextureAllocation,
     allocate_textures,
     texture_requirements,
 )
+from beamxp.preview_texture_edits import correction_meshes
 from beamxp.preview_texture_uploads import (
     TextureUploadPreparation,
     UploadRequest,
@@ -27,6 +28,14 @@ from beamxp.preview_vehicle_state import RENDER_STATES
 # 2026-10-28: The Store minimum is 4 GiB VRAM. Reserve at most half for
 # preview textures, leaving room for framebuffers, geometry and the desktop.
 GPU_BYTES = 2 * 1024**3
+
+
+def _plate_culling(material):
+    if not material.get("plate_side"):
+        return False, False
+    recipe = material.get("recipe", {})
+    return tuple(not enabled(view.get("material", {}).get("doubleSided"))
+                 for view in (recipe, material.get("stock_recipe", recipe)))
 
 
 class TextureRenderer:
@@ -102,7 +111,7 @@ class TextureRenderer:
                 if meshes & changed_meshes:
                     centers = tuple(vertices[points].mean(axis=0) for vertices in (scene.verts_converted, scene.verts_stock))
                     batch = self.batches[index]
-                    self.batches[index] = (*batch[:5], centers, batch[6])
+                    self.batches[index] = (*batch[:5], centers, *batch[6:])
 
     def set_materials(self, materials):
         self.materials = materials
@@ -121,7 +130,7 @@ class TextureRenderer:
                 layers.append(plans[id(plan)])
             signatures[id(material)] = (pickle.dumps({field: material.get(field) for field in (
                 "key", "stock_key", "uncorrected_key", "size", "stock_size", "cutoff", "translucent")},
-                protocol=5), *layers)
+                protocol=5), *layers, _plate_culling(material))
             for node in material["nodes"]:
                 for state in material.get("states", RENDER_STATES[1:]):
                     identity = (material["source_zip"], material["dae_member"], node, material["material"],
@@ -130,6 +139,8 @@ class TextureRenderer:
         bindings, bound_signatures = {}, {}
         # 2026-10-27: A source reused by an unreflected placement keeps its
         # original material even if another placement has a corrected variant.
+        eligible = correction_meshes(self.scene)
+
         def matches(state):
             result = []
             for surface in self.scene.surfaces if self.scene else ():
@@ -137,7 +148,12 @@ class TextureRenderer:
                 material = material_index.get((*identity, getattr(surface, "plate_side", ""), state)) or material_index.get((*identity, "", state))
                 if material is None:
                     continue
-                original = "uncorrected_key" in material and self.scene.modes.get(surface.mesh) not in {"mirror", "mirrorStructural"}
+                mesh = self.scene.alias_to_mesh.get(surface.mesh, surface.mesh)
+                original = "uncorrected_key" in material and (
+                    self.scene.modes.get(surface.mesh) not in {"mirror", "mirrorStructural"}
+                    or eligible is not None and mesh not in eligible
+                    or getattr(self.scene, "texture_payload", {}).get("instance_texture_fixes", {}).get(surface.mesh) is False
+                    and mesh not in getattr(self.scene, "corrected_geometry_meshes", ()))
                 key = (*identity, getattr(surface, "plate_side", ""), state, original)
                 signature = signatures[id(material)]
                 cached = bindings.get(key) or self._bindings.get(key)
@@ -298,7 +314,10 @@ class TextureRenderer:
             signature = self._draw_plan_signatures.get(id(material))
             if signature is None:
                 signature = self._draw_plan_signatures[id(material)] = json.dumps(plans, sort_keys=True)
-            identity = (keys, material["cutoff"], material["translucent"], signature)
+            plate_surfaces = (None, None)
+            if surface.first in scene.plate_winding:
+                plate_surfaces = tuple(surface.first if cull else None for cull in _plate_culling(material))
+            identity = (keys, material["cutoff"], material["translucent"], signature, plate_surfaces)
             plans_by_group[identity] = plans
             groups.setdefault(identity, []).append(indices)
             meshes_by_group.setdefault(identity, set()).add(surface.mesh)
@@ -313,11 +332,11 @@ class TextureRenderer:
         self.batches = []
         self._batch_points, self._batch_meshes = [], []
         for identity, indices in groups.items():
-            key, cutoff, translucent, _signature = identity
+            key, cutoff, translucent, _signature, plate_surfaces = identity
             triangles = scene.triangles[np.concatenate(indices)]
             points = triangles.reshape(-1)
             centers = tuple(vertices[points].mean(axis=0) for vertices in (scene.verts_converted, scene.verts_stock))
-            self.batches.append((key, cutoff, translucent, offset, points.size, centers, plans_by_group[identity]))
+            self.batches.append((key, cutoff, translucent, offset, points.size, centers, plans_by_group[identity], plate_surfaces))
             self._batch_points.append(points)
             self._batch_meshes.append(meshes_by_group[identity])
             chunks.append(points)
@@ -328,7 +347,7 @@ class TextureRenderer:
         if data.nbytes:
             self.ibo.write(data.tobytes())
 
-    def render(self, stock, view, fbo, *, picking=False):
+    def render(self, stock, view, fbo, *, picking=False, diagnostic=False):
         if not self.vaos:
             return
         vao = (self.pick_vaos if picking else self.vaos)[int(stock)]
@@ -355,21 +374,34 @@ class TextureRenderer:
         # 2026-10-26: Blend transparent material batches back to front after
         # opaque surfaces. Depth writes stay off for the transparent pass.
         ordered = sorted(self.batches, key=lambda b: (b[2], float(view[2, :3] @ b[5][int(stock)])))
-        for key, cutoff, translucent, first, count, _centers, plans in ordered:
+        for key, cutoff, translucent, first, count, _centers, plans, plate_surfaces in ordered:
             plan = plans[int(stock)]
             bind_layers(program, plan, self.resident)
             if not plan:
                 self.resident[key[int(stock)]][0].use(location=0)
             program["alpha_cutoff"].value = cutoff
-            if not picking:
+            if not picking and not diagnostic:
                 gl = self.owner._moderngl
                 blend = plan.get("blend") if plan else "LerpAlpha"
                 self.ctx.blend_func = ((gl.SRC_ALPHA, gl.ONE) if blend == "AddAlpha" else
                                        (gl.DST_COLOR, gl.ZERO) if blend == "Mul" else
                                        (gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA))
-            fbo.depth_mask = picking or not translucent
-            vao.render(vertices=count, first=first)
-        fbo.depth_mask = True
-        if not picking:
+            fbo.depth_mask = picking or (not diagnostic and not translucent)
+            winding = self.scene.plate_winding.get(plate_surfaces[int(stock)])
+            if winding is not None:
+                # 2026-11-25: The EU R4 backing occupies the same sheet as the
+                # print. Respect the material's sidedness in both draw and pick.
+                self.ctx.front_face = "cw" if winding[int(stock)] else "ccw"
+                self.ctx.cull_face = "back"
+                self.ctx.enable(self.owner._moderngl.CULL_FACE)
+                try:
+                    vao.render(vertices=count, first=first)
+                finally:
+                    self.ctx.disable(self.owner._moderngl.CULL_FACE)
+                    self.ctx.front_face = "ccw"
+            else:
+                vao.render(vertices=count, first=first)
+        fbo.depth_mask = not diagnostic
+        if not picking and not diagnostic:
             self.ctx.blend_func = self.owner._moderngl.SRC_ALPHA, self.owner._moderngl.ONE_MINUS_SRC_ALPHA
         program["use_texture"].value = False

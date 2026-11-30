@@ -1,20 +1,48 @@
 """2026-09-10: Small CPU geometry queries for transform recommendations."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from xml.etree.ElementTree import Element, ParseError, SubElement
 
 import numpy as np
 from scipy.spatial import ConvexHull, QhullError, cKDTree
 
 from beamxp import transform_helpers
+from beamxp.core.surfaces import surface_distance
 
+from .recommendation_archives import source_archive_session
 from .shared import core
 
 NS = {"c": "http://www.collada.org/2005/11/COLLADASchema"}
 
 
+def _dae_inputs(context, source, path):
+    # 2026-11-11: Analysis only reads these elements. Exporters still receive
+    # fresh mutable parse_dae trees. Keep a bounded set for successive queries
+    # of different meshes in the same archive, including appearance upgrades.
+    try:
+        stat = source.stat()
+        stamp = stat.st_size, stat.st_mtime_ns
+    except OSError:
+        stamp = None
+    key = source, path, stamp
+    cache = getattr(context, "_recommendation_dae_inputs", None)
+    if cache is None:
+        cache = context._recommendation_dae_inputs = OrderedDict()
+    if key not in cache:
+        reader = getattr(context, "_recommendation_dae_reader", None)
+        root = (reader(source, path, stamp) if reader is not None else core.parse_dae(source, path)).getroot()
+        cache[key] = (core.dae_unit_scale(root),
+                      {g.get("id"): g for g in root.findall("c:library_geometries/c:geometry", NS)},
+                      {alias: node for node in root.findall(".//c:node", NS) for alias in core.dae_node_aliases(node)}, {})
+    cache.move_to_end(key)
+    while len(cache) > 4:
+        cache.popitem(last=False)
+    return cache[key]
+
+
 def geometry_for_ids(context, ids, *, appearance=False):
-    """Read only requested geometries; cache arrays without retaining XML trees."""
+    """2026-11-11: Decode requested geometry through a bounded source index."""
     # 2026-11-05: Equipped optional parts can have inherited rotation/scale and
     # prop rest poses. Their source provider supplies actual world surfaces;
     # centre-aligning a generic DAE cloud cannot reproduce those placements.
@@ -30,17 +58,19 @@ def geometry_for_ids(context, ids, *, appearance=False):
     for mesh in sorted(set(ids)):
         if (mesh not in cache or appearance and "appearance" not in cache[mesh]) and mesh in keys:
             groups.setdefault(keys[mesh], []).append(mesh)
+    with source_archive_session(context):
+        _populate_geometry(context, groups, files, cache, appearance)
+    return {mesh: cache[mesh] for mesh in ids if mesh in cache}
+
+
+def _populate_geometry(context, groups, files, cache, appearance):
+    # 2026-11-11: One grouped query reuses archive directories while the
+    # existing bounded DAE index keeps parsed data for subsequent queries.
     for key, meshes in groups.items():
         try:
-            tree = core.parse_dae(*files[key])
+            unit, geoms, nodes, arrays = _dae_inputs(context, *files[key])
         except (OSError, ValueError, KeyError, ParseError):
             continue
-        root = tree.getroot()
-        unit = core.dae_unit_scale(root)
-        geoms = {g.get("id"): g for g in root.findall("c:library_geometries/c:geometry", NS)}
-        nodes = {alias: node for node in root.findall(".//c:node", NS)
-                 for alias in core.dae_node_aliases(node)}
-        arrays = {}
         for mesh in meshes:
             node = nodes.get(mesh)
             preview = context.preview_by_id.get(mesh)
@@ -65,9 +95,12 @@ def geometry_for_ids(context, ids, *, appearance=False):
                     arrays[geometry_id] = (
                         np.asarray(core.geometry_position_points(geometry), dtype=float).reshape((-1, 3)),
                         transform_helpers.geometry_surface_triangles(_position_geometry(geometry)),
-                        _appearance_faces(geometry) if appearance else None,
+                        {},
                     )
-                points, triangles, faces = arrays[geometry_id]
+                points, triangles, appearance_cache = arrays[geometry_id]
+                if appearance and "faces" not in appearance_cache:
+                    appearance_cache["faces"] = _appearance_faces(geoms[geometry_id])
+                faces = appearance_cache.get("faces") if appearance else None
                 def placed(values, matrix=matrix, unit=unit):
                     return (values @ matrix[:3, :3].T + matrix[:3, 3]) * unit
                 clouds.append(placed(points))
@@ -82,7 +115,6 @@ def geometry_for_ids(context, ids, *, appearance=False):
             cache.setdefault(mesh, {}).update({"points": points + shift, "triangles": np.concatenate(surfaces) + shift})
             if appearance:
                 cache[mesh]["appearance"] = faces
-    return {mesh: cache[mesh] for mesh in ids if mesh in cache}
 
 
 def _position_geometry(geometry):
@@ -250,33 +282,6 @@ def small_component_symmetric(points, center_x=0.0):
     distances = cKDTree(points).query(reflected)[0]
     return float(np.quantile(distances, .99)) <= .003
 
-
-def surface_distance(point, triangles):
-    """Exact distance to filled triangles, including edges and degenerate faces."""
-    triangles = np.asarray(triangles, dtype=float).reshape((-1, 3, 3))
-    if not len(triangles):
-        return float("inf")
-    point = np.asarray(point, dtype=float)
-    a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
-    ab, ac = b - a, c - a
-    normal = np.cross(ab, ac)
-    normal2 = np.einsum("ij,ij->i", normal, normal)
-    signed = np.einsum("ij,ij->i", point - a, normal)
-    projection = point - normal * np.divide(signed, normal2, out=np.zeros_like(signed), where=normal2 > 1e-24)[:, None]
-    inside = normal2 > 1e-24
-    distance2 = np.full(len(a), np.inf)
-    for first, second in ((a, b), (b, c), (c, a)):
-        edge = second - first
-        # 2026-09-14: Scale the edge tolerance by triangle area squared.
-        # An absolute tolerance admits distant points on tiny rim triangles.
-        inside &= np.einsum("ij,ij->i", np.cross(edge, projection - first), normal) >= -1e-10 * normal2
-        length2 = np.einsum("ij,ij->i", edge, edge)
-        along = np.einsum("ij,ij->i", point - first, edge)
-        t = np.clip(np.divide(along, length2, out=np.zeros_like(along), where=length2 > 1e-24), 0, 1)
-        residual = point - first - edge * t[:, None]
-        distance2 = np.minimum(distance2, np.einsum("ij,ij->i", residual, residual))
-    distance2[inside] = signed[inside] ** 2 / normal2[inside]
-    return float(np.sqrt(np.min(distance2)))
 
 
 def surface_symmetric(triangles, center_x=0.0, tolerance=.0001):

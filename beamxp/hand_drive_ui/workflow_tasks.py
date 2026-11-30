@@ -51,7 +51,10 @@ def current(app, kind, request):
 
 
 def cancel_vehicle_metadata(app):
-    for kind in ("variant_position_done", "box_preview_done", "variant_plates_done", "plate_designs_done"):
+    if close_suggestions := getattr(app, '_close_jbeam_suggestions', None):
+        close_suggestions()
+    for kind in ("vehicle_catalog_done", "variant_position_done", "box_preview_done", "variant_plates_done",
+                 "optional_parts_done", "plate_designs_done", "jbeam_preview_done"):
         request = getattr(app, "_workflow_requests", {}).pop(kind, None)
         if request is not None:
             request.cancelled.set()

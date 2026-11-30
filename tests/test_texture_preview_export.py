@@ -1270,9 +1270,17 @@ class FinalMaskPreviewFixture(unittest.TestCase):
         super().setUp()
         # 2026-09-20: these fixtures supply final masks and mock the sweep;
         # the real glyph/surgery barrier is covered in test_surgery_glyphs.
+        def prepared_masks(_bindings, context, _output, sweeps, log, progress=None, *, sweep_parts=None):
+            from mesh_segmentation_transform.symmetry_workers import prepare_sweeps
+
+            # 2026-11-12: The preparation entry now owns the sweep barrier.
+            if sweep_parts is not None:
+                prepare_sweeps(context["loaded"], sweep_parts, context["config"], sweeps, log, progress)
+            return {}
+
         prepared = patch(
             "mesh_segmentation_transform.surgery_glyphs.prepare_surgery_glyphs",
-            return_value={},
+            side_effect=prepared_masks,
         )
         prepared.start()
         self.addCleanup(prepared.stop)
@@ -2651,7 +2659,7 @@ class MultiPartPreviewTests(FinalMaskPreviewFixture):
                 ) as build_masks,
                 patch.object(rhd, "build_rhd_texture", return_value=texture_result) as build_texture,
                 patch.object(rhd, "write_blender_preview", return_value=None),
-                patch.object(rhd, "sweep_part", return_value=object()),
+                patch.object(rhd, "sweep_part", return_value=SimpleNamespace(mesh_adoption=None, candidates=[])),
                 patch.object(rhd, "archive_texture_bindings_for_part", return_value=()),
                 patch.object(
                     rhd, "export_transformed_part_dae", return_value=export_info
@@ -2699,7 +2707,8 @@ class MultiPartPreviewTests(FinalMaskPreviewFixture):
         self.assertIn("build_domain_masks", phases)
         for phase in ("sweep_parts", "export_part_dae"):
             updates = [event for event in events if event["phase"] == phase]
-            self.assertEqual([event["current"] for event in updates], [0, 1, 1, 2])
+            expected = [0, 1, 1, 2] if phase == "sweep_parts" else [0, 1, 2]
+            self.assertEqual([event["current"] for event in updates], expected)
             self.assertTrue(all(event["total"] == 2 for event in updates))
         correction_updates = [
             event for event in events
@@ -2716,7 +2725,7 @@ class MultiPartPreviewTests(FinalMaskPreviewFixture):
         self.assertIn("export_part_dae", reported_phases)
         self.assertIn("write_preview_report", reported_phases)
 
-    def _preview_with_export_results(self, results: list[object]):
+    def _preview_with_export_results(self, results: list[object], *, archive=None, missing_references=()):
         """Run a two-part export whose per-part DAE writes give `results`."""
         dash = part("dash")
         console = part("console")
@@ -2727,6 +2736,12 @@ class MultiPartPreviewTests(FinalMaskPreviewFixture):
             texture_reference="/vehicles/car/interior.dds",
             texture_member="vehicles/car/interior.dds",
         )
+
+        def bindings(selected_archive, _loaded, _parts):
+            for reference in missing_references:
+                sym_mesh.resolve_archive_texture_member(selected_archive, reference, binding.materials_member)
+            return {binding.texture_member: [(dash, binding), (console, binding)]}
+
         with tempfile.TemporaryDirectory() as temporary:
             workspace = Path(temporary)
             source = workspace / "interior.dds"
@@ -2759,25 +2774,53 @@ class MultiPartPreviewTests(FinalMaskPreviewFixture):
                 patch.object(
                     rhd,
                     "texture_bindings_for_parts",
-                    return_value={binding.texture_member: [(dash, binding), (console, binding)]},
+                    side_effect=bindings,
                 ),
                 patch.object(rhd, "material_symbols_for_binding", return_value=("interior-material",)),
                 patch.object(rhd, "extract_archive_member", return_value=source),
                 patch.object(rhd, "build_domain_masks", return_value=masks),
                 patch.object(rhd, "build_rhd_texture", return_value=texture_result),
                 patch.object(rhd, "write_blender_preview", return_value=None),
-                patch.object(rhd, "sweep_part", return_value=object()),
+                patch.object(rhd, "sweep_part", return_value=SimpleNamespace(mesh_adoption=None, candidates=[])),
                 patch.object(rhd, "archive_texture_bindings_for_part", return_value=()),
                 patch.object(rhd, "export_transformed_part_dae", side_effect=results),
             ):
                 return rhd.export_parts_preview(
-                    SimpleNamespace(),
+                    archive if archive is not None else SimpleNamespace(),
                     SimpleNamespace(),
                     [dash, console],
                     workspace,
                     bake=False,
                     log=lambda *_a: None,
                 )
+
+    def test_unrelated_missing_texture_probes_do_not_fail_selected_parts(self) -> None:
+        archive = SimpleNamespace(member_by_lower={}, members=(), member_archive_indices={},
+                                  unresolved_texture_references=set())
+        sym_mesh.resolve_archive_texture_member(archive, "/vehicles/car/unused_skin.png",
+                                              "vehicles/car/skin.materials.json")
+        original_diagnostics = archive.unresolved_texture_references
+        preview = self._preview_with_export_results([{"rigid_symmetric_nodes": []}] * 2, archive=archive)
+
+        self.assertEqual(preview.texture_failures, ())
+        self.assertEqual(preview.report["texture_detection_inventory"]["failed_candidates"], [])
+        self.assertIs(archive.unresolved_texture_references, original_diagnostics)
+        self.assertEqual(original_diagnostics, {"/vehicles/car/unused_skin.png"})
+
+    def test_required_missing_texture_still_fails_even_if_already_probed(self) -> None:
+        for reference in ("/vehicles/car/missing_colour.png", "/vehicles/car/missing_normal.png",
+                          "/vehicles/car/missing_opacity.png"):
+            with self.subTest(reference=reference):
+                archive = SimpleNamespace(member_by_lower={}, members=(), member_archive_indices={},
+                                          unresolved_texture_references={reference, "/vehicles/car/unused_skin.png"})
+                preview = self._preview_with_export_results(
+                    [{"rigid_symmetric_nodes": []}] * 2, archive=archive, missing_references=(reference, reference),
+                )
+                self.assertEqual(preview.texture_failures, ({
+                    "texture": reference, "reason": "no file found for this texture reference",
+                },))
+                self.assertEqual(preview.report["texture_detection_inventory"]["failed_candidates"],
+                                 list(preview.texture_failures))
 
     def test_a_part_with_no_bindable_atlas_does_not_sink_the_others(self) -> None:
         # Scintilla's race console carries only scintilla_main_carbon, a detail
@@ -3289,7 +3332,7 @@ class PerMeshCorrectionOutputTests(FinalMaskPreviewFixture):
                 patch.object(rhd, "build_domain_masks", side_effect=masks),
                 patch.object(rhd, "build_rhd_texture", side_effect=build),
                 patch.object(rhd, "write_blender_preview", return_value=None),
-                patch.object(rhd, "sweep_part", return_value=object()),
+                patch.object(rhd, "sweep_part", return_value=SimpleNamespace(mesh_adoption=None, candidates=[])),
                 patch.object(rhd, "archive_texture_bindings_for_part", return_value=()),
                 patch.object(
                     rhd, "export_transformed_part_dae",
@@ -4193,7 +4236,7 @@ class ParallelTextureCorrectionTests(FinalMaskPreviewFixture):
                 patch.object(rhd, "build_domain_masks", side_effect=masks),
                 patch.object(rhd, "build_rhd_texture", side_effect=build),
                 patch.object(rhd, "write_blender_preview", return_value=None),
-                patch.object(rhd, "sweep_part", return_value=object()),
+                patch.object(rhd, "sweep_part", return_value=SimpleNamespace(mesh_adoption=None, candidates=[])),
                 patch.object(rhd, "archive_texture_bindings_for_part", return_value=()),
                 patch.object(
                     rhd, "export_transformed_part_dae",
@@ -4377,7 +4420,7 @@ class PoolFailureFallbackTests(FinalMaskPreviewFixture):
                 patch.object(rhd, "build_domain_masks", side_effect=masks),
                 patch.object(rhd, "build_rhd_texture", side_effect=build_side_effect),
                 patch.object(rhd, "write_blender_preview", return_value=None),
-                patch.object(rhd, "sweep_part", return_value=object()),
+                patch.object(rhd, "sweep_part", return_value=SimpleNamespace(mesh_adoption=None, candidates=[])),
                 patch.object(rhd, "archive_texture_bindings_for_part", return_value=()),
                 patch.object(
                     rhd, "export_transformed_part_dae",

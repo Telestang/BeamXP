@@ -1,12 +1,36 @@
 from __future__ import annotations
 
+from collections import Counter
+
 from .file_tasks import save_settings
+from .managed_occupants import CHARACTER_MESHES
 from .prop_origin_preview import (
     preview_identity,
     repaired_entries,
     scene_entry,
 )
 from .shared import *
+
+
+def _config_labels(variants, *, preview=False):
+    labels = {}
+    for name, variant in variants.items():
+        label = variant.display_name or name
+        if preview and not variant.display_name:
+            label = re.sub(r"_(?:rhd|lhd)$", "", name, flags=re.IGNORECASE)
+        labels[name] = label
+
+    # 2026-11-28: Count the whole vehicle so disabling a sibling cannot rename a trim.
+    # An authored name may also match a newly qualified label.
+    counts = Counter(labels.values())
+    while len(counts) < len(labels) or (preview and INACTIVE_LABEL in counts):
+        for name, label in labels.items():
+            if counts[label] > 1:
+                labels[name] = f"{label} [{name}]"
+            elif preview and label == INACTIVE_LABEL:
+                labels[name] = f"{label} (config)"
+        counts = Counter(labels.values())
+    return labels
 
 
 class VariantWorkflowMixin:
@@ -20,8 +44,9 @@ class VariantWorkflowMixin:
         self._close_tree_combo_editor()
         context = self.context
         variants = self.conversion.setdefault("variants", {})
+        labels = _config_labels(context.variants)
         rows = []
-        for config_name, variant in sorted(self.context.variants.items()):
+        for config_name in sorted(context.variants):
             settings = variants.setdefault(
                 config_name,
                 {
@@ -47,10 +72,11 @@ class VariantWorkflowMixin:
             )
             rows.append((config_name, "", (
                     BUILD_LABELS[build_mode],
-                    variant.display_name or config_name,
+                    labels[config_name],
                     stock_hand,
                     self._variant_plate_label(config_name, settings),
-                    str(settings.get("registration") or "").strip() or "Default",
+                    str(settings.get("registration") or "").strip() or (
+                        f"{self.conversion['defaultRegistration']} (default)" if self.conversion.get("defaultRegistration") else "Default"),
                     self._plate_part_label_for_ui(
                         config_name,
                         "front",
@@ -180,20 +206,6 @@ class VariantWorkflowMixin:
             outputs.append(core.original_plate_output_name(config_name))
         return ", ".join(outputs)
 
-    def _preview_config_label(self, config_name: str) -> str:
-        """The trim name the Config dropdown shows for a source config.
-
-        The same name the variants table shows, so the two agree: a trim is
-        picked here by the name it goes by in game rather than by the config
-        it is filed under. Only the bare-config fallback keeps the old
-        hand suffix trim -- a real trim name may legitimately end in "LHD".
-        """
-        variant = self.context.variants.get(config_name) if self.context is not None else None
-        display = variant.display_name if variant is not None else ""
-        if display:
-            return display
-        return re.sub(r"_(?:rhd|lhd)$", "", config_name, flags=re.IGNORECASE)
-
     def _output_config_sources_for_ui(self) -> tuple[dict[str, str], dict[str, str]]:
         if self.context is None:
             return {}, {}
@@ -202,18 +214,7 @@ class VariantWorkflowMixin:
             return {}, {}
         choices: dict[str, str] = {}
         outputs: dict[str, str] = {}
-
-        def add_choice(config_name: str, output_name: str) -> None:
-            label = self._preview_config_label(config_name)
-            if label == INACTIVE_LABEL:
-                label += " (config)"
-            suffix = 2
-            base = label
-            while label in choices and choices.get(label) != config_name:
-                label = f"{base} {suffix}"
-                suffix += 1
-            choices[label] = config_name
-            outputs[label] = output_name
+        labels = _config_labels(self.context.variants, preview=True)
 
         for config_name, settings in variants.items():
             if config_name not in self.context.variants or not isinstance(settings, dict):
@@ -222,6 +223,7 @@ class VariantWorkflowMixin:
             mode = core.variant_build_mode(settings)
             if mode == core.BUILD_OFF:
                 continue
+            label = labels[config_name]
             output_name = ""
             if mode in {core.BUILD_CONVERTED, core.BUILD_BOTH}:
                 override = str(settings.get("sourceHandOverride", core.HAND_AUTO))
@@ -229,17 +231,58 @@ class VariantWorkflowMixin:
                 target = core.target_hand_for(source, core.ACTION_OPPOSITE)
                 if target is not None:
                     output_name = core.variant_output_name(config_name, target)
+                elif source == "...":
+                    # 2026-11-30: The source trim can be selected while its output hand is pending.
+                    choices[label] = config_name
             if not output_name and mode in {core.BUILD_ORIGINAL, core.BUILD_BOTH}:
                 output_name = core.original_plate_output_name(config_name)
             if output_name:
-                add_choice(config_name, output_name)
+                choices[label] = config_name
+                outputs[label] = output_name
         return choices, outputs
+
+    def _has_optional_preview_parts(self) -> bool:
+        from beamxp.inactive_parts import cached_inventory, inventory, inventory_key
+
+        from .workflow_tasks import submit
+
+        context = self.context
+        if not context.variants:
+            return False
+        key = inventory_key(context)
+        data = cached_inventory(context, key)
+        if data is not None:
+            return any(mesh not in CHARACTER_MESHES for mesh in data["meshes"])
+        # 2026-11-25: A fresh project's recommendation worker already computes
+        # the inventory and hands its context back at the end of analysis.
+        if getattr(self, "_vehicle_analysis_seq", None) is None:
+            submit(self, "optional_parts_done", (id(context), key), lambda check: inventory(core, context, check))
+        return False
+
+    def _handle_optional_parts_done(self, payload) -> None:
+        from .workflow_tasks import current
+
+        request, future = payload
+        if not current(self, "optional_parts_done", request) or request.key[0] != id(self.context):
+            return
+        try:
+            future.result()
+        except Exception as exc:
+            self.status_var.set(f"Optional parts could not be loaded: {exc}")
+            return
+        self._refresh_preview_outputs()
+        if inactive_preview_selected(self):
+            self._schedule_mesh_scene(immediate=True)
+            self._refresh_parts()
 
     def _refresh_preview_outputs(self) -> None:
         if self.context is None or not hasattr(self, "preview_output_combo"):
             self.preview_output_to_config = {}
             self.preview_output_to_output = {}
+            self.preview_output_hover = None
             self.preview_output_var.set("")
+            if hasattr(self, "preview_output_combo"):
+                self.preview_output_combo.configure(values=(), state="disabled")
             return
         current = self.preview_output_var.get()
         if current != INACTIVE_LABEL:
@@ -247,22 +290,24 @@ class VariantWorkflowMixin:
         choices, outputs = self._output_config_sources_for_ui()
         # 2026-11-03: A browse view, not a generated configuration/output.
         values = sorted(choices)
-        choices[INACTIVE_LABEL] = ""
-        values.append(INACTIVE_LABEL)
+        has_configs = bool(values)
+        if self._has_optional_preview_parts():
+            choices[INACTIVE_LABEL] = ""
+            values.append(INACTIVE_LABEL)
+        elif self.preview_output_hover == INACTIVE_LABEL:
+            self.preview_output_hover = None
         self.preview_output_to_config = choices
         self.preview_output_to_output = outputs
         self.preview_output_combo.configure(values=values)
-        # 2026-11-07: Handedness detection can initially leave only Inactive.
-        # Once configs arrive, replace that automatic fallback with the first
-        # config; retain Inactive only when explicitly selected in this session.
-        automatic_inactive = (current == INACTIVE_LABEL and bool(outputs)
+        # 2026-11-30: Respect a deliberate Optional selection when configs become available.
+        automatic_inactive = (current == INACTIVE_LABEL and has_configs
                               and getattr(self, "_explicit_inactive_context", None) is not self.context)
         if current in choices and not automatic_inactive:
             selected = current
         else:
             selected = self._cached_preview_output(choices, outputs)
-            if automatic_inactive or (selected == INACTIVE_LABEL and outputs):
-                selected = values[0]
+            if selected == INACTIVE_LABEL and has_configs:
+                selected = ""
             tree_selection = self.variant_tree.selection()
             if tree_selection:
                 config_name = tree_selection[0]
@@ -338,13 +383,15 @@ class VariantWorkflowMixin:
             return
         config = self.preview_output_to_config.get(display_label)
         output = self.preview_output_to_output.get(display_label)
-        if not display_label or not output or not config:
+        if not config:
             return
         cache = self.settings.setdefault("previewOutputByVehicle", {})
         if not isinstance(cache, dict):
             cache = {}
             self.settings["previewOutputByVehicle"] = cache
-        cache[key] = {"output": output, "config": config}
+        cache[key] = {"config": config}
+        if output:
+            cache[key]["output"] = output
         save_settings(self)
 
     def _preview_output_selected(self) -> None:

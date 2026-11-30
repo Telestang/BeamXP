@@ -25,6 +25,8 @@ class MeshTransformInstance:
     matrices: tuple[tuple[tuple[float, ...], ...], ...] = ()
     count_for_mesh: int = 1
     ordinal_for_mesh: int = 1
+    section: str = ""
+    row_index: int = 0
 
 
 @dataclass(frozen=True)

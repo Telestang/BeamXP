@@ -302,6 +302,23 @@ class SlotFitmentAndNoneTests(unittest.TestCase):
         self.assertIn("acme_engine_i4", sel["parts"])
         self.assertEqual(sel["selected_by_slot"]["acme_engine"], "acme_engine_i4")
 
+    def test_unavailable_default_leaves_the_slot_empty_unless_a_valid_override_is_fitted(self):
+        index = self._index()
+        del index["acme_engine_i4"]
+        for choice in ("acme_engine_i4", "unknown", "acme_wheel", "acme_engine_v8"):
+            with self.subTest(choice=choice):
+                sel = core.resolve_selected_parts({"parts": {"acme_engine": choice}}, {}, vehicle_id="acme",
+                                                  part_body_index=index)
+                self.assertIn("acme_mirror_R_std", sel["parts"])
+                if choice == "acme_engine_v8":
+                    self.assertFalse(sel["missing_parts"])
+                    self.assertEqual(sel["selected_by_path"]["/acme_engine/"], choice)
+                else:
+                    self.assertEqual(sel["missing_by_path"], {"/acme_engine/": "acme_engine_i4"})
+                    self.assertNotIn("acme_engine", sel["selected_by_slot"])
+                    self.assertNotIn("acme_engine_i4", sel["parts_order"])
+                    self.assertNotIn("acme_engine_i4", sel["part_slot_options"])
+
     def test_slots2_allow_deny_parsing(self) -> None:
         body = (
             '"p": {\n"slotType": "main",\n"slots2": [\n'

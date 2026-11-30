@@ -85,10 +85,13 @@ def test_entrypoint_expands_optional_scope_and_passes_only_resolved_meshes():
     resolved = SimpleNamespace(context=private, config_name="fitted", meshes=frozenset({"dash", "lever"}),
                                boxes=(), unresolved={"unplaced": "missing source frame"})
     calls = []
+    published = []
+    context._recommendation_active_ready = lambda rows: published.append(list(rows))
 
     def recommend(ctx, ids, names, boxes, **options):
         calls.append((ctx, ids, names))
         if ctx is private:
+            assert published == [[row("dash")]]
             assert options["target_ids"] == {"lever"}
             assert options["seed_rows"] == [row("dash")]
             assert options["trigger_keys"] == set()
@@ -101,6 +104,7 @@ def test_entrypoint_expands_optional_scope_and_passes_only_resolved_meshes():
         result = optional.include_optional_recommendations(
             core, context, ["dash", "unplaced", "unused_button"], ("base",), [], recommend)
     assert [r["object_id"] for r in result] == ["dash", "lever"]
+    assert published == [[row("dash")]]
     assert calls == [(context, ["dash"], ("base",)), (private, ["dash", "lever"], ("fitted",))]
     assert context._recommendation_optional_summary["unresolved"] == {"unplaced": "missing source frame"}
 

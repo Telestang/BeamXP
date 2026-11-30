@@ -108,7 +108,7 @@ class VehicleSwitchTests(unittest.TestCase):
 
 class VehicleLoadDefaultsTests(unittest.TestCase):
     def run_load(self, loaded, force_reload=False):
-        app = Mock()
+        app = Mock(vehicle_load_seq=1, _closing=False)
         context = SimpleNamespace(variants={"road": object(), "race": object()})
         conversion = {"variants": core.default_variant_settings(context), "parts": {}}
         core.set_variant_build_mode(conversion["variants"]["race"], core.BUILD_ORIGINAL)
@@ -159,6 +159,15 @@ class VehicleLoadDefaultsTests(unittest.TestCase):
                 app._collect_trigger_boxes.assert_not_called()
                 recommend.assert_not_called()
                 self.assertEqual(payload[-1], [])
+
+    def test_obsolete_or_closing_load_stops_before_reading_source(self):
+        for closing, sequence in ((True, 1), (False, 2)):
+            with self.subTest(closing=closing, sequence=sequence):
+                app = Mock(vehicle_load_seq=sequence, _closing=closing)
+                with patch("beamxp.hand_drive_ui.vehicle_workflow.core.load_vehicle_context") as load:
+                    VehicleWorkflowMixin._vehicle_load_worker(app, Path("vehicle.zip"), "vehicle", False, 1)
+                load.assert_not_called()
+                app.worker_queue.put.assert_not_called()
 
 
 class RecommendationApplicationTests(unittest.TestCase):

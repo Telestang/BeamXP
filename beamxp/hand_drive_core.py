@@ -58,6 +58,7 @@ from beamxp.core.constants import (
     HAND_RHD,
     HAND_UNKNOWN,
     MODE_CHOICES,
+    MODE_FOLLOW,
     MODE_MIRROR,
     MODE_MIRROR_STRUCTURAL,
     MODE_MIRROR_POSITION,

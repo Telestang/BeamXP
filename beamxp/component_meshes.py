@@ -44,9 +44,18 @@ def _context_index(context):
     # 2026-10-25: This index depends on source bodies, not selected variables.
     # A dynamic context attribute avoids changing disk-cache fingerprints.
     cached = getattr(context, "_component_mesh_index", None)
-    identity = id(context.part_body_index)
-    if cached is None or cached[0] != identity:
-        names, owners = component_mesh_index({part: body for part, (body, _) in context.part_body_index.items()})
+    # 2026-11-11: Retain the actual source mapping so a worker pickle preserves
+    # the identity guard. A numeric process-local ID cannot survive transfer.
+    identity = context.part_body_index
+    if cached is None or cached[0] is not identity:
+        # 2026-11-11: Optional-fitment contexts copy the same source mapping.
+        # Reuse its index lazily, after checking that the copy still agrees;
+        # unavailable fitments need not parse component declarations at all.
+        source = getattr(context, "_component_mesh_source", None)
+        if source is not None and source is not context and source.part_body_index == context.part_body_index:
+            names, owners = _context_index(source)
+        else:
+            names, owners = component_mesh_index({part: body for part, (body, _) in context.part_body_index.items()})
         cached = (identity, names, owners)
         context._component_mesh_index = cached
     return cached[1:]

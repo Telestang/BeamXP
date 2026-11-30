@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import re
 from functools import lru_cache
+from itertools import pairwise
 from xml.etree import ElementTree as ET
 
 import numpy as np
@@ -694,10 +695,10 @@ def geometry_surface_triangles(
         for source in mesh.findall("c:source", NS)
         if source.get("id")
     }
-    points_by_source = {
-        source_id: source_xyz_array(source)
-        for source_id, source in sources_by_id.items()
-    }
+    # 2026-11-11: A surface needs only the POSITION source selected by each
+    # primitive. Decode it once on demand; normals, tangents and UV arrays can
+    # be much larger and never contribute to these triangle coordinates.
+    points_by_source: dict[str, np.ndarray] = {}
     vertices_positions: dict[str, str] = {}
     for vertices in mesh.findall("c:vertices", NS):
         vertices_id = vertices.get("id")
@@ -746,12 +747,14 @@ def geometry_surface_triangles(
                     source_id = vertices_positions.get(source_id, "")
                 elif semantic != "POSITION":
                     continue
-                if source_id in points_by_source:
+                if source_id in sources_by_id:
                     position_offset = int(item.get("offset", "0"))
                     position_source = source_id
                     break
             if position_offset is None or position_source is None:
                 continue
+            if position_source not in points_by_source:
+                points_by_source[position_source] = source_xyz_array(sources_by_id[position_source])
             source_points = points_by_source[position_source]
 
             if tag == "triangles":
@@ -1047,6 +1050,75 @@ def replace_array_region(text: str, key: str, transform) -> str:
     old = text[bracket:end]
     new = transform(old)
     return text[:bracket] + new + text[end:]
+
+
+def replace_array_regions(text: str, transforms) -> str:
+    """2026-11-09: Index disjoint sections once, retaining ordered callbacks."""
+    transforms = list(transforms)
+
+    def sequential(value, remaining):
+        for key, transform in remaining:
+            value = replace_array_region(value, key, transform)
+        return value
+
+    if len(transforms) < 2:
+        return sequential(text, transforms)
+    patterns = {key: re.compile(rf'"{re.escape(key)}"\s*:[\s,]*\[')
+                for key, _transform in transforms if f'"{key}"' in text}
+    if not patterns:
+        return text
+    masked = mask_comments_preserve_offsets(text)
+    spans = {}
+    for key, pattern in patterns.items():
+        match = pattern.search(masked)
+        if match is not None:
+            start = masked.rfind("[", match.start(), match.end())
+            try:
+                spans[key] = start, find_matching(text, start, "[", "]")
+            except ValueError:
+                # 2026-11-09: Preserve which callbacks run before a malformed
+                # later section raises, rather than failing during indexing.
+                return sequential(text, transforms)
+    ordered = sorted((start, end, key) for key, (start, end) in spans.items())
+    if any(right[0] < left[1] for left, right in pairwise(ordered)):
+        return sequential(text, transforms)
+    replacements = {}
+
+    def materialize():
+        chunks, cursor = [], 0
+        for start, end, key in ordered:
+            if key in replacements:
+                chunks.extend((text[cursor:start], replacements[key]))
+                cursor = end
+        chunks.append(text[cursor:])
+        return "".join(chunks) if replacements else text
+
+    for index, (key, transform) in enumerate(transforms):
+        if key not in spans:
+            continue
+        start, end = spans[key]
+        before = replacements.get(key, text[start:end])
+        after = transform(before)
+        if after == before:
+            continue
+        replacements[key] = after
+        remaining = transforms[index + 1:]
+        if not remaining:
+            break
+        # 2026-11-09: A callback may change structure, introduce a later key,
+        # or remove its own array. Resume ordinary ordered editing from the
+        # completed edits in those cases; never invoke a callback twice.
+        try:
+            intact = after.startswith("[") and find_matching(after, 0, "[", "]") == len(after)
+        except ValueError:
+            intact = False
+        candidates = {next_key for next_key, _ in remaining if f'"{next_key}"' in after}
+        introduced = candidates and any(
+            re.search(rf'"{re.escape(next_key)}"\s*:[\s,]*\[', mask_comments_preserve_offsets(after))
+            for next_key in candidates)
+        if not intact or introduced:
+            return sequential(materialize(), remaining)
+    return materialize()
 
 
 def rewrite_flexbody_meshes(array_text: str, mesh_map: dict[str, str]) -> str:

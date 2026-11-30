@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -412,6 +413,21 @@ def fs_path(path: Path) -> str:
     return "\\\\?\\" + text
 
 
+def atomic_write_text_file(path: Path, text: str, *, encoding: str = "utf-8") -> None:
+    """2026-11-14: Replace a config only after its complete new contents reach disk."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=fs_path(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, fs_path(path))
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def write_text_file(path: Path, text: str, *, encoding: str = "utf-8") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(fs_path(path), "w", encoding=encoding) as fh:
@@ -585,6 +601,8 @@ def make_zip(
     *,
     compression: int = zipfile.ZIP_STORED,
     compresslevel: int | None = None,
+    cancel_check=None,
+    asset_archives=(),
 ) -> None:
     """Pack a directory as a mod zip.
 
@@ -594,6 +612,9 @@ def make_zip(
     more than load-time random access. Every community mod in a stock mods
     folder is deflated, so the engine is happy either way.
     """
+    from beamxp.core.mod_privacy import TEXT_SUFFIXES, ModPrivacy
+
+    privacy = ModPrivacy(src, asset_archives, cancel_check)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(target.name + ".tmp")
     if os.path.exists(fs_path(temporary)):
@@ -603,13 +624,45 @@ def make_zip(
     if compression != zipfile.ZIP_STORED:
         zip_kwargs["compresslevel"] = compresslevel
     try:
+        if cancel_check is not None:
+            cancel_check()
         with zipfile.ZipFile(fs_path(temporary), "w", **zip_kwargs) as zf:
             for root, dirs, files in os.walk(src_path):
                 dirs.sort()
                 for filename in sorted(files):
                     file_path = os.path.join(root, filename)
                     archive_name = os.path.relpath(file_path, src_path).replace(os.sep, "/")
-                    zf.write(file_path, archive_name)
+                    if not privacy.include(archive_name):
+                        continue
+                    if Path(filename).suffix.lower() in TEXT_SUFFIXES:
+                        if cancel_check is not None:
+                            cancel_check()
+                        with open(file_path, "rb") as source:
+                            data = privacy.prepare(archive_name, source.read())
+                        info = zipfile.ZipInfo.from_file(file_path, archive_name)
+                        info.compress_type = compression
+                        info._compresslevel = compresslevel
+                        with zf.open(info, "w") as destination:
+                            for offset in range(0, len(data), 1024 * 1024):
+                                if cancel_check is not None:
+                                    cancel_check()
+                                destination.write(data[offset:offset + 1024 * 1024])
+                        continue
+                    if cancel_check is None:
+                        zf.write(file_path, archive_name)
+                        continue
+                    # 2026-11-14: Check inside large DAE/DDS entries as well
+                    # as between files, preserving ZipFile.write metadata.
+                    cancel_check()
+                    info = zipfile.ZipInfo.from_file(file_path, archive_name)
+                    info.compress_type = compression
+                    info._compresslevel = compresslevel
+                    with open(file_path, "rb") as source, zf.open(info, "w") as destination:
+                        while block := source.read(1024 * 1024):
+                            cancel_check()
+                            destination.write(block)
+        if cancel_check is not None:
+            cancel_check()
         os.replace(fs_path(temporary), fs_path(target))
     finally:
         if os.path.exists(fs_path(temporary)):

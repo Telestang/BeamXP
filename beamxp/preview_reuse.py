@@ -3,7 +3,7 @@
 import hashlib
 import json
 from collections import OrderedDict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from beamxp.core.texture_cache import decoded_texture_cache
@@ -25,6 +25,7 @@ def texture_work_identity(scene, prepared=None):
     if prepared is not None:
         jobs = [job_signature(job, prepared) for job in jobs]
     return (source_signature(scene), json.dumps(jobs, sort_keys=True), correction_settings(),
+            scene.texture_payload.get('texture_correction_pending'), scene.texture_payload.get('texture_correction_error'),
             archive_stamps(source.source_zip for source in scene.texture_sources))
 
 
@@ -33,9 +34,11 @@ def correction_settings():
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
     from mesh_segmentation_transform.correction_work_cache import WORK_VERSION
     from mesh_segmentation_transform.glyph_evidence_cache import CACHE_VERSION
+    from mesh_segmentation_transform.prepared_correction import PREPARATION_VERSION
 
-    return json.dumps([PREVIEW_VERSION, WORK_VERSION, CACHE_VERSION, asdict(rhd.DEFAULT_RHD_CONFIG),
-                       asdict(rhd.DEFAULT_CONFIG), asdict(rhd.DEFAULT_RELIEF_DETECTION_CONFIG)], sort_keys=True)
+    return json.dumps([PREVIEW_VERSION, PREPARATION_VERSION, WORK_VERSION, CACHE_VERSION, asdict(rhd.DEFAULT_RHD_CONFIG),
+                       asdict(rhd.DEFAULT_CONFIG), asdict(rhd.DEFAULT_RELIEF_DETECTION_CONFIG),
+                       asdict(rhd.DEFAULT_GLYPH_LAB_CONFIG)], sort_keys=True)
 
 
 def archive_stamps(paths):
@@ -50,6 +53,10 @@ def archive_stamps(paths):
 
 def job_signature(job, prepared):
     """2026-10-27: Mirror build_bundle's authoritative shared-member rule."""
+    if 'build' in job:
+        # 2026-11-18: Invisible configs still contribute to the build's atlas
+        # and geometry decisions. Display metadata must not narrow this recipe.
+        return json.dumps(job, sort_keys=True)
     source = job["source"]
     rows = [row for row in prepared.get("part_textures", ())
             if (row["source_zip"], row["dae_member"]) == (source["source_zip"], source["dae_member"])]
@@ -73,6 +80,8 @@ def job_signature(job, prepared):
     # meshes and atlas dependencies remain unchanged.
     if job.get("steering_columns"):
         identity.append(job["steering_columns"])
+    if job.get('adoptable_props'):
+        identity.append({'adoptable_props': job['adoptable_props']})
     return json.dumps(identity, sort_keys=True)
 
 
@@ -100,11 +109,11 @@ _HISTORY = OrderedDict()
 _SOURCES = OrderedDict()
 
 
-def metadata_cache():
+def metadata_cache(root=None):
     from beamxp.core.constants import USER_DATA_DIR
     from beamxp.core.work_cache import WorkCache
 
-    return WorkCache(USER_DATA_DIR / "cache" / "preview_metadata", max_bytes=512 * 1024**2)
+    return WorkCache((root or USER_DATA_DIR / "cache") / "preview_metadata", max_bytes=512 * 1024**2)
 
 
 def metadata_key(kind, identity):
@@ -160,6 +169,7 @@ def _bundles_key(identity, signatures):
 
 def ready_preview(context, scene, *, ignore_plates=False):
     from beamxp.corrected_preview import request_jobs
+    from beamxp.preview_texture_dependencies import matching_bundles
 
     source = source_signature(scene)
     jobs = request_jobs(scene)
@@ -186,15 +196,16 @@ def ready_preview(context, scene, *, ignore_plates=False):
     fallback, seen = None, set()
 
     def matching(ready):
-        return set(ready.bundles) == {job_signature(job, ready.prepared) for job in jobs}
+        bundles = matching_bundles(ready, jobs, job_signature)
+        return replace(ready, bundles=bundles) if bundles is not None else None
 
     for ready in [_READY, *reversed(_HISTORY.values())]:
         if ready is None or id(ready) in seen:
             continue
         seen.add(id(ready))
         if valid(ready):
-            if matching(ready):
-                return ready
+            if matched := matching(ready):
+                return matched
             if fallback is None:
                 fallback = ready
     identity = _persistent_identity(context, source)
@@ -218,8 +229,8 @@ def ready_preview(context, scene, *, ignore_plates=False):
                             if cache.store(preserved, stored):
                                 cache.store(source_key, {"ready_recipe": preserved})
                         _remember(_HISTORY, _history_key(ready), ready)
-                        if matching(ready):
-                            return ready
+                        if matched := matching(ready):
+                            return matched
                         if fallback is None:
                             fallback = ready
                         preserved = _bundles_key(identity, (job_signature(job, ready.prepared) for job in jobs))
@@ -257,6 +268,9 @@ def reuse_textured_scene(context, scene):
     from beamxp.corrected_preview import request_jobs
     from beamxp.corrected_preview_scene import apply_corrections
 
+    if scene.texture_payload.get('texture_correction_pending') or scene.texture_payload.get('texture_correction_error'):
+        scene.texture_work_identity = texture_work_identity(scene)
+        return scene
     ready = ready_preview(context, scene)
     identity = texture_work_identity(scene, ready.prepared if ready is not None else None)
     scene.texture_work_identity = identity
@@ -288,11 +302,26 @@ def build_preview_scene(context, payload, sources, uv_scope, *, assembler=None, 
         probe._assembly_cache = weakref.ref(assembler)
     ready = ready_preview(context, probe)
     signatures = [job_signature(job, ready.prepared) for job in request_jobs(probe)] if ready is not None else []
-    complete = ready is not None and set(signatures) == set(ready.bundles)
-    target = corrected_payload(probe, [ready.bundles[key] for key in signatures]) if complete and signatures else payload
+    complete = (ready is not None and set(signatures) == set(ready.bundles)
+                and not payload.get('texture_correction_pending') and not payload.get('texture_correction_error'))
+    # 2026-11-15: Keep completed geometry/UV surgery paired with its maps while
+    # changed jobs run. Tk hides edited meshes; unchanged neighbours stay drawn.
+    bundles = ([ready.bundles[key] for key in signatures] if complete else list(ready.bundles.values())) if ready else []
+    target = corrected_payload(probe, bundles) if bundles else payload
     scene = assembler.build(target, cache_dir) if assembler is not None else mesh_preview.build_scene(target, cache_dir)
     scene.texture_payload, scene.texture_sources, scene.texture_uv_scope = payload, sources, uv_scope
+    # 2026-11-19: Keep the rendered layout so rigid nudges can retain stitched
+    # pieces/adopted props and distinguish their collapsed stock-only copies.
+    scene.pose_instances = target.get('instances', ())
+    scene.corrected_geometry_meshes = target.get('corrected_geometry_meshes', ())
     scene.texture_work_identity = texture_work_identity(probe, ready.prepared if ready is not None else None)
     if complete:
         scene.prepared_texture_result = ready.result
+    elif ready is not None:
+        scene.retained_texture_materials = ready.result['render_materials']
+    from beamxp.preview_texture_dependencies import geometry_edit_scope, inert_meshes
+    scene.texture_glyph_free_meshes = inert_meshes(payload, bundles)
+    identity = scene.texture_work_identity
+    if scope := geometry_edit_scope(request_jobs(probe)):
+        scene.texture_geometry_edit_key = (identity[0], scope, *identity[2:])
     return scene

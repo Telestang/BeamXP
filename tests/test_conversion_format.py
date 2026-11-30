@@ -75,6 +75,29 @@ class ConversionFormatTests(unittest.TestCase):
 
     # ---- skip is implicit -------------------------------------------------
 
+    def test_global_defaults_and_derived_references_are_not_written(self) -> None:
+        conversion = core.base_conversion_config(self.context)
+        core.save_conversion(self.context, conversion)
+        saved = self.saved()
+        for key in ("slotPairs", "sidePairs", "triggers", "textureQuality", "rearWindowSticker",
+                    "fixJbeamStructures", "exhaustReroute", "structureSymmetryTolerancePercent", "delta"):
+            self.assertNotIn(key, saved)
+        loaded, exists = core.load_or_create_conversion(self.context)
+        self.assertTrue(exists)
+        self.assertEqual(loaded, conversion)
+
+    def test_nondefault_and_dormant_global_settings_survive_sparse_save(self) -> None:
+        conversion = core.base_conversion_config(self.context)
+        conversion.update(rearWindowSticker=True, fixJbeamStructures=False, structureSymmetryTolerancePercent=0)
+        conversion["delta"].update(manual=False, magnitude=0.73)
+        conversion["exhaustReroute"].update(enabled=False, mesh="veh_dash")
+        core.save_conversion(self.context, conversion)
+        self.assertEqual(self.saved()["delta"], {"magnitude": 0.73})
+        self.assertEqual(self.saved()["exhaustReroute"]["mesh"], "veh_dash")
+        loaded, exists = core.load_or_create_conversion(self.context)
+        self.assertTrue(exists)
+        self.assertEqual(loaded, conversion)
+
     def test_an_untouched_mesh_is_not_written(self) -> None:
         conversion, created = core.load_or_create_conversion(self.context)
         self.assertFalse(created)
@@ -120,15 +143,15 @@ class ConversionFormatTests(unittest.TestCase):
         core.save_conversion(self.context, reloaded)
         self.assertEqual(json.dumps(reloaded, sort_keys=True, default=str), first)
 
-    def test_jbeam_structure_fixes_need_an_explicit_boolean_opt_in(self) -> None:
+    def test_jbeam_structure_fixes_default_on_and_validate_saved_booleans(self) -> None:
         conversion, _ = core.load_or_create_conversion(self.context)
-        self.assertIs(conversion["fixJbeamStructures"], False)
-        for saved in ({}, {"fixJbeamStructures": "true"}, {"fixJbeamStructures": 1}):
+        self.assertIs(conversion["fixJbeamStructures"], True)
+        for saved in ({}, {"fixJbeamStructures": False}, {"fixJbeamStructures": "true"}, {"fixJbeamStructures": 1}):
             with self.subTest(saved=saved):
                 (self.project / "conversion.json").write_text(json.dumps(saved), encoding="utf-8")
                 reloaded, loaded = core.load_or_create_conversion(self.context)
                 self.assertTrue(loaded)
-                self.assertIs(reloaded["fixJbeamStructures"], False)
+                self.assertIs(reloaded["fixJbeamStructures"], not saved)
 
     def test_jbeam_structure_fixes_round_trip_when_enabled_and_disabled(self) -> None:
         conversion, _ = core.load_or_create_conversion(self.context)
@@ -136,26 +159,30 @@ class ConversionFormatTests(unittest.TestCase):
             with self.subTest(enabled=enabled):
                 conversion["fixJbeamStructures"] = enabled
                 core.save_conversion(self.context, conversion)
-                self.assertIs(self.saved()["fixJbeamStructures"], enabled)
+                self.assertIs(self.saved().get("fixJbeamStructures", True), enabled)
                 reloaded, loaded = core.load_or_create_conversion(self.context)
                 self.assertTrue(loaded)
                 self.assertIs(reloaded["fixJbeamStructures"], enabled)
 
     def test_symmetry_tolerance_round_trips_and_rejects_junk(self) -> None:
         conversion, _ = core.load_or_create_conversion(self.context)
-        self.assertEqual(conversion["structureSymmetryToleranceMm"], 0.0)
-        conversion["structureSymmetryToleranceMm"] = 28.5
+        self.assertEqual(conversion["structureSymmetryTolerancePercent"], 10.0)
+        conversion["structureSymmetryTolerancePercent"] = 28.5
         core.save_conversion(self.context, conversion)
-        self.assertEqual(self.saved()["structureSymmetryToleranceMm"], 28.5)
+        self.assertEqual(self.saved()["structureSymmetryTolerancePercent"], 28.5)
         reloaded, _ = core.load_or_create_conversion(self.context)
-        self.assertEqual(reloaded["structureSymmetryToleranceMm"], 28.5)
-        for junk in ("28", -1, True, float("nan"), float("inf"), None):
+        self.assertEqual(reloaded["structureSymmetryTolerancePercent"], 28.5)
+        for junk in ("28", -1, 101, True, float("nan"), float("inf"), None):
             with self.subTest(junk=junk):
-                self.assertEqual(core.normalized_symmetry_tolerance_mm(junk), 0.0)
-        imported, _ = core.import_matching_conversion(self.context, reloaded, {"structureSymmetryToleranceMm": 5})
-        self.assertEqual(imported["structureSymmetryToleranceMm"], 5.0)
+                self.assertEqual(core.normalized_symmetry_tolerance_percent(junk), 10.0)
+        imported, _ = core.import_matching_conversion(self.context, reloaded, {"structureSymmetryTolerancePercent": 5})
+        self.assertEqual(imported["structureSymmetryTolerancePercent"], 5.0)
         kept, _ = core.import_matching_conversion(self.context, imported, {})
-        self.assertEqual(kept["structureSymmetryToleranceMm"], 5.0)
+        self.assertEqual(kept["structureSymmetryTolerancePercent"], 5.0)
+        core.save_conversion(self.context, kept)
+        self.assertEqual(self.saved()["structureSymmetryTolerancePercent"], 5.0)
+        reloaded, _ = core.load_or_create_conversion(self.context)
+        self.assertEqual(reloaded["structureSymmetryTolerancePercent"], 5.0)
 
     def test_import_carries_jbeam_opt_in_and_preserves_it_for_older_configs(self) -> None:
         conversion, _ = core.load_or_create_conversion(self.context)

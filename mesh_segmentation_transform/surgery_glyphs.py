@@ -2,19 +2,126 @@
 
 from __future__ import annotations
 
+import pickle
+import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 from functools import partial
+from itertools import zip_longest
+from pathlib import Path
 from threading import Lock
 
 import numpy as np
 
 from beamxp.core.texture_image import open_texture_image
+from beamxp.texture_workers import texture_executor
 from mesh_segmentation_transform.glyph_evidence_cache import cache_for_context
+from mesh_segmentation_transform.uv_topology import shared_uv_topology
 
 
 def evidence_key(member, material, layer_scope):
     return member.lower(), material, tuple(layer_scope)
+
+
+def evidence_for_part(evidence, member, material, layer_scope, part_key):
+    key = evidence_key(member, material, layer_scope)
+    return evidence.get((*key, part_key), evidence.get(key))
+
+
+def evidence_for_scope(evidence, member, material, layer_scope, parts):
+    # 2026-11-22: Opacity detection keeps each mesh's UV ownership. A final
+    # shared atlas needs the evidence of every mesh it contains, not just one.
+    if not parts:
+        return evidence.get(evidence_key(member, material, layer_scope))
+    values = {id(value): value for part in parts
+              if (value := evidence_for_part(evidence, member, material, layer_scope, part.key)) is not None}
+    if not values:
+        return None
+    first = next(iter(values.values()))
+    if len(values) == 1:
+        return first
+    from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+
+    ledger = rhd.SharedLayerRegionLedger()
+    for index, value in enumerate(values.values()):
+        ledger.record_evidence(str(index), replace(value, target_stage_keys=None))
+    regions, rotations, _sources, _added, masks = ledger.combined(
+        '0', first.size, list(first.regions), list(first.rotations), list(first.masks),
+    )
+    return replace(first, regions=tuple(regions), rotations=tuple(rotations), masks=tuple(masks),
+                   cacheable=all(value.cacheable for value in values.values()))
+
+
+def _empty_part_fallback(tasks, ledger, context, output_directory):
+    """2026-11-18: An unrelated atlas user cannot suppress a mesh's fallback."""
+    from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+
+    sources = [task for task in tasks if ledger.layers[task.member.lower()].opacity_sources]
+    if not sources or any(e.opacity_fallback for e in ledger.layers.values()):
+        return []
+    config, loaded = context["config"], context["loaded"]
+    parts = {part.key: part for task in sources for part in task.part_scope}
+    if len(parts) < 2:
+        return []
+    domains = {}
+
+    def masks_for(task, scope):
+        size = task.masks.mirror.shape[::-1]
+        key = (tuple(p.key for p in scope), task.symbols, size)
+        if key not in domains:
+            domains[key] = rhd.build_domain_masks(
+                loaded, scope, set(task.symbols), size, config, {},
+                lambda _line: None, {p.key for p in scope},
+            )
+        return domains[key]
+
+    empty = []
+    for part in parts.values():
+        if check := context.get("cancel_check"):
+            check()
+        # 2026-11-18: Inspect every ordinary layer before allowing opacity;
+        # accepted ink on this mesh retains the existing ordinary-first rule.
+        found = False
+        for task in tasks:
+            if part.key not in {p.key for p in task.part_scope}:
+                continue
+            evidence = ledger.layers[task.member.lower()]
+            if evidence.regions and evidence_detection(
+                evidence, masks_for(task, [part]).mirror, config,
+            ).regions:
+                found = True
+                break
+        if not found:
+            empty.append(part)
+        # 2026-11-18: Full-resolution masks are needed only while checking this
+        # mesh; retaining every atlas user's arrays would multiply peak memory.
+        domains.clear()
+    if not empty:
+        return []
+    results = []
+    for part in empty:
+        # 2026-11-22: Combining unrelated atlas users changes the coalesced
+        # charts and can discard whole label groups. Keep mesh domains intact;
+        # the existing detection session reuses identical pixels/UV domains.
+        fallback = rhd.SharedLayerRegionLedger()
+        for task in sources:
+            if part.key not in {p.key for p in task.part_scope}:
+                continue
+            if check := context.get("cancel_check"):
+                check()
+            rhd.build_rhd_texture(
+                context["archive"], loaded, task.member, output_directory,
+                config, context["mser_config"], context["relief_mser_config"],
+                part_scope=[part], material_scope=(task.material,),
+                material_layer_scope=(task.material_layer_scope,), masks=masks_for(task, [part]),
+                detection_session=context["session"], detection_size=task.detection_size,
+                shared_layer_regions=fallback, detect_only=True, require_glyph_detection=True,
+                opacity_fallback=True, log=lambda _line: None,
+            )
+            results.append(((*evidence_key(task.member, task.material, task.material_layer_scope), part.key),
+                            fallback.layers[task.member.lower()]))
+        domains.clear()
+    return results
 
 
 def evidence_detection(evidence, domain, config):
@@ -60,6 +167,30 @@ def glyph_overlap(bounds, mask, domain, origin=(0, 0)):
     )
 
 
+def glyph_free_parts(loaded, tasks, evidence, config, *, unknown=()):
+    """2026-11-18: Prove source-domain absence, including opacity and sibling maps."""
+    from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+
+    checked, blocked = set(), set(unknown)
+    for task in tasks:
+        for part in task.part_scope:
+            if part.key in blocked:
+                continue
+            marks = evidence_for_part(evidence, task.member, task.material, task.material_layer_scope, part.key)
+            if marks is None or not getattr(marks, 'cacheable', False):
+                blocked.add(part.key)
+                continue
+            checked.add(part.key)
+            if not marks.regions:
+                continue
+            triangles = list(rhd.uv_triangles_by_source(loaded, part, task.symbols).values())
+            crop = rhd.rasterise_uv_triangles_crop(triangles, np.broadcast_to(True, marks.size[::-1]))
+            if crop is None or any(glyph_overlap(bounds, mask, crop.mask, crop.bounds[:2]) > 0.
+                    for bounds, mask in zip(marks.regions, rhd._padded_masks(marks.masks, len(marks.regions)))):
+                blocked.add(part.key)
+    return checked - blocked
+
+
 def evidence_for_domain(evidence, domain, config):
     """2026-09-20: Scope donations without downsampling fine opacity evidence."""
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
@@ -70,6 +201,7 @@ def evidence_for_domain(evidence, domain, config):
                    rotations=tuple(detected.rotations), masks=tuple(detected.masks))
 
 
+@shared_uv_topology()
 def _detect_group(tasks, output_directory, context, *, log=None):
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
 
@@ -106,7 +238,9 @@ def _detect_group(tasks, output_directory, context, *, log=None):
     # 2026-10-22: opacity is a fallback for this material and exact part scope,
     # never an additional donor alongside resolved ordinary glyphs. A failed
     # ordinary check is not evidence of absence and must not enable fallback.
-    if len(completed) == len(sources) and not any(e.regions for e in ledger.layers.values()):
+    part_keys = {part.key for task in sources for part in task.part_scope}
+    if (len(part_keys) <= 1 and len(completed) == len(sources)
+            and not any(e.regions for e in ledger.layers.values())):
         for task in completed:
             if check := context.get("cancel_check"):
                 check()
@@ -126,6 +260,12 @@ def _detect_group(tasks, output_directory, context, *, log=None):
             evidence_key(task.member, task.material, task.material_layer_scope),
             ledger.layers[task.member.lower()],
         ))
+    if (len(completed) == len(sources)
+            and all(task.member.lower() in ledger.layers for task in completed)
+            and all(e.cacheable for e in ledger.layers.values())):
+        # 2026-11-18: Preserve ordinary evidence for its owners and record a
+        # separate choice for empty meshes, never merge opacity into their marks.
+        results.extend(_empty_part_fallback(completed, ledger, context, output_directory))
     return results
 
 
@@ -143,8 +283,83 @@ def _note_detection_done(group_index, report, future):
         report(group_index)
 
 
+def _mixed_init(snapshot, archive, config, mser_config, relief_config, workspace):
+    from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+    from mesh_segmentation_transform import symmetry_workers
+
+    symmetry_workers._initialise(snapshot, config)
+    loaded = symmetry_workers._SOURCE[0]
+    rhd._texture_worker_init(archive, str(loaded.path), config, mser_config, relief_config,
+                             workspace, loaded=loaded)
+
+
+def _mixed_detection(batch, pending, context, output, workers, record, report, log):
+    """2026-11-12: One bounded pool overlaps independent geometry and source marks."""
+    from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+    from mesh_segmentation_transform import symmetry_workers
+
+    failed_sweeps, failed_groups = [], []
+    def cost(item):
+        try:
+            return sum(len(rhd.parse_geometry(context["loaded"], instance.geometry_id).triangles)
+                       for instance in item[1].instances)
+        except (AttributeError, KeyError, ValueError):
+            return 0
+
+    # 2026-11-12: Start larger meshes early so a long sweep does not sit
+    # behind many glyph groups. Triangle count affects scheduling only.
+    ordered_sweeps = sorted(batch.pending, key=cost, reverse=True)
+    with tempfile.TemporaryDirectory(prefix="bx-textures-") as workspace:
+        snapshot = Path(workspace) / "source.pickle"
+        with snapshot.open("wb") as stream:
+            pickle.dump(context["loaded"], stream, protocol=5)
+        with texture_executor(ProcessPoolExecutor, temporary_directory=workspace,
+                              max_workers=workers, initializer=_mixed_init,
+                              initargs=(snapshot, context["archive"], context["config"],
+                                        context["mser_config"], context["relief_mser_config"], workspace)) as pool:
+            sweeps, groups = [], []
+            # 2026-11-12: Interleave submissions so neither independent phase
+            # waits behind the other's entire queue. Merge each in source order.
+            for sweep, group in zip_longest(ordered_sweeps, pending):
+                if sweep is not None:
+                    index, part = sweep
+                    future = pool.submit(symmetry_workers._sweep, part)
+                    future.add_done_callback(partial(symmetry_workers._done, index, batch.report))
+                    sweeps.append((index, part, future))
+                if group is not None:
+                    index, tasks = group
+                    future = pool.submit(_detect_group_worker, tuple(t for _, t in tasks), output)
+                    future.add_done_callback(partial(_note_detection_done, index, report))
+                    groups.append((index, tasks, future))
+            for index, part, future in sorted(sweeps, key=lambda item: item[0]):
+                try:
+                    result, timings = future.result()
+                except Exception as exc:
+                    log(f"  ! symmetry worker failed for {part.label}: {exc}; retrying in process")
+                    failed_sweeps.append((index, part))
+                else:
+                    batch.cache[part.key] = result
+                    rhd.TIMINGS.absorb(timings)
+            for index, tasks, future in groups:
+                try:
+                    values, timings = future.result()
+                except Exception as exc:
+                    log(f"  ! glyph detection worker failed: {exc}; retrying in process")
+                    failed_groups.append((index, tasks))
+                else:
+                    rhd.TIMINGS.absorb(timings)
+                    record(values, index)
+    # 2026-11-12: Pool resources are released before serial retries; the gate
+    # runs only after every sweep and every successful detection is available.
+    for index, part in failed_sweeps:
+        rhd.sweep_part(context["loaded"], part, context["config"], batch.cache)
+        batch.report(index)
+    for index, tasks in failed_groups:
+        record(_detect_group(tuple(t for _, t in tasks), output, context, log=log), index)
+
+
 def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log, progress=None,
-                           *, qualify_surgery=True, cancel_check=None):
+                           *, qualify_surgery=True, cancel_check=None, sweep_parts=None):
     """2026-09-20: Detect every source once, before choosing any rigid faces.
 
     Detection covers all selected uses of each material, including faces that
@@ -154,17 +369,31 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
 
     archive, loaded, config = context["archive"], context["loaded"], context["config"]
+    batch = None
+    if sweep_parts is not None:
+        from mesh_segmentation_transform.preparation_progress import (
+            combined_preparation_progress,
+        )
+        from mesh_segmentation_transform.symmetry_workers import (
+            SweepBatch,
+            prepare_sweeps,
+        )
+
+        progress = combined_preparation_progress(progress)
+        if rhd.texture_correction_worker_count(config, len(sweep_parts)) > 1:
+            batch = SweepBatch(loaded, sweep_parts, config, sweep_cache, progress)
+        else:
+            prepare_sweeps(loaded, sweep_parts, config, sweep_cache, log, progress)
     tasks = []
+    unknown_parts = set()
     sizes = {}
-    mask_cache = {}
-    for texture_index, (member, entries) in enumerate(bindings.items(), 1):
+    mask_requests = {}
+    task_mask_keys = []
+    rhd.emit_progress(progress, "begin", "prepare_surgery_masks", "Reading glyph detection sources",
+                      current=0, total=len(bindings))
+    for member, entries in bindings.items():
         if cancel_check is not None:
             cancel_check()
-        rhd.emit_progress(
-            progress, "begin", "prepare_surgery_masks",
-            f"Preparing glyph detection masks for {member}",
-            current=texture_index - 1, total=len(bindings),
-        )
         grouped = {}
         for job in rhd.correction_jobs_for_texture(loaded, entries):
             grouped.setdefault((job.material, job.materials_member, job.material_key), []).append(job)
@@ -182,27 +411,28 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
                         sizes[member] = image.size
                 except Exception as exc:
                     log(f"  ! cannot read surgery glyph source {member}: {exc}")
+                    unknown_parts.update(job.part.key for job in jobs)
                     continue
             parts = list({job.part.key: job.part for job in jobs}.values())
             symbols = set().union(*(job.symbols for job in jobs))
             key = (frozenset(symbols), sizes[member], tuple(sorted(p.key for p in parts)))
-            if key not in mask_cache:
-                mask_cache[key] = rhd.build_domain_masks(
-                    loaded, parts, symbols, sizes[member], config, sweep_cache,
-                    lambda _line: None, {p.key for p in parts},
-                )
+            mask_requests.setdefault(key, (parts, symbols, sizes[member]))
+            task_mask_keys.append(key)
             tasks.append(rhd.TextureCorrectionTask(
-                member, material, tuple(parts), mask_cache[key], 0,
+                member, material, tuple(parts), None, 0,
                 (materials_member, material_key), symbols=frozenset(symbols),
             ))
-        rhd.emit_progress(
-            progress, "end", "prepare_surgery_masks",
-            f"Prepared glyph detection masks for {texture_index}/{len(bindings)} atlas files",
-            current=texture_index, total=len(bindings),
-        )
+    from mesh_segmentation_transform.mask_workers import source_masks
+
+    masks = source_masks(mask_requests, loaded, config, sweep_cache, progress, cancel_check)
+    for task, key in zip(tasks, task_mask_keys):
+        task.masks = masks[key]
+    if not mask_requests:
+        rhd.emit_progress(progress, "end", "prepare_surgery_masks", "No glyph detection masks required",
+                          current=0, total=0)
     rhd.assign_group_detection_size(tasks, sizes.get)
     groups = rhd.shared_layer_task_groups(tasks)
-    workers = rhd.texture_correction_worker_count(config, len(groups))
+    workers = rhd.texture_correction_worker_count(config, len(groups) + (len(batch.pending) if batch else 0))
     with rhd.timed("glyph evidence key"):
         cache, recipe = cache_for_context(context, log) if groups else (None, None)
     cache_keys = {}
@@ -229,7 +459,7 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
         # complete groups so retries and ordinary-first opacity rules survive.
         expected = {evidence_key(t.member, t.material, t.material_layer_scope)
                     for _, t in groups[index - 1] if t.detect}
-        if cache is not None and index in cache_keys and {key for key, _ in values} == expected:
+        if cache is not None and index in cache_keys and {key for key, _ in values if len(key) == 3} == expected:
             try:
                 with rhd.timed("save glyph evidence"):
                     cache.save(cache_keys[index], values)
@@ -257,7 +487,7 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
                     values = cache.load(key)
                 expected = {evidence_key(t.member, t.material, t.material_layer_scope)
                             for _, t in group if t.detect}
-                if values is not None and {k for k, _ in values} != expected:
+                if values is not None and {k for k, _ in values if len(k) == 3} != expected:
                     values = None
             except (OSError, ValueError, TypeError, AttributeError) as exc:
                 log(f"  glyph evidence cache unavailable for group {index}: {exc}")
@@ -268,10 +498,13 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
             report_completed(index)
     if cache is not None:
         log(f"  glyph evidence cache: {len(groups) - len(pending)}/{len(groups)} material groups reused")
-    if workers > 1 and pending:
-        with ProcessPoolExecutor(
+    if batch is not None and (pending or batch.pending):
+        _mixed_detection(batch, pending, context, output_directory, workers, record, report_completed, log)
+    elif workers > 1 and pending:
+        with tempfile.TemporaryDirectory(prefix="bx-textures-") as workspace, texture_executor(ProcessPoolExecutor,
+            temporary_directory=workspace,
             max_workers=workers, initializer=rhd._texture_worker_init,
-            initargs=(archive, str(loaded.path), config, context["mser_config"], context["relief_mser_config"]),
+            initargs=(archive, str(loaded.path), config, context["mser_config"], context["relief_mser_config"], workspace),
         ) as pool:
             futures = [(index, pool.submit(_detect_group_worker, tuple(t for _, t in group), output_directory))
                        for index, group in pending]
@@ -301,6 +534,7 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
         f"Checked glyphs for {len(completed)}/{len(groups)} material groups",
         current=len(completed), total=len(groups), workers=workers,
     )
+    context['glyph_free_parts'] = glyph_free_parts(loaded, tasks, evidence, config, unknown=unknown_parts)
     # 2026-10-26: Load-time preparation records original-face evidence only.
     # The build still qualifies its own freshly analysed surgery candidates.
     if not qualify_surgery:
@@ -309,7 +543,14 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
         progress, "begin", "qualify_surgery",
         "Matching detected glyphs to mesh faces", current=0, total=1,
     )
-    gate_surgery_candidates(loaded, tasks, evidence, sweep_cache, config, log)
+    protected = context.get("recipe_material_symbols")
+    if protected:
+        from mesh_segmentation_transform.racing_texture_export import protect_faces
+        protect_faces(loaded, sweep_cache, protected)
+    dependent = gate_surgery_candidates(loaded, tasks, evidence, sweep_cache, config, log,
+                                       forced=context.get("force_mirrored_part_keys", ()),
+                                       **({"mirrored_children": protected} if protected else {}))
+    context['glyph_free_parts'] -= dependent
     rhd.emit_progress(
         progress, "end", "qualify_surgery",
         "Matched detected glyphs to mesh faces", current=1, total=1,
@@ -317,7 +558,7 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
     return evidence
 
 
-def gate_surgery_candidates(loaded, tasks, evidence, sweep_cache, config, log):
+def gate_surgery_candidates(loaded, tasks, evidence, sweep_cache, config, log, *, forced=(), mirrored_children=()):
     """2026-09-20: Require at least one glyph on a candidate before its surgery.
 
     The gate exists to stop frivolous stitches: a symmetric group carrying no
@@ -331,17 +572,26 @@ def gate_surgery_candidates(loaded, tasks, evidence, sweep_cache, config, log):
     faces rejected 24 of its 27 dashboard candidates, so those labels were
     flipped one by one in place and came out in reversed order.
     """
+    from mesh_segmentation_transform import mesh_adoption
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+
+    proposals = mesh_adoption.propose(sweep_cache, forced or (), config.adoptable_prop_meshes, mirrored_children)
+    # 2026-11-18: A currently rejected host can affect a later adoption choice.
+    # Only blank meshes outside all proposed geometry relationships are inert.
+    dependent = {key for key, sweep in sweep_cache.items() if sweep.candidates}
+    dependent.update(proposals)
+    dependent.update(host for host, _candidate, _transform in proposals.values())
+    originals = mesh_adoption.stage(sweep_cache, proposals)
 
     accepted = {}
     uv_cache = {}
     crop_cache = {}
     for task in tasks:
-        marks = evidence.get(evidence_key(task.member, task.material, task.material_layer_scope))
-        if marks is None or not marks.regions:
-            continue
         symbols = task.symbols
         for part in task.part_scope:
+            marks = evidence_for_part(evidence, task.member, task.material, task.material_layer_scope, part.key)
+            if marks is None or not marks.regions:
+                continue
             sweep = sweep_cache.get(part.key)
             if sweep is None:
                 continue
@@ -371,6 +621,13 @@ def gate_surgery_candidates(loaded, tasks, evidence, sweep_cache, config, log):
                     for bounds, mask in zip(marks.regions, rhd._padded_masks(marks.masks, len(marks.regions)))
                 ):
                     keep.add(candidate.candidate_id)
+    if proposals:
+        mesh_adoption.qualify(accepted, sweep_cache, proposals, originals, loaded.unit_scale)
+    retain_qualified_sweeps(sweep_cache, accepted, log)
+    return dependent
+
+
+def retain_qualified_sweeps(sweep_cache, accepted, log):
     for part_key, sweep in list(sweep_cache.items()):
         keep = accepted.get(part_key, set())
         # 2026-11-02: A steering-guided column preserves control sockets and

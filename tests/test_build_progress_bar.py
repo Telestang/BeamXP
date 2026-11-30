@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import tkinter as tk
 import unittest
+from itertools import pairwise
 from tkinter import ttk
 from types import SimpleNamespace
 from typing import ClassVar
@@ -65,6 +66,61 @@ class FakeBar:
     @property
     def fraction(self) -> float:
         return self.value / self.maximum if self.maximum else 0.0
+
+
+def test_build_continues_after_adopted_preparation_without_stalling():
+    app = FakeApp()
+    app._advance_progress(.25)
+    targets = []
+    for stage in range(1, 9):
+        app._handle_build_progress({"stage": stage, "stage_total": 8, "current": 1, "total": 1,
+                                    "progress_start": .25})
+        targets.append(app._progress_target)
+    assert targets[0] > .25
+    assert all(after > before for before, after in pairwise(targets))
+    assert targets[-1] == 1
+
+
+def test_sticker_notice_and_skipped_stages_reach_both_progress_callbacks(tmp_path, monkeypatch):
+    from beamxp import hand_drive_core as core
+    from beamxp import rear_window_sticker
+    from tests.test_plate_xp import PlateXpTests
+
+    context = PlateXpTests._context(SimpleNamespace(root=tmp_path))
+    conversion = core.base_conversion_config(context)
+    core.set_variant_build_mode(conversion["variants"]["base"], core.BUILD_ORIGINAL)
+    conversion["variants"]["base"]["registration"] = "TEST"
+    monkeypatch.setattr(rear_window_sticker, "apply_to_build", lambda *_: {
+        "enabled": True, "placed": [], "skipped": [{"config": "base", "reason": "No rear glass"}]})
+    events, labels = [], []
+    core.build_batch(context, conversion, write_zip=False, progress=labels.append, progress_events=events.append)
+    assert list(dict.fromkeys(event["stage"] for event in events)) == list(range(1, 9))
+    assert [f"Stage {e['stage']}/8 — {e['message']}" for e in events] == labels
+    assert "Stage 7/8 — Sticker skipped for base: No rear glass" in labels
+
+
+def test_overlapping_mesh_and_glyph_work_advances_only_completed_shares():
+    from mesh_segmentation_transform.preparation_progress import (
+        combined_preparation_progress,
+    )
+
+    app = FakeApp()
+    events = []
+
+    def receive(event):
+        events.append(event)
+        app._handle_build_progress({"stage": 5, "stage_total": 8, **event})
+
+    progress = combined_preparation_progress(receive)
+    for phase, current in (("prepare_surgery_masks", 2), ("detect_surgery_glyphs", 1),
+                           ("sweep_parts", 1), ("detect_surgery_glyphs", 2), ("sweep_parts", 2)):
+        progress({"phase": phase, "current": current, "total": 2, "event": "progress"})
+    fractions = [event["stage_fraction"] for event in events]
+    assert fractions == sorted(fractions)
+    assert all(a < b for a, b in pairwise(fractions))
+    assert abs(fractions[0] - .04) < 1e-9
+    assert abs(fractions[-1] - .64) < 1e-9
+    assert abs(app._progress_target - (.1 + .8 * .64)) < 1e-9
 
 
 class FakeApp(BuildAndPreviewMixin, WorkerHandlersMixin):
@@ -200,7 +256,7 @@ class ProgressDirectionTests(unittest.TestCase):
             "current": 2, "total": 7, "workers": 4,
         })
         self.assertIn("2/7 material groups checked", self.app.status)
-        self.assertIn("4 worker(s)", self.app.status)
+        self.assertIn("4 workers", self.app.status)
 
 
 class StageWeightTests(unittest.TestCase):
@@ -293,6 +349,7 @@ class BuildFillLifecycleTests(unittest.TestCase):
         app._save_app_settings_from_ui = lambda: None
         with patch("beamxp.hand_drive_ui.build_and_preview.threading.Thread"):
             app._start_build(install=False)
+        self.assertEqual(app.status, "Stage 1/8 — Preparing build plan...")
         self.assertEqual(app.busy_progress.mode, "determinate")
         self.assertEqual(app.busy_progress.fraction, 0.0)
         self.assertEqual(app.busy_progress.starts, 0)

@@ -157,12 +157,47 @@ def supported_structure_visual_frame(core, section, header, effective, positions
     return True
 
 
-def _preserve_prop(core, header, values, resolved, before_positions, after_positions, variables):
+def supported_global_light(core, row, document, positions, after_positions):
+    # 2026-11-15: meshs.lua/processProps sets global rest position/rotation
+    # per SPOTLIGHT/POINTLIGHT instance after setRefNodes. A static emitter
+    # needs no shared bulb-row edit when its valid reference frame moves;
+    # ordinary light placement still comes from the parent slots2 variables.
+    if row.section != 'props' or row.effective.get('mesh') not in ('SPOTLIGHT', 'POINTLIGHT'):
+        return False
+    # 2026-11-15: Only a light-only source can be passed through unchanged.
+    # An opaque named section may consume a slot variable without declaring
+    # a table row or a colon-qualified node link.
+    if not isinstance(document, dict) or document.keys() - {'information', 'slotType', 'props'}:
+        return False
+    try:
+        for key in ('baseTranslationGlobal', 'baseRotationGlobal'):
+            value = row.effective.get(key)
+            if not isinstance(value, dict) or not {'x', 'y', 'z'} <= value.keys():
+                return False
+            _vector(value)
+        if any(np.any(_vector(row.effective.get(key))) for key in ('rotation', 'translation')):
+            return False
+    except ValueError:
+        return False
+    return supported_structure_visual_frame(core, 'props', row.header, row.effective, positions, after_positions)
+
+
+def _preserve_prop(core, header, values, resolved, before_positions, after_positions, variables, slider_weight=None):
     if not supported_structure_visual_frame(core, "props", header, resolved, before_positions, after_positions):
         raise ValueError("Unsupported prop reached physical conversion")
     row = effective_row_text(header, resolved)
     point = core.prop_row_pivot_position(row, before_positions, None, (), variables)
     rotation, _ = core.prop_rest_rotation_override(row, before_positions)
+    if slider_weight is not None:
+        # 2026-11-29: meshs.lua/processProps sets the rigid global anchor and
+        # live frame offset separately. Their sum places the lever at the
+        # converted pivot and restores its stock fraction of slider travel.
+        if point is None:
+            raise ValueError("Converted slider prop is missing its requested rest pivot")
+        ref, slider, _ = _frame_ids(resolved)
+        span = np.subtract(after_positions[slider], after_positions[ref])
+        point = np.asarray(point) - slider_weight * span
+        _set_field(values, header, "translationOffset", _xyz((slider_weight, 0, 0)))
     if point is not None:
         local = core.pos_before_node_transforms(json.dumps(resolved), point, (), variables)
         _set_field(values, header, "baseTranslationGlobal", _xyz(local))
@@ -209,6 +244,10 @@ def _preserve_trigger(core, header, values, resolved, target, before_positions, 
     target_base = new_frame.T @ old_frame @ base_matrix
     angles = core.euler_from_matrix3(target_base.tolist())
     _set_field(values, header, "baseRotation", _xyz((-angles[0], angles[2], -angles[1])))
+    # 2026-11-18: Final visual correction is applied after physical planning.
+    # Its attached trigger must express orientation in the final live frame.
+    if isinstance(resolved.get('beamxpFollow'), dict):
+        _set_field(values, header, 'beamxpFollow', {**resolved['beamxpFollow'], 'frame': new_frame.T.tolist()})
     for key in resolved:
         if key.split(":", 1)[0] in {"idRef", "idX", "idY"} and ":" in key:
             matching = next((value for source_key, value in target.items()
@@ -235,7 +274,7 @@ def _resolved_rows(core, table, inherited_options, variables):
 
 
 def preserve_structure_visuals(core, body, before_positions, after_positions, inherited_options=(), variables=None,
-                               source_body=None, frame_mappings=()):
+                               source_body=None, frame_mappings=(), slider_frames=None):
     from beamxp.jbeam_structures import _node_links
 
     changed_nodes = {name for name, point in after_positions.items() if before_positions.get(name) != point}
@@ -284,7 +323,8 @@ def preserve_structure_visuals(core, body, before_positions, after_positions, in
                     # offset from idRef; its global normal stays unchanged.
                     _set_field(values, header, "refBaseTranslation", offset)
                 elif section == "props":
-                    _preserve_prop(core, header, values, resolved, before_positions, after_positions, variables)
+                    weight = slider_frames.get(_frame_ids(resolved)) if slider_frames else None
+                    _preserve_prop(core, header, values, resolved, before_positions, after_positions, variables, weight)
                 else:
                     if not supported_structure_visual_frame(core, section, header, resolved, before_positions):
                         raise ValueError("Unsupported trigger reached physical conversion")

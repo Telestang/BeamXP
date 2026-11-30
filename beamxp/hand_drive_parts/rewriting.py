@@ -69,7 +69,12 @@ from beamxp.core.files import (
     zip_member_path,
 )
 from beamxp.core.geometry import (
+    euler_yxz_from_matrix3,
+    matrix3_from_matrix4,
+    mirror_rotation_matrix_x,
     mirrored_base_rotation_global,
+    multiply_matrix3,
+    rotation_transpose_matrix3,
 )
 from beamxp.core.models import (
     BakedMeshSpec,
@@ -293,6 +298,27 @@ def transform_flexbody_row(
         return replace_inline_vector(row, "pos", pos_before_node_transforms(row, target_pos, inherited_options))
 
     if action == "mirror":
+        ops = node_transform_ops(node_transform_source_texts(row, inherited_options))
+        if has_node_rotations(ops):
+            # 2026-11-19: meshs.lua/process resolves the slot rotation before
+            # setInitialTransformation. Reflect that full frame, then solve
+            # the row rotation in Ry*Rx*Rz order (R_row * R_node = R_target).
+            # Native Percheron GPS capture showed a placement stored in the
+            # COLLADA node moved outboard: the engine treats it as a mesh
+            # origin. Keep the fitted placement in the JBeam pos/rot instead.
+            unit_row = replace_or_append_inline_vector(
+                row, "scale", (1.0, 1.0, 1.0), preferred_key="pos" if vector_from_row(row, "pos") is not None else "rot")
+            source = flexbody_row_source_matrix(unit_row, inherited_options)
+            target_pos = (-source[0][3] + delta_x, source[1][3], source[2][3])
+            local_pos = pos_before_node_transforms(row, target_pos, inherited_options)
+            node_rotation = matrix3_from_matrix4(node_transform_matrix(ops, local_pos[0]))
+            target_rotation = mirror_rotation_matrix_x(matrix3_from_matrix4(source))
+            local_rotation = multiply_matrix3(target_rotation, rotation_transpose_matrix3(node_rotation))
+            # 2026-11-19: tableSchema.lua accepts only one options column.
+            # Add the missing rotation inside the existing position options.
+            out = replace_or_append_inline_vector(row, "pos", local_pos, preferred_key="rot")
+            return replace_or_append_inline_vector(
+                out, "rot", euler_yxz_from_matrix3(local_rotation), preferred_key="pos")
         out = row
         pos = vector_from_row(out, "pos")
         if pos is not None:
@@ -369,6 +395,10 @@ def rewrite_flexbody_meshes_with_transforms(
             bake_transform_into_dae = not flexbody_row_can_carry_transform(
                 row, row_transform[0], row_transform[1]
             )
+            # 2026-11-19: transform_flexbody_row also resolves inherited
+            # rotations into the emitted pos/rot. Positioned shared meshes
+            # retain their original COLLADA origin instead of baking a second
+            # placement into it, which the engine interprets differently.
         if mesh and mesh in mesh_map and shared_bake is not None:
             baked_mesh = add_baked_shared_mesh(
                 shared_bake,
@@ -448,12 +478,18 @@ def rewrite_prop_meshes_with_globals(
     inherited_options: Iterable[str] = (),
     shared_bake: SharedBakeContext | None = None,
     mesh_pivots: dict[str, tuple[float, float, float]] | None = None,
+    h_pattern_axes: dict[str, str] | None = None,
 ) -> str:
     # 2026-10-20: Mod props can span lines; scan complete rows so inline
     # placement options are appended inside the row's closing bracket.
     out_lines: list[str] = []
     cursor = 0
     options_index = None
+    header = None
+    animation_rows = None
+    if h_pattern_axes and any(json.dumps(channel) in array_text for channel in h_pattern_axes):
+        from beamxp.jbeam_structures import _table_rows
+        animation_rows = iter(_table_rows(sjson.decode(array_text), inherited_options))
     for start, end in _row_spans(array_text):
         out_lines.append(array_text[cursor:start])
         content = array_text[start:end]
@@ -461,6 +497,10 @@ def rewrite_prop_meshes_with_globals(
             cells = sjson.decode(content)
             if cells and cells[0] == "func":
                 options_index = len(cells)
+                header = cells
+        animation = None
+        if animation_rows is not None and sjson.decode(content)[0] != "func":
+            animation = next(animation_rows)[3]
 
         matched_old_mesh: str | None = None
         baked_mesh: str | None = None
@@ -532,6 +572,10 @@ def rewrite_prop_meshes_with_globals(
                             inherited_options,
                         )
                         content = replace_or_append_prop_rotation_global(content, jbeam_rotation, options_index)
+                        if animation is not None and animation.get('func') in h_pattern_axes:
+                            from beamxp.h_pattern import reflect_prop_animation
+                            content = reflect_prop_animation(
+                                animation, content, header, node_positions, h_pattern_axes[animation['func']])
         elif matched_old_mesh in prop_row_transforms:
             pass
         elif matched_old_mesh in prop_global_positions:
@@ -794,10 +838,12 @@ def mirror_lateral_node_id(value: str) -> str:
 
 def build_node_mirror_map(
     node_positions: dict[str, tuple[float, float, float]],
+    *, node_ids: Iterable[str] | None = None,
 ) -> dict[str, str]:
     mirror_map: dict[str, str] = {}
     items = list(node_positions.items())
-    for node_id, (x, y, z) in items:
+    sources = items if node_ids is None else ((n, node_positions[n]) for n in node_ids if n in node_positions)
+    for node_id, (x, y, z) in sources:
         if abs(x) < 1e-5:
             mirror_map[node_id] = node_id
             continue
@@ -1200,23 +1246,15 @@ def relocate_part_for_slot(
             text, node_mirror_map, known_nodes, group_map, known_groups
         ),
     )
-    for key in _node_link_sections(out):
-        out = transform_helpers.replace_array_region(
-            out,
-            key,
-            lambda text: mirror_quoted_references(text, node_mirror_map, known_nodes),
-        )
-    out = transform_helpers.replace_array_region(
-        out,
+    edits = [(key, lambda text: mirror_quoted_references(text, node_mirror_map, known_nodes))
+             for key in _node_link_sections(out)]
+    edits.append((
         "flexbodies",
         lambda text: mirror_flexbody_group_lists(text, group_map, known_groups),
-    )
+    ))
     for key in ("slots", "slots2"):
-        out = transform_helpers.replace_array_region(
-            out,
-            key,
-            lambda text: relocate_slot_rows(text, slot_map, known_slots),
-        )
+        edits.append((key, lambda text: relocate_slot_rows(text, slot_map, known_slots)))
+    out = transform_helpers.replace_array_regions(out, edits)
     offset = relocation.node_offset
     if any(abs(value) > 1e-9 for value in offset):
         out = _inject_node_move(out, offset)
@@ -1962,7 +2000,11 @@ def _replace_vector_numbers(text: str, values: Vec3) -> str | None:
     """Rewrite an inline ``{"x":..,"y":..,"z":..}`` in place, keeping its layout."""
     match = _BARE_VECTOR_RE.search(text)
     if match is None:
-        return None
+        original = _parse_vector(text)
+        if original is None:
+            return None
+        rounded = tuple(round(v, 6) for v in values)
+        return text if original == rounded else json.dumps(dict(zip("xyz", rounded)), separators=(",", ":"))
     out = text
     for name, value in zip(("z", "y", "x"), (values[2], values[1], values[0])):
         rounded = round(value, 6)
@@ -1972,11 +2014,23 @@ def _replace_vector_numbers(text: str, values: Vec3) -> str | None:
     return out
 
 
-def _parse_vector(text: str) -> Vec3 | None:
+def _parse_vector(text: str, *, full_only: bool = False) -> Vec3 | None:
     match = _BARE_VECTOR_RE.search(text)
-    if match is None:
+    if match is not None:
+        return (float(match.group("x")), float(match.group("y")), float(match.group("z")))
+    literal = text.strip()
+    if full_only or not literal.startswith("{"):
         return None
-    return (float(match.group("x")), float(match.group("y")), float(match.group("z")))
+    if literal == "{}":
+        return (0., 0., 0.)
+    try:
+        fields = sjson.decode(literal)
+    except ValueError:
+        return None
+    if isinstance(fields, dict) and fields.keys() <= {"x", "y", "z"} and all(
+            type(value) in (int, float) for value in fields.values()):
+        return tuple(fields.get(axis, 0.) for axis in "xyz")
+    return None
 
 
 def _mirror_box_size(values: Vec3) -> Vec3:
@@ -2052,10 +2106,22 @@ def _trigger_row_vector(
 ) -> Vec3:
     """One xyz column of a trigger row, or zeroes when it has none."""
     position = index_of.get(column)
-    if position is None or position >= len(spans):
-        return (0.0, 0.0, 0.0)
-    start, end = spans[position]
-    return _parse_vector(row[start:end]) or (0.0, 0.0, 0.0)
+    if position is not None and position < len(spans):
+        start, end = spans[position]
+        return _parse_vector(row[start:end]) or (0.0, 0.0, 0.0)
+    for start, end in reversed(spans[max(index_of.values(), default=-1) + 1:]):
+        option = row[start:end]
+        if f'"{column}"' in option:
+            try:
+                fields = sjson.decode(option)
+            except ValueError:
+                continue
+            if isinstance(fields, dict) and column in fields:
+                value = fields[column]
+                if isinstance(value, dict) and all(type(v) in (int, float) for v in value.values()):
+                    return tuple(value.get(axis, 0.0) for axis in "xyz")
+                break
+    return (0.0, 0.0, 0.0)
 
 
 def _trigger_row_size(
@@ -2159,14 +2225,21 @@ def _trigger_row_centre(
     spans: list[tuple[int, int]],
     index_of: dict[str, int],
     authored_frame: tuple[Vec3, Vec3, Vec3, Vec3],
+    *,
+    placed: bool = False,
 ) -> Vec3 | None:
-    """Where this row's box sits in vehicle space as authored.
-
-    A global anchor is still the corner a box grows from (the Ardente sunvisor
-    pair comes out symmetric to the millimetre read that way), so callers treat
-    it exactly as they treat the frame-relative one.
-    """
+    """Read the saved answer's anchor or the fitted shape's actual anchor."""
     stated = _trigger_row_global_anchor(row)
+    if placed:
+        # 2026-11-27: events.lua/processTriggers sets the base, then calls
+        # update(translation, rotation). Saved answers are keyed on the base.
+        anchor = stated[1] if stated is not None else local_to_world(
+            authored_frame, _trigger_row_vector(row, spans, index_of, "baseTranslation"))
+        offset = _trigger_row_vector(row, spans, index_of, "translation")
+        if any(offset):
+            end = local_to_world(authored_frame, offset)
+            return tuple(anchor[i] + (end[i] - authored_frame[0][i]) for i in range(3))
+        return anchor
     if stated is not None:
         return stated[1]
     base_column = index_of.get("baseTranslation")
@@ -2175,9 +2248,7 @@ def _trigger_row_centre(
     if base_column is None or base_column >= len(spans):
         return None
     start, end = spans[base_column]
-    return local_to_world(
-        authored_frame, _parse_vector(row[start:end]) or (0.0, 0.0, 0.0)
-    )
+    return local_to_world(authored_frame, _parse_vector(row[start:end], full_only=True) or (0.0, 0.0, 0.0))
 
 
 def _trigger_row_owner(
@@ -2194,7 +2265,7 @@ def _trigger_row_owner(
     to the mesh it labels. There is no default -- a mesh with no verdict leaves
     the box exactly where it was authored.
     """
-    centre = _trigger_row_centre(row, spans, index_of, authored_frame)
+    centre = _trigger_row_centre(row, spans, index_of, authored_frame, placed=True)
     if not owners or centre is None:
         return None
     return _owning_transform(centre, source_ids[0], owners)
@@ -2208,6 +2279,9 @@ def _mirror_trigger_row(
     owners: TriggerOwners | None = None,
     frame_twins: dict[str, str] | None = None,
     follows: TriggerFollowMap | None = None,
+    reflected_labels: set[str] | None = None,
+    inherited_options: Iterable[str] = (),
+    variables: dict[str, object] | None = None,
 ) -> tuple[str, str | None]:
     """Mirror one trigger row. Returns the row and a reason when left untouched."""
     spans = _row_element_spans(row)
@@ -2240,10 +2314,24 @@ def _mirror_trigger_row(
         if owner is None:
             return row, "pinned in place by the Triggers table"
     else:
-        owner = _trigger_row_owner(row, spans, index_of, source_ids, authored_frame, owners)
+        placement = trigger_placement_frame(*(node_positions[n] for n in source_ids)) or authored_frame
+        owner = _trigger_row_owner(row, spans, index_of, source_ids, placement, owners)
     if owner is None:
         return row, None
     owner_action, owner_delta, owner_matrix = owner
+    if owner_action == 'follow-unresolved':
+        return row, 'Follow attachment unresolved; original placement retained'
+    if owner_action == 'follow':
+        from beamxp import hand_drive_core as core
+        from beamxp.trigger_follow import needs_rewrite, rewrite
+
+        if not needs_rewrite(owner.data):
+            return row, None
+        result = rewrite(core, row, columns, node_positions, owner, inherited_options, variables)
+        # 2026-11-18: Follow inherits a reflected host's handed display labels.
+        if reflected_labels is not None and owner.data['mode'] in _REFLECTING_ACTIONS and trigger_id:
+            reflected_labels.add(trigger_id)
+        return result, None
 
     if frame_twins and any(node_id in frame_twins for node_id in source_ids):
         # A generated frame is available for this row: the ref nodes that carry
@@ -2415,6 +2503,9 @@ def _mirror_trigger_row(
     out = row
     for start, end, replacement in sorted(edits, reverse=True):
         out = out[:start] + replacement + out[end:]
+    # 2026-11-15: Only a successfully reflected row opts into the label hook.
+    if reflected_labels is not None and owner_action in _REFLECTING_ACTIONS and trigger_id:
+        reflected_labels.add(trigger_id)
     return out, None
 
 
@@ -2705,12 +2796,19 @@ def rewrite_triggers(
     owners: TriggerOwners | None = None,
     frame_twins: dict[str, str] | None = None,
     follows: TriggerFollowMap | None = None,
+    reflected_labels: set[str] | None = None,
+    inherited_options: Iterable[str] = (),
+    variables: dict[str, object] | None = None,
 ) -> str:
     columns = trigger_column_names(array_text)
     if not columns:
         return array_text
 
     rows = _row_spans(array_text)
+    # 2026-11-21: Table modifiers join inherited slot operations when Follow
+    # resolves a global anchor; unchanged rows retain their original text.
+    inherited_options = tuple(inherited_options)
+    transformed_rows = _section_node_transform_rows(array_text) if follows else {}
     ids: list[str | None] = []
     for start, end in rows:
         row = array_text[start:end]
@@ -2721,11 +2819,16 @@ def rewrite_triggers(
     newline = "\r\n" if "\r\n" in array_text else "\n"
     out = array_text
     for (start, end), trigger_id in reversed(list(zip(rows, ids))):
-        if trigger_id is None or trigger_id == "id" or trigger_id in twinned:
+        # 2026-11-15: Paired IDs prevent automatic reflection of an existing
+        # left/right pair, but an explicit Triggers-table answer takes priority
+        # (as it already does in preview_trigger_boxes). This also covers Move.
+        protected_pair = trigger_id in twinned and (follows is None or trigger_id not in follows)
+        if trigger_id is None or trigger_id == "id" or protected_pair:
             continue
         row = array_text[start:end]
         mirrored, reason = _mirror_trigger_row(
-            row, columns, node_positions, node_mirror_map, owners, frame_twins, follows
+            row, columns, node_positions, node_mirror_map, owners, frame_twins, follows, reflected_labels,
+            (*inherited_options, transformed_rows.get(start, '')), variables,
         )
         out = out[:start] + mirrored + out[end:]
         if reason is not None:
@@ -2823,7 +2926,7 @@ _FRAME_DRIVER_SECTIONS = ("torsionHydros",)
 _FRAME_STRUCTURE_SECTIONS = ("beams", "torsionbars", "torsionHydros")
 # Verdicts that actually move geometry. "skip" and friends leave the box where
 # it was authored, so there is nothing to build a frame for.
-_FRAME_TRANSFORMING_ACTIONS = _REFLECTING_ACTIONS | {"translate"}
+_FRAME_TRANSFORMING_ACTIONS = _REFLECTING_ACTIONS | {"translate", "follow", "follow-unresolved"}
 
 
 def hydro_driven_nodes(part_body: str) -> set[str]:
@@ -3026,7 +3129,8 @@ def _requested_frame_twins(
             )
             if authored_frame is None:
                 continue
-            centre = _trigger_row_centre(row, spans, index_of, authored_frame)
+            placement = trigger_placement_frame(*(node_positions[n] for n in source_ids)) or authored_frame
+            centre = _trigger_row_centre(row, spans, index_of, placement, placed=True)
             if centre is None or not owners:
                 continue
             if _owning_transform(centre, source_ids[0], owners) is None:
@@ -3216,14 +3320,15 @@ def generate_trigger_frame_twins(
         # build -- vanilla holds every stalk node with at least two beams.
         return abandon(f"ref node {unheld[0]} has no beams to copy")
 
-    out = part_body
+    transforms = []
     for section, insertions in edits.items():
         def apply(text: str, insertions=insertions) -> str:
             for offset, addition in sorted(insertions, reverse=True):
                 text = text[:offset] + addition + text[offset:]
             return text
 
-        out = transform_helpers.replace_array_region(out, section, apply)
+        transforms.append((section, apply))
+    out = transform_helpers.replace_array_regions(part_body, transforms)
     return out, twin_names, twin_positions, notes
 
 
@@ -3256,8 +3361,11 @@ def note_trigger_frames_in_part(part_body: str, notes: list[tuple[str, str]]) ->
 
 
 def _iter_trigger_rows(part_body: str):
-    """Every trigger row in a part with its column index and element spans."""
-    for section in TRIGGER_SECTIONS:
+    """The named rows that survive schema processing in this fitted part."""
+    # 2026-11-27: tableSchema.processJbeamTableRow replaces earlier IDs in
+    # a table. sectionMerger.mergeNamedSections then overlays triggers2.
+    winners = {}
+    for section in reversed(TRIGGER_SECTIONS):
         array_text = transform_helpers.extract_named_array(part_body, section)
         if not array_text:
             continue
@@ -3284,7 +3392,8 @@ def _iter_trigger_rows(part_body: str):
                 source_ids.append(node_id)
             if len(source_ids) != len(_TRIGGER_NODE_COLUMNS):
                 continue
-            yield trigger_id, row, spans, index_of, source_ids
+            winners[trigger_id] = (trigger_id, row, spans, index_of, source_ids)
+    yield from winners.values()
 
 
 def iter_trigger_rows(part_body: str):
@@ -3329,9 +3438,15 @@ def part_has_relocatable_trigger(
             # into a clone by an owner the box was told to ignore.
             owner = follows[trigger_id]
         elif owners:
-            owner = _trigger_row_owner(row, spans, index_of, source_ids, frame, owners)
+            placement = trigger_placement_frame(*(node_positions[n] for n in source_ids)) or frame
+            owner = _trigger_row_owner(row, spans, index_of, source_ids, placement, owners)
         else:
             continue
+        if owner is not None and owner[0] == 'follow':
+            from beamxp.trigger_follow import needs_rewrite
+
+            if not needs_rewrite(owner.data):
+                continue
         if owner is not None and owner[0] in _FRAME_TRANSFORMING_ACTIONS:
             return True
     return False
@@ -3866,16 +3981,16 @@ def clone_part_for_target(
     beam_options: dict[tuple[str, str], str] | None = None,
     physical_nodes: Iterable[str] = (),
     mirror_rows_crossing: bool = False,
+    trigger_variables: dict[str, object] | None = None,
+    h_pattern_axes: dict[str, str] | None = None,
 ) -> str:
     new_part_id = new_part_id or generated_part_name(source_part_id, target_hand)
     out = transform_helpers.replace_first(part_body, f'"{source_part_id}"', f'"{new_part_id}"')
+    edits = []
     for section in ("flexbodies", "props"):
-        out = transform_helpers.replace_array_region(
-            out, section, lambda text: rewrite_random_mesh_expressions(text, mesh_map)
-        )
+        edits.append((section, lambda text: rewrite_random_mesh_expressions(text, mesh_map)))
     baked_before = len(shared_bake.baked_specs) if shared_bake is not None else 0
-    out = transform_helpers.replace_array_region(
-        out,
+    edits.append((
         "flexbodies",
         lambda text: rewrite_flexbody_meshes_with_transforms(
             text,
@@ -3884,9 +3999,8 @@ def clone_part_for_target(
             inherited_options,
             shared_bake,
         ),
-    )
-    out = transform_helpers.replace_array_region(
-        out,
+    ))
+    edits.append((
         "props",
         lambda text: rewrite_prop_meshes_with_globals(
             text,
@@ -3897,28 +4011,29 @@ def clone_part_for_target(
             inherited_options,
             shared_bake,
             mesh_pivots,
+            h_pattern_axes,
         ),
-    )
-    out = transform_helpers.replace_array_region(
-        out,
+    ))
+    edits.append((
         "mirrors",
         lambda text: rewrite_mirror_rows(
             text, mesh_map, mirror_plane_sources or {}, node_positions, mirror_rows_crossing
         ),
-    )
+    ))
     if beam_options:
         # The far side's beam pre-load, which is where some vehicles keep a
         # wing mirror's toe-in; see ``swapped_beam_options``.
-        out = transform_helpers.replace_array_region(
-            out,
+        edits.append((
             "beams",
             lambda text: rewrite_beam_options(text, beam_options),
-        )
-    out = transform_helpers.replace_array_region(
-        out,
+        ))
+    edits.append((
         "camerasInternal",
         lambda text: rewrite_internal_cameras(text, node_mirror_map, target_hand),
-    )
+    ))
+    # 2026-11-09: Commit visual edits before frame generation reads the part;
+    # callback order also preserves the order of per-row baked mesh copies.
+    out = transform_helpers.replace_array_regions(out, edits)
     # Only cloned parts reach here, which is the whole of the "which triggers
     # move" decision: a trigger lives inside a part, so an untouched part keeps
     # its triggers exactly where they were.
@@ -3936,9 +4051,10 @@ def clone_part_for_target(
     for spec in (shared_bake.baked_specs[baked_before:] if shared_bake is not None else ()):
         baked_copies.setdefault(spec.configured_mesh, []).append(spec.output_mesh)
     highlight_map.update(baked_copies)
+    reflected_labels: set[str] = set()
+    edits = []
     for trigger_section in TRIGGER_SECTIONS:
-        out = transform_helpers.replace_array_region(
-            out,
+        edits.append((
             trigger_section,
             lambda text: rewrite_trigger_meshes(
                 rewrite_triggers(
@@ -3948,19 +4064,20 @@ def clone_part_for_target(
                     owners,
                     frame_twins,
                     trigger_follows,
+                    reflected_labels,
+                    inherited_options,
+                    trigger_variables,
                 ),
                 highlight_map,
             ),
-        )
-    out = transform_helpers.replace_array_region(
-        out,
+        ))
+    edits.append((
         "slots",
         lambda text: rewrite_driver_seat_slots(
             rewrite_child_slot_defaults(text, child_part_map or {}, 1), target_hand
         ),
-    )
-    out = transform_helpers.replace_array_region(
-        out,
+    ))
+    edits.append((
         "slots2",
         lambda text: rewrite_driver_seat_slots(apply_light_pattern_to_bulb_slots(
             rewrite_light_slot_placements(
@@ -3975,14 +4092,19 @@ def clone_part_for_target(
             target_hand,
             light_pattern_slot_types,
         ), target_hand),
-    )
+    ))
+    out = transform_helpers.replace_array_regions(out, edits)
+    from beamxp.trigger_labels import mark_reflected_triggers
+    out = mark_reflected_triggers(out, reflected_labels)
     out = rewrite_light_pattern_for_target(out, target_hand)
-    out = re.sub(
-        r'("name"\s*:\s*")([^"]*)(")',
-        lambda match: f"{match.group(1)}{append_hand_label(match.group(2), target_hand)}{match.group(3)}",
-        out,
-        count=1,
-    )
+    # 2026-11-26: io.lua reads information.name for the picker. controller.lua
+    # uses controller row names as section keys, including hoodLatchCoupler.
+    info = transform_helpers.extract_keyed_object(out, "information")
+    if info:
+        pattern = r'("name"\s*:\s*)("(?:[^"\\]|\\.)*")'
+        updated = re.sub(pattern, lambda m: m[1] + json.dumps(append_hand_label(json.loads(m[2]), target_hand)),
+                         info, count=1)
+        out = out.replace(info, updated, 1)
     return out
 
 __all__ = ['twinned_trigger_ids', 'trigger_placement_frame', 'trigger_sphere_mesh', 'trigger_shape_mesh', 'trigger_box_centre', 'trigger_box_extents', 'trigger_box_size_vector', '_trigger_row_shape', '_trigger_row_vector', '_trigger_row_size', 'trigger_box_axes', 'trigger_box_corners', 'TRIGGER_BOX_TRIANGLES', '_trigger_row_centre', 'trigger_sections_as_instance', 'iter_trigger_rows', 'target_hand_for', 'suffix_for_hand', 'signed_delta_for_target', 'generated_mesh_name', 'generated_part_name', 'generated_variant_part_name', 'generated_dae_output_path', 'source_object_position', 'target_object_position', 'mirrored_object_position', 'format_inline_vector', 'vector_pattern', 'replace_inline_vector', 'insert_inline_vector_near_key', 'replace_or_append_inline_vector', 'transform_flexbody_row', 'flexbody_row_can_carry_transform', 'rewrite_flexbody_meshes_with_transforms', 'replace_or_append_prop_translation_global', 'replace_or_append_prop_rotation_global', 'rewrite_flexbody_meshes', 'rewrite_prop_meshes_with_globals', 'mirror_row_mesh', 'mirror_row_node_ids', 'rewrite_mirror_rows', 'swap_token_pair', 'mirror_lateral_node_id', 'build_node_mirror_map', 'mirror_camera_reference', 'rewrite_internal_camera_line', 'CAMERA_HAND_FLAG_RE', 'CAMERA_DRIVER_ROW_RE', 'rewrite_internal_cameras', 'part_has_transformable_internal_camera', 'rewrite_child_slot_defaults', 'rewrite_light_pattern_for_target', 'slot_row_part_candidates', 'part_needs_light_pattern', 'apply_light_pattern_to_bulb_slots', '_is_occupant_slot_row', 'part_has_handed_driver_slot', 'rewrite_driver_seat_slots', 'LIGHT_PLACEMENT_KEYS', 'light_slot_placements', 'mirrored_light_placement', 'deform_group_flexbody_meshes', 'rewrite_light_slot_placements', 'rewrite_random_mesh_expressions', 'clone_part_for_target', 'TRIGGER_SECTIONS', 'trigger_frame', 'mirror_trigger_offset', 'mirror_trigger_vector', 'local_to_world', 'world_to_local', 'trigger_column_names', 'rewrite_triggers', 'rewrite_trigger_meshes', 'triggers_needing_manual_review', 'part_has_relocatable_trigger', 'hydro_driven_nodes', 'frame_axis_anchors', 'generate_trigger_frame_twins', 'note_trigger_frames_in_part', 'build_lateral_name_map', 'relocated_reference', 'mirror_quoted_references', 'mirror_node_rows', 'mirror_flexbody_group_lists', 'relocate_slot_rows', 'relocate_part_for_slot']

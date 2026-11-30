@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+from .config_persistence import configuration_locked
 from .shared import *
-
 
 # What a pairing will actually do for the trim on screen, which is the thing
 # the user cannot work out from the two slot names alone.
@@ -13,6 +13,7 @@ PLAN_UNPAIRED = ""
 SIDE_PAIR_REF_SEP = "@@"
 SIDE_PAIR_KIND_LABELS = {
     "seat": "Seat",
+    "seat_slot": "Single seat",
     "door": "Door card",
     "mirror": "Wing mirror",
     "part": "Part",
@@ -371,7 +372,7 @@ class SlotsWorkflowMixin:
         for pair in core.normalized_side_pairs(self.conversion.get("sidePairs")):
             for field in ("left", "right"):
                 ref = str(pair.get(field) or "")
-                if not ref or ref in known_source_refs:
+                if not ref or ref in known_source_refs or ref.startswith("slot:"):
                     continue
                 part_id = self._side_pair_ref_part_id(ref)
                 source_candidates.append({
@@ -390,6 +391,8 @@ class SlotsWorkflowMixin:
 
     def _side_pair_label_for(self, value: object, context: dict[str, object]) -> str:
         text = str(value or "")
+        if text.startswith("slot:"):
+            return f"{text[5:]} (empty slot)"
         if not text:
             return "(choose)"
         label_by_value = context.get("label_by_value", {})
@@ -438,6 +441,8 @@ class SlotsWorkflowMixin:
         row back into editing instead. Rows are made by New and taken away by
         Remove; the table itself only ever reports.
         """
+        if configuration_locked(self):
+            return None
         self._close_tree_combo_editor()
         self._slot_pending_selection = None
         if not self._tree_body_click(self.slot_tree, event):
@@ -461,11 +466,15 @@ class SlotsWorkflowMixin:
         ambiguous between selecting and editing, so a pair is now assembled
         off-table and only lands once both sides are known.
         """
+        if configuration_locked(self):
+            return
         if self.context is None:
             self._show_error("No source", "Open a vehicle zip first.")
             return
         if getattr(self, "_exhaust_picking", False):
             self._cancel_exhaust_pick()
+        if getattr(self, "_steering_ref_picking", False):
+            self._cancel_steering_ref_pick()
         self.side_pair_pick_target = {"mode": "new"}
         self.status_var.set(
             "Equivalent Parts: click a row in Mesh Transforms or a mesh in the preview"
@@ -477,6 +486,8 @@ class SlotsWorkflowMixin:
         Answers whether the click was consumed, not whether a row was written:
         the modal opens on a timer once the click has finished being handled.
         """
+        if configuration_locked(self):
+            return False
         if not isinstance(getattr(self, "side_pair_pick_target", None), dict):
             return False
         self._clear_side_pair_pick_target()
@@ -572,6 +583,35 @@ class SlotsWorkflowMixin:
                 return str(pool[0].get("ref") or "")
         return self._mirrored_position_ref(position, candidates)
 
+    def _numbered_side_pair_counterpart(self, ref: str) -> str:
+        mesh, _, path = ref.partition(SIDE_PAIR_REF_SEP)
+        if not path.startswith("/") or not path.endswith("/"):
+            return ""
+        slot = path.rstrip("/").rsplit("/", 1)[-1]
+        other_slot = core.mirror_lateral_node_id(slot)
+        if slot == other_slot:
+            return ""
+        number = self._mesh_instance_number_for_ref(ref)
+        if number is None or number[1] < 2:
+            return ""
+        # 2026-11-29: The part-table worker already indexed placements across trims.
+        # An empty passenger slot has no row in the focused trim. Offer its observed
+        # counterpart without resolving any JBeam on Tk.
+        exact = self._side_pair_ref(mesh, core.mirror_lateral_node_id(path))
+        opposite = self._mesh_instance_number_for_ref(exact)
+        if exact.endswith(f"/{other_slot}/") and opposite is not None and opposite[0] != number[0]:
+            return exact
+        prefix = self._side_pair_ref(mesh, "/")
+        suffix = f"/{other_slot}/"
+        depth = path.count("/")
+        matches = {}
+        for candidate in self.mesh_instance_keys_cache:
+            if candidate.startswith(prefix) and candidate.endswith(suffix) and candidate.count("/") == depth:
+                opposite = self._mesh_instance_number_for_ref(candidate)
+                if opposite is not None and opposite[0] != number[0]:
+                    matches.setdefault(opposite[0], candidate)
+        return next(iter(matches.values())) if len(matches) == 1 else ""
+
     def _choose_and_commit_side_pair(self, ref: str) -> bool:
         """Ask which part answers ``ref``, then write the row."""
         context = self._side_pair_table_context()
@@ -595,6 +635,15 @@ class SlotsWorkflowMixin:
             and str(candidate.get("ref") or "")
             and str(candidate.get("ref")) != ref
         ]
+        numbered = self._numbered_side_pair_counterpart(ref)
+        if numbered and numbered not in by_ref:
+            mesh, path = self._split_side_pair_ref(numbered)
+            candidate = {
+                "ref": numbered, "mesh_id": mesh, "slot_path": path,
+                "label": self._mesh_instance_label_for_ref(numbered) + " (not fitted)",
+            }
+            candidates.append(candidate)
+            by_ref[numbered] = candidate
         if not candidates:
             self._show_error("Equivalent Parts", "No other part is available to pair with.")
             return False
@@ -606,7 +655,7 @@ class SlotsWorkflowMixin:
             subject_text=self._side_pair_label_for(ref, context),
             choice_heading="Equivalent To",
             value_by_label=value_by_label,
-            suggested=self._suggest_side_pair_counterpart(subject, candidates),
+            suggested=numbered or self._suggest_side_pair_counterpart(subject, candidates),
             initial=existing,
             subject_value=ref,
             empty_choice_message="Select the part on the other side.",

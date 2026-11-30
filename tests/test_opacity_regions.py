@@ -39,6 +39,24 @@ class OpacityRegionTests(unittest.TestCase):
         )
         self.assertEqual([c.bounds for c in candidates], [(4, 4, 13, 13)])
 
+    def test_narrow_scale_does_not_absorb_adjacent_valid_lettering(self):
+        # 2026-11-22: A long L-shaped scale has poor rectangular coverage,
+        # while the nearby two letters occupy a full patch of the same chart.
+        image = np.zeros((80, 80, 3), dtype=np.uint8)
+        domain = np.zeros((80, 80), dtype=bool)
+        domain[8:64, 8:14] = True
+        domain[58:64, 8:60] = True
+        domain[4:20, 14:40] = True
+        image[10:62, 10:12] = 255
+        image[60:62, 10:58] = 255
+        image[8:16, 17:21] = 255
+        image[8:16, 25:29] = 255
+        boxes = detector.detect_opacity_mask_boxes(image, domain, self.config)
+        self.assertEqual(boxes.tolist(), [[17, 8, 12, 8]])
+        disabled = replace(self.config, enable_box_feature_filter=False)
+        self.assertEqual(detector.detect_opacity_mask_boxes(image, domain, disabled).tolist(),
+                         [[10, 8, 48, 54]])
+
     def test_domain_gate_measures_visible_ink_and_still_rejects_escaping_ink(self):
         image = np.zeros((24, 24, 3), dtype=np.uint8)
         image[8:16, 8:16] = 255

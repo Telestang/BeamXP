@@ -134,12 +134,25 @@ class TriggerBackgroundTests(unittest.TestCase):
         self.app.status_var.set.assert_called_once()
         self.app._schedule_mesh_scene.assert_called_once_with(immediate=True)
 
-    def test_preview_does_not_dispatch_using_pending_trigger_actions(self):
+    def test_preview_dispatches_source_and_defers_trigger_actions(self):
+        from beamxp.hand_drive_ui.build_and_preview import BuildAndPreviewMixin
+
         app = SceneHarness()
         app._ensure_trigger_data = lambda: False
-        app._schedule_mesh_scene(immediate=True)
-        self.assertEqual(app.dispatched, [])
-        self.assertIsNone(app.mesh_scene_hash)
+        app.conversion = {}
+        app._selected_extra_preview_ids = list
+        app._trigger_actions = Mock(side_effect=AssertionError("trigger data still pending"))
+        with patch("beamxp.preview_process.service") as service:
+            BuildAndPreviewMixin._start_mesh_scene(app)
+        pending = service.return_value.submit.call_args.kwargs["trigger_actions_ready"]
+        self.assertEqual(app._preview_trigger_actions, (app.snapshot, pending))
+        self.assertFalse(pending.done())
+        self.app._mesh_scene_snapshot = lambda: app.snapshot
+        self.app._preview_trigger_actions = app._preview_trigger_actions
+        self.app._prepare_trigger_data = Mock(return_value=([], ([], {}, []), None))
+        self.app._ensure_trigger_data()
+        self.app.finish()
+        self.assertEqual(pending.result(timeout=1), {})
 
     def test_recommendations_collect_boxes_when_table_scan_is_pending(self):
         boxes = [{"trigger": "switch"}]

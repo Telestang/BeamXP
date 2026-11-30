@@ -24,6 +24,9 @@ python -m pip install -r requirements.txt
 python -m pip install "pyinstaller>=6.0.0"
 
 python -m PyInstaller --noconfirm --clean ".\packaging\BeamXP.spec"
+if ($LASTEXITCODE -ne 0) {
+    throw "PyInstaller failed with exit code $LASTEXITCODE"
+}
 
 if (!(Test-Path $DistExe)) {
     throw "Expected PyInstaller output not found: $DistExe"

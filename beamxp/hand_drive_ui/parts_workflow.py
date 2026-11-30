@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from .config_persistence import configuration_locked
+from .managed_occupants import CHARACTER_MESHES
+from beamxp.instance_transforms import transform_key, row_settings
+
 from .shared import *
 
 
@@ -151,6 +155,9 @@ class PartsWorkflowMixin:
             base = f"path:{slot_path}"
         if not slot_id and not slot_path:
             base = str(getattr(instance, "instance_id", "") or "")
+        ref = str(getattr(instance, "instance_id", "") or "")
+        if ref.startswith(f"{instance.mesh_id}@@{slot_path}#"):
+            base = ref
         position = getattr(instance, "position", None)
         if isinstance(position, tuple) and position:
             x = float(position[0])
@@ -405,7 +412,10 @@ class PartsWorkflowMixin:
                     "ordinal_for_mesh": instance.ordinal_for_mesh,
                     "display_count_for_mesh": display_count,
                     "display_ordinal_for_mesh": display_ordinal,
+                    "numbered_mesh": bool(mesh_numbering),
                     "instance_number_key": number_key,
+                    "transform_key": transform_key(mesh_id, instance.part_id, instance.slot_path,
+                                                   instance.section, instance.row_index),
                 })
         for mesh_id in ids:
             if mesh_id in used or mesh_id not in context.objects:
@@ -451,7 +461,7 @@ class PartsWorkflowMixin:
             row_id = str(row.get("row_id") or "")
             mesh_id = str(row.get("mesh_id") or "")
             slot_path = str(row.get("slot_path") or "")
-            settings = parts.get(mesh_id)
+            settings = row_settings(self.conversion, row, parts.get(mesh_id) or {})
             if (
                 not row_id
                 or not mesh_id
@@ -589,6 +599,7 @@ class PartsWorkflowMixin:
         ids: tuple[str, ...],
         selected_variants: tuple[str, ...],
         inactive: bool = False,
+        *, publish=None,
     ) -> dict[str, object]:
         with timed_worker("part table snapshot"):
             from beamxp import prop_origin_repair
@@ -605,6 +616,17 @@ class PartsWorkflowMixin:
                 return {"rows": rows, "label_universe": list(data["meshes"]), "inactive": True,
                         "automatic_repairs": automatic_repairs, "config_meshes": frozenset(),
                         "replacement_slots": {}, "replacement_candidates": {}}
+            if publish is not None:
+                # 2026-11-12: Current-trim instances can paint before numbering
+                # visits every trim. The existing instance cache reuses this
+                # resolution in the full pass; only display ordinals may change.
+                publish({
+                    "rows": cls._part_table_rows_data(context, conversion, config, list(ids), {}),
+                    "label_universe": [mesh for mesh in ids if mesh in context.objects],
+                    "automatic_repairs": automatic_repairs,
+                    "config_meshes": frozenset(core.selected_mesh_roles(context, [config])[2]) if config else frozenset(),
+                    "replacement_slots": {}, "replacement_candidates": {}, "preliminary": True,
+                })
             vehicle_numbering, instance_keys = cls._cached_vehicle_mesh_instance_index(
                 context,
                 conversion,
@@ -733,6 +755,12 @@ class PartsWorkflowMixin:
         selected = tuple(self._selected_variant_names())
         self.part_table_running = True
         self.status_var.set("Preparing part table...")
+        publish = None
+        if (getattr(self, "_vehicle_analysis_seq", None) == getattr(self, "vehicle_load_seq", -1)
+                and self.part_table_snapshot is None):
+            def publish(snapshot):
+                self.worker_queue.put(("part_table_progress", (seq, context, key, snapshot)))
+
         future = self.part_table_builder.submit(
             self._build_part_table_snapshot_worker,
             context,
@@ -741,6 +769,7 @@ class PartsWorkflowMixin:
             ids,
             selected,
             inactive_preview_selected(self),
+            publish=publish,
         )
         future.add_done_callback(
             lambda completed, current_seq=seq, current_context=context, current_key=key: self.worker_queue.put(
@@ -778,7 +807,6 @@ class PartsWorkflowMixin:
                 self._slot_table_source_snapshot = None
                 self._refresh_slots()
                 self._refresh_triggers()
-                self._refresh_derived_output_summary()
                 return
             # The detail line's position reads placed geometry, so make sure it
             # matches the trim on screen before the rows are built.
@@ -798,13 +826,17 @@ class PartsWorkflowMixin:
             return
         query = self.filter_var.get().strip().lower()
         context = self.context
+        previous = getattr(self, "_part_table_source_snapshot", None)
+        preliminary_rows = (self.part_instance_rows if isinstance(previous, dict)
+                            and previous.get("preliminary") and snapshot is not previous else None)
 
         # 2026-11-08: Display defaults without adding hundreds of no-op recipe entries.
         parts = self.conversion.get("parts", {})
         if not isinstance(parts, dict):
             parts = {}
         if snapshot is not getattr(self, "_part_table_source_snapshot", None):
-            table_rows = list(snapshot.get("rows") or [])
+            table_rows = [row for row in (snapshot.get("rows") or ())
+                          if row.get("mesh_id") not in CHARACTER_MESHES]
             label_universe = list(snapshot.get("label_universe") or [])
             vehicle_numbering = snapshot.get("vehicle_numbering")
             instance_keys = snapshot.get("vehicle_instance_keys")
@@ -859,6 +891,7 @@ class PartsWorkflowMixin:
             table_rows = [row for mesh in object_ids for row in self._part_table_rows_by_mesh.get(mesh, ())]
         presentation = []
         manual_delta = self.manual_delta_enabled.get()
+        analysing = getattr(self, "_vehicle_analysis_seq", None) == getattr(self, "vehicle_load_seq", -1)
         for row in table_rows:
             if not isinstance(row, dict):
                 continue
@@ -870,6 +903,7 @@ class PartsWorkflowMixin:
             settings = parts[object_id] if object_id in parts else core.default_part_setting(object_id)
             if not isinstance(settings, dict):
                 continue
+            settings = row_settings(self.conversion, row, settings)
             mode = str(settings.get("mode", core.MODE_SKIP))
             display_name = display_labels.get(object_id)
             if display_name is None:
@@ -877,6 +911,8 @@ class PartsWorkflowMixin:
             display_label = self.part_row_labels.get(row_id, display_name)
             child_override = self._part_child_override(row_id)
             mode_display = self._part_override_mode_label(child_override) if child_override else mode_label(mode)
+            if analysing and object_id not in self._vehicle_analysis_meshes:
+                mode_display = "Analysing..."
             if child_override:
                 source_display = self._part_child_source_label(child_override)
             elif mode in {core.MODE_MIRROR_STRUCTURAL, core.MODE_REPLACE_SOURCE}:
@@ -920,7 +956,6 @@ class PartsWorkflowMixin:
                                    manual_delta=False, axis="Y"),
                     offset_display(core.MODE_SKIP if child_override else mode, settings.get("translateOffsetZ"),
                                    manual_delta=False, axis="Z"),
-                    yn_label(settings.get("steeringRef")),
                 )))
         from .table_updates import TreeRowsWriter
 
@@ -939,6 +974,8 @@ class PartsWorkflowMixin:
             return self.context is context and self._current_part_table_snapshot() is snapshot
 
         if object_ids is None:
+            if preliminary_rows is not None:
+                self._remap_part_table_selection(preliminary_rows, presentation)
             self.current_part_ids = writer.submit(presentation, valid=valid, completed=completed)
         else:
             writer.patch(presentation, valid=valid, completed=completed)
@@ -950,6 +987,31 @@ class PartsWorkflowMixin:
                 self._refresh_slots()
                 self._slot_table_source_snapshot = snapshot
             self._refresh_triggers_if_needed()
+
+    def _remap_part_table_selection(self, previous, presentation):
+        # 2026-11-12: Vehicle-wide ordinals can rename an early row. Move the
+        # live selection by source instance before the batched writer deletes
+        # old IDs; never restore a captured selection after later user input.
+        def identity(row):
+            return tuple(row.get(key) for key in ("mesh_id", "side_ref", "instance_number_key", "ordinal_for_mesh"))
+
+        visible = {iid: (index, text, values) for index, (iid, text, values) in enumerate(presentation)}
+        by_instance = {identity(row): iid for iid, row in self.part_instance_rows.items() if iid in visible}
+
+        def target(iid):
+            return by_instance.get(identity(previous[iid])) if iid in previous else None
+
+        selected = tuple(self.part_tree.selection())
+        wanted = [mapped for iid in selected if (mapped := target(iid)) is not None]
+        focus = target(self.part_tree.focus())
+        for iid in dict.fromkeys([*wanted, *([focus] if focus else [])]):
+            if not self.part_tree.exists(iid):
+                index, text, values = visible[iid]
+                self.part_tree.insert("", "end", iid=iid, text=text, values=values, tags=self._row_tags(index))
+        if set(wanted) != set(selected):
+            self.part_tree.selection_set(wanted)
+        if focus:
+            self.part_tree.focus(focus)
 
     def _part_table_pair_signature(self):
         # 2026-11-08: Pair changes can alter counterpart/child rows beyond the
@@ -1084,15 +1146,16 @@ class PartsWorkflowMixin:
         if inactive_preview_selected(self):
             snapshot = self.part_table_snapshot if self.part_table_snapshot_key == self._part_table_snapshot_key() else None
             if isinstance(snapshot, dict) and snapshot.get("inactive"):
-                return list(snapshot["label_universe"])
+                return [mesh for mesh in snapshot["label_universe"] if mesh not in CHARACTER_MESHES]
             scene = getattr(getattr(self, "viewer", None), "scene", None)
             payload = getattr(scene, "texture_payload", None)
-            return list(payload.get("inactive_meshes", ())) if isinstance(payload, dict) else []
+            return ([mesh for mesh in payload.get("inactive_meshes", ()) if mesh not in CHARACTER_MESHES]
+                    if isinstance(payload, dict) else [])
         seen: set[str] = set()
         out: list[str] = []
         for row_id in (self.resolved_part_ids or self.current_part_ids):
             object_id = self._part_row_mesh_id(row_id)
-            if object_id in self.context.objects and object_id not in seen:
+            if object_id in self.context.objects and object_id not in seen and object_id not in CHARACTER_MESHES:
                 seen.add(object_id)
                 out.append(object_id)
         return out
@@ -1141,6 +1204,7 @@ class PartsWorkflowMixin:
                     if str(row_mesh) in visible_ids:
                         visible_ids.add(str(preview_mesh))
             visible_ids |= set(getattr(scene, "extra", ()) or ()) & selected_meshes
+            visible_ids.difference_update(CHARACTER_MESHES)
             current_mesh_ids = {self._part_row_mesh_id(row_id) for row_id in self.current_part_ids}
             # 2026-10-25: mapped preview instances belong to their table row
             # for dimming as well as visibility and picking. A converted-only
@@ -1234,44 +1298,16 @@ class PartsWorkflowMixin:
             return
         self._refresh_preview_dependent_part_cells()
 
-    def _refresh_derived_output_summary(self) -> None:
-        if self.context is None:
-            self.derived_output_var.set("")
-            return
-        modes = core.active_part_modes(self.conversion)
-        move = sum(1 for mode in modes.values() if mode == core.MODE_TRANSLATE)
-        mirror = sum(1 for mode in modes.values() if mode == core.MODE_MIRROR)
-        swap = sum(1 for mode in modes.values() if mode == core.MODE_MIRROR_STRUCTURAL)
-        replace = sum(1 for mode in modes.values() if mode == core.MODE_REPLACE_SOURCE)
-        texture = len(core.active_texture_correction_mesh_ids(self.conversion))
-        pairs = len(core.active_slot_pairs(self.conversion)) + len(
-            [
-                pair
-                for pair in core.normalized_side_pairs(self.conversion.get("sidePairs"))
-                if pair.get("enabled", True)
-            ]
-        )
-        selected = len(self._selected_variant_names())
-        self.derived_output_var.set(
-            f"{selected} config(s); Move {move}, Mirror {mirror}, "
-            f"Swap Mesh {swap}, Replace Source {replace}, Texture Fix {texture}; "
-            f"{pairs} equivalent pair(s); auto fixes: lights, cameras, bridge parts"
-        )
-
     def _refresh_delta_label(self) -> None:
+        if hasattr(self, "steering_ref_var"):
+            self._refresh_steering_ref_selection()
         if self.context is None:
             self.auto_delta_var.set("")
             return
         auto = core.auto_delta_magnitude(self.context, self.conversion)
         source_refs = core.auto_delta_source_refs(self.context, self.conversion)
-        if source_refs:
-            names = ", ".join(self._part_display_name(object_id) for object_id in source_refs)
-            source = f"found using {names}"
-        else:
-            # No steering ref selected (or the selected one has no usable
-            # off-center X), so the auto delta is just its default.
-            source = "no steering ref found"
-        self.auto_delta_var.set(f"{fmt_float(auto)} ({source})")
+        # 2026-11-14: The reference is displayed beside the magnitude.
+        self.auto_delta_var.set(fmt_float(auto) if source_refs else f"{auto:g} (default)")
 
     def _update_detail(self) -> None:
         with timed_ui("_update_detail"):
@@ -1287,13 +1323,13 @@ class PartsWorkflowMixin:
             if self.context is None:
                 self.detail_var.set("")
                 return
-            self._refresh_derived_output_summary()
             selected_parts = self.part_tree.selection()
             if selected_parts:
                 row_id = selected_parts[0]
                 object_id = self._part_row_mesh_id(row_id)
                 obj = self.context.objects.get(object_id)
                 settings = self.conversion.get("parts", {}).get(object_id, {})
+                settings = row_settings(self.conversion, getattr(self, "part_instance_rows", {}).get(row_id, {}), settings)
                 if obj:
                     display_name = self._part_row_label(row_id, object_id, self.resolved_part_ids)
                     mode = str(settings.get("mode", core.MODE_SKIP)) if isinstance(settings, dict) else core.MODE_SKIP
@@ -1322,7 +1358,7 @@ class PartsWorkflowMixin:
                     side_ref = self._part_row_side_ref(row_id)
                     if side_ref != object_id:
                         row = getattr(self, "part_instance_rows", {}).get(row_id) or {}
-                        ref_note = f", instance #{row.get('ordinal_for_mesh', 1)}"
+                        ref_note = f", fitted in {row.get('slot_path')}"
                     self.detail_var.set(
                         f"{display_name}: {mode_display}, "
                         f"full id {object_id}{ref_note}{texture_note}, source {source or 'N/A'}, x {fmt_float(position[0])}, offset {part_offset}, "
@@ -1365,6 +1401,8 @@ class PartsWorkflowMixin:
         self.status_var.set(f"{config_name} {state}; updating used parts...")
 
     def _variant_click(self, event: tk.Event) -> None:
+        if configuration_locked(self):
+            return None
         self._close_tree_combo_editor()
         if not self._tree_body_click(self.variant_tree, event):
             return None
@@ -1440,6 +1478,8 @@ class PartsWorkflowMixin:
         return None
 
     def _variant_double_click(self, event: tk.Event) -> None:
+        if configuration_locked(self):
+            return "break"
         self._close_tree_combo_editor()
         if not self._tree_body_click(self.variant_tree, event):
             return None

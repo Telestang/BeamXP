@@ -16,6 +16,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import TYPE_CHECKING
 
 from beamxp.plates import generator as plate_generator
+from beamxp.plates.bundled_fonts import UK_FONT_FILE
 
 if TYPE_CHECKING:
     from beamxp.hand_drive_tool import HandDriveToolApp
@@ -193,21 +194,17 @@ class PlateEditorDialog(tk.Toplevel):
         font_row = ttk.Frame(self.controls_frame)
         font_row.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=(6, 0))
         font_row.columnconfigure(1, weight=1)
-        font_cfg = self.cfg.get("font", {})
-        self.font_library_paths: dict[str, Path] = {}
-        self._refresh_font_library_paths()
-        font_values = self._font_combo_values(font_cfg)
-        self.font_source_var = tk.StringVar(value=self._font_source_label(font_cfg))
+        self.font_source_var = tk.StringVar()
         self.font_combo = ttk.Combobox(
             font_row,
             textvariable=self.font_source_var,
-            values=font_values,
             state="readonly",
             width=28,
         )
         self.font_combo.grid(row=0, column=0, sticky="w")
         self.font_combo.bind("<<ComboboxSelected>>", lambda _event: self._font_source_changed())
-        self.font_path_var = tk.StringVar(value=str(font_cfg.get("path") or "") if isinstance(font_cfg, dict) else "")
+        self.font_path_var = tk.StringVar()
+        self._refresh_font_combo()
         self.font_path_label = ttk.Label(font_row, textvariable=self.font_path_var, anchor="w")
         self.font_path_label.grid(row=0, column=1, sticky="ew", padx=(8, 0))
         self.font_browse_button = ttk.Button(font_row, text="Browse", command=self._browse_font)
@@ -278,6 +275,12 @@ class PlateEditorDialog(tk.Toplevel):
         self._spin(border_row, "border", "thickness", 1, 40, 1, integer=True).grid(row=0, column=6, sticky="w", padx=(4, 0))
         ttk.Label(border_row, text="Corner radius").grid(row=0, column=7, sticky="w", padx=(10, 0))
         self._spin(border_row, "border", "cornerRadius", 0, 120, 1, integer=True).grid(row=0, column=8, sticky="w", padx=(4, 0))
+
+        self.wordmark_var = tk.BooleanVar(value=bool(self.cfg.get("dealerWordmark")))
+        ttk.Checkbutton(
+            self.controls_frame, text="BeamXP dealer wordmark", variable=self.wordmark_var,
+            command=self._wordmark_changed,
+        ).grid(row=5, column=1, sticky="w", padx=(8, 0), pady=(6, 0))
 
         self.size_frames: dict[str, ttk.Frame] = {}
         holder = ttk.LabelFrame(body, text="Plate configuration", padding=8)
@@ -697,9 +700,16 @@ class PlateEditorDialog(tk.Toplevel):
         self.cfg["border"]["enabled"] = bool(self.border_enabled_var.get())
         self._schedule_preview()
 
+    def _wordmark_changed(self) -> None:
+        self.cfg["dealerWordmark"] = self.wordmark_var.get()
+        self._schedule_preview()
+
     def _refresh_font_library_paths(self) -> None:
+        from beamxp.plates.bundled_fonts import bundled_font_files
+
+        included = set(bundled_font_files())
         self.font_library_paths = {
-            f"{PLATE_FONT_FOLDER_PREFIX}{path.name}": path
+            ("UK Number Plate (included)" if path in included else f"{PLATE_FONT_FOLDER_PREFIX}{path.name}"): path
             for path in plate_generator.user_font_files()
         }
 
@@ -712,6 +722,9 @@ class PlateEditorDialog(tk.Toplevel):
             if not name:
                 path_text = str(font_cfg.get("path") or "")
                 name = Path(path_text).name if path_text else ""
+            for label, path in self.font_library_paths.items():
+                if path.name.casefold() == name.casefold():
+                    return label
             return f"{PLATE_FONT_FOLDER_PREFIX}{name}" if name else PLATE_FONT_DEFAULT_LABEL
         if source == "custom":
             return PLATE_FONT_CUSTOM_LABEL
@@ -727,8 +740,16 @@ class PlateEditorDialog(tk.Toplevel):
 
     def _refresh_font_combo(self) -> None:
         self._refresh_font_library_paths()
-        self.font_combo.configure(values=self._font_combo_values(self.cfg.get("font")))
-        self.font_source_var.set(self._font_source_label(self.cfg.get("font")))
+        font_cfg = self.cfg.get("font")
+        label = self._font_source_label(font_cfg)
+        self.font_combo.configure(values=self._font_combo_values(font_cfg))
+        self.font_source_var.set(label)
+        saved_path = font_cfg.get("path") if isinstance(font_cfg, dict) else ""
+        if (label not in self.font_library_paths
+                and label.casefold() == f"{PLATE_FONT_FOLDER_PREFIX}{UK_FONT_FILE}".casefold()):
+            self.font_path_var.set("UK Number Plate unavailable. Using the default system font.")
+        else:
+            self.font_path_var.set(str(self.font_library_paths.get(label) or saved_path or ""))
 
     def _font_source_changed(self) -> None:
         selected = self.font_source_var.get()
@@ -748,13 +769,12 @@ class PlateEditorDialog(tk.Toplevel):
             self.font_path_var.set(current_path)
         elif selected in self.font_library_paths:
             path = self.font_library_paths[selected]
-            self.cfg["font"] = {"source": "library", "name": path.name, "path": str(path)}
+            self.cfg["font"] = {"source": "library", "name": path.name}
             self.font_path_var.set(str(path))
         elif selected.startswith(PLATE_FONT_FOLDER_PREFIX):
             name = selected[len(PLATE_FONT_FOLDER_PREFIX):].strip()
-            path = plate_generator.ensure_user_fonts_dir() / name
-            self.cfg["font"] = {"source": "library", "name": name, "path": str(path)}
-            self.font_path_var.set(str(path))
+            self.cfg["font"] = {"source": "library", "name": name}
+            self._refresh_font_combo()
         else:
             self.cfg["font"] = {"source": "default", "path": ""}
             self.font_path_var.set("")

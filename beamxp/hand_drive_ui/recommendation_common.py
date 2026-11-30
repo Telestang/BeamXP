@@ -206,7 +206,7 @@ CENTRED_SELECTOR_TOLERANCE = 0.015
 RIM_WIDTH_SHARE = 0.9
 
 
-def assembly_func_role(evidence, object_id: str) -> str:
+def assembly_func_role(evidence, object_id: str, console_mounts_by_powertrain_part) -> str:
     """The prop reading for the assembly this mesh belongs to.
 
     A handbrake's lever is a ``parkingbrake`` prop while its body, boots and
@@ -229,6 +229,10 @@ def assembly_func_role(evidence, object_id: str) -> str:
     for part_id in evidence.part_ids.get(object_id, ()):
         meshes = evidence.meshes_by_part.get(part_id, ())
         if len(meshes) > ASSEMBLY_MESH_LIMIT:
+            continue
+        if part_id in console_mounts_by_powertrain_part:
+            if console_mounts_by_powertrain_part[part_id].get(object_id):
+                return "centre"
             continue
         for sibling in meshes:
             if sibling != object_id and prop_func_role(evidence.funcs(sibling)) == "centre":

@@ -171,6 +171,56 @@ def test_gpu_alpha_holes_are_transparent_to_render_and_pick(textured_renderer):
     assert renderer.pick(60, 100, width=200, height=200, **CAMERA, show_textures=True) == "panel"
 
 
+def test_plate_artwork_and_backing_render_and_pick_from_their_authored_sides(textured_renderer):
+    from beamxp.preview_scene_cache import SceneAssemblyCache
+    from beamxp.preview_texture_renderer import decoded_texture_cache
+
+    renderer, _ = textured_renderer
+    quad = renderer.scene.verts_stock
+    triangles = renderer.scene.triangles
+    front_uv = renderer.scene.uvs.copy()
+    front_uv[:, 0] = .5 + .5 * front_uv[:, 0]
+    geometry = preview.DaeGeometry(
+        geoms={"g": (np.vstack((quad, quad)), np.vstack((triangles[:, ::-1], triangles + 4)))},
+        nodes={"node": [(np.eye(4), "g")]}, node_matrices={"node": np.eye(4)},
+        uvs={"g": {0: np.vstack((np.tile([.125, .5], (4, 1)), front_uv)).astype(np.float32)}},
+        symbols={"g": [(0, 4, "paint")]})
+    matrix = np.eye(4).ravel().tolist()
+    panel = {"mesh": "panel", "node": "node", "dae": 0, "matrix": matrix}
+    plate = {**panel, "mesh": "plate", "plate_side": "rear", "mode": "mirror", "stock_matrix": matrix,
+             "matrix": np.diag([-1, 1, 1, 1]).ravel().tolist()}
+    scene = SceneAssemblyCache().build({
+        "instances": [panel, plate], "dae_files": [{"geometry": geometry, "zip": "car.zip", "dae_path": "car.dae"}]})
+    assert scene.plate_winding == {4: (True, False)}
+    renderer.upload_scene(scene)
+    renderer.set_visible({"plate"})
+    pixels = np.full((64, 64, 4), (255, 0, 0, 255), np.uint8)
+    pixels[:, :16] = (0, 0, 255, 255)
+    pixels[:, 45:52, 3] = 0
+    key = decoded_texture_cache().store_pixels(pixels)
+    material = {"source_zip": "car.zip", "dae_member": "car.dae", "nodes": ["node"], "material": "paint",
+                "key": key, "plate_side": "rear", "cutoff": .5, "translucent": False,
+                "recipe": {"material": {"doubleSided": "0"}}}
+    for needed in renderer.textures.set_materials([material]):
+        assert renderer.textures.upload(needed)
+    renderer.textures.rebuild()
+    for stock in (True, False):
+        front = {**CAMERA, "show_textures": True, "show_stock": stock}
+        back = {**front, "yaw": np.pi}
+        image = np.asarray(renderer.render(200, 200, **front))
+        assert image[100, 70, 0] > 220 and image[100, 70, 2] < 20
+        assert renderer.pick(100, 100, width=200, height=200, **front) is None
+        image = np.asarray(renderer.render(200, 200, **back))
+        assert image[100, 100, 2] > 220 and image[100, 100, 0] < 20
+        assert renderer.pick(100, 100, width=200, height=200, **back) == "plate"
+
+    # 2026-11-25: A double-sided stock material exposes the backing through
+    # the hole in its print, including when both views reuse the same pixels.
+    assert not renderer.textures.set_materials([{**material, "stock_recipe": {"material": {"doubleSided": True}}}])
+    assert renderer.pick(100, 100, width=200, height=200, **CAMERA, show_textures=True, show_stock=True) == "plate"
+    assert renderer.pick(100, 100, width=200, height=200, **CAMERA, show_textures=True) is None
+
+
 def test_pending_correction_is_grey_without_rebinding_or_releasing_maps(textured_renderer, monkeypatch):
     from unittest.mock import Mock
 
@@ -236,6 +286,84 @@ def test_corrected_pixels_switch_live_and_original_and_skip_keep_source(textured
     renderer.textures.set_materials([material])
     skipped = np.asarray(renderer.render(200, 200, **CAMERA, show_textures=True))
     assert skipped[100, 100, 0] > skipped[100, 100, 1] + 150
+
+
+def test_unchecked_shared_panel_draws_resident_source_on_immediate_skip(textured_renderer):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from beamxp.preview_texture_renderer import decoded_texture_cache
+
+    renderer, upload = textured_renderer
+    scene = renderer.scene
+    scene.uvs1 = scene.uvs.copy()
+    scene.normals_converted = scene.normals_stock = np.tile(np.float32([0, -1, 0]), (len(scene.verts_stock), 1))
+    renderer.upload_scene(scene)
+    upload(np.full((16, 16, 4), (255, 0, 0, 255), np.uint8))
+    scene.texture_payload = {'texture_correction_meshes': []}
+    scene.corrected_geometry_meshes = {'panel'}
+    source = renderer.textures.materials[0]
+    green = decoded_texture_cache().store_pixels(np.full((16, 16, 4), (0, 255, 0, 255), np.uint8))
+    materials = [{**source, 'key': green, 'stock_key': source['key'], 'uncorrected_key': source['key']}]
+    for key in renderer.textures.set_materials(materials):
+        assert renderer.textures.upload(key)
+    renderer.textures.rebuild()
+    mirrored = np.asarray(renderer.render(200, 200, **CAMERA, show_textures=True)).astype(int)
+    assert mirrored[100, 100, 1] > mirrored[100, 100, 0] + 150
+
+    def bind(maps, *, pending):
+        assert pending and not renderer.textures.set_materials(maps)
+
+    viewer = SimpleNamespace(scene=scene, renderer=renderer, _texture_materials=materials,
+                             set_texture_materials=bind, request_render=lambda: None)
+    edited = replace(scene, modes={'panel': 'skip'}, verts_converted=scene.verts_stock.copy())
+    edited.immediate_pose_meshes = edited.pose_source_texture_meshes = frozenset({'panel'})
+    assert preview.MeshPreview.update_scene_pose(viewer, edited)
+    skipped = np.asarray(renderer.render(200, 200, **CAMERA, show_textures=True)).astype(int)
+    assert skipped[100, 100, 0] > skipped[100, 100, 1] + 150
+
+
+@pytest.mark.parametrize('instance_name', ['other', 'other#1'])
+def test_unchecked_mirror_keeps_source_when_sharing_corrected_atlas(textured_renderer, instance_name):
+    from dataclasses import replace
+
+    from beamxp.preview_texture_renderer import decoded_texture_cache
+
+    renderer, upload = textured_renderer
+    scene = replace(renderer.scene,
+                    verts_converted=renderer.scene.verts_stock.copy(),
+                    groups={'panel': [(0, 1, 0, 4)], instance_name: [(1, 2, 0, 4)]},
+                    modes={'panel': 'mirror', instance_name: 'mirror'},
+                    alias_to_mesh={instance_name: 'other'},
+                    texture_payload={'texture_correction_meshes': ['other']},
+                    surfaces=(Surface('car.zip', 'car.dae', 'panel', 'paint', 'paint', 0, 1, 'panel'),
+                              Surface('car.zip', 'car.dae', 'panel', 'paint', 'paint', 1, 2, instance_name)))
+    renderer.upload_scene(scene)
+    renderer.set_visible(None)
+    upload(np.full((16, 16, 4), (255, 0, 0, 255), np.uint8))
+    source = renderer.textures.materials[0]
+    key = decoded_texture_cache().store_pixels(np.full((16, 16, 4), (0, 255, 0, 255), np.uint8))
+    material = {**source, 'key': key, 'stock_key': source['key'], 'uncorrected_key': source['key']}
+    for needed in renderer.textures.set_materials([material]):
+        assert renderer.textures.upload(needed)
+    renderer.textures.rebuild()
+    picture = np.asarray(renderer.render(200, 200, **CAMERA, show_stock=True, show_textures=True)).astype(int)
+    assert picture[125, 125, 0] > picture[125, 125, 1] + 150
+    assert picture[75, 75, 0] > picture[75, 75, 1] + 150
+    picture = np.asarray(renderer.render(200, 200, **CAMERA, show_textures=True)).astype(int)
+    assert picture[125, 125, 0] > picture[125, 125, 1] + 150
+    assert picture[75, 75, 1] > picture[75, 75, 0] + 150
+    scene.texture_payload['texture_correction_meshes'] = []
+    renderer.textures.set_materials([material])
+    picture = np.asarray(renderer.render(200, 200, **CAMERA, show_textures=True)).astype(int)
+    assert picture[75, 75, 0] > picture[75, 75, 1] + 150
+    # 2026-11-15: Exported atlas-dependent pieces still use matching maps.
+    scene.corrected_geometry_meshes = ['other']
+    for needed in renderer.textures.set_materials([material]):
+        assert renderer.textures.upload(needed)
+    renderer.textures.rebuild()
+    picture = np.asarray(renderer.render(200, 200, **CAMERA, show_textures=True)).astype(int)
+    assert picture[75, 75, 1] > picture[75, 75, 0] + 150
 
 
 def test_livery_uses_uv1_while_opacity_and_picking_use_uv0(textured_renderer):

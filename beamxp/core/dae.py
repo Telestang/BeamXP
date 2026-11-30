@@ -18,8 +18,9 @@ Three groups of entry points:
     :func:`load_common_dae_objects` resolve meshes that a vehicle references but
     does not ship, scanning ``vehicles/common/`` inside candidate zips.
 
-Everything here is side-effect free and takes no ``VehicleContext``.  The
-context-aware caching layer that sits on top of these functions
+2026-11-18: Discovery and extraction are read-only; ``ensure_dae_node_matrix``
+materializes an implicit identity on private export copies. No helper takes a
+``VehicleContext``. The context-aware caching layer on top of these functions
 (``dae_source_index``, ``full_surface_triangles_for_ids``,
 ``full_vertex_clouds_for_ids`` and the ``*_for_resolved_placement`` rebuilders)
 stays in ``beamng_hand_drive_core``, because it reads and mutates per-context
@@ -35,7 +36,8 @@ import re
 import zipfile
 from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from urllib.parse import quote, unquote
 from xml.etree import ElementTree as ET
 
 import numpy as np
@@ -58,9 +60,83 @@ class DaeObject:
     dae_source_zip: Path | None = None
 
 
-def parse_dae(source_zip: Path, dae_path: str) -> ET.ElementTree:
+def _portable_source_images(root: ET.Element, archive: zipfile.ZipFile, dae_path: str) -> None:
+    from beamxp.core.mod_privacy import contains_local_path
+
+    directory = PurePosixPath(dae_path).parent
+    members = None
+    for source in root.findall("./{*}library_images/{*}image/{*}init_from"):
+        uri = (source.text or "").strip()
+        if not contains_local_path(uri):
+            continue
+        path = unquote(uri).replace("\\", "/")
+        if "/vehicles/" in path.casefold():
+            continue
+        if path.casefold().startswith("file:"):
+            path = path[5:]
+        if not (path.startswith("/") or re.match(r"^[a-z]:/", path, re.IGNORECASE)):
+            continue
+        parts = path.split("/")
+        name = parts[-1]
+        if not name or name in {".", ".."} or ":" in name:
+            continue
+        # 2026-11-29: Source DAEs can retain a DCC workstation's absolute
+        # image URI. Prefer the longest authored suffix actually shipped
+        # under this DAE's directory, including a cooked DDS equivalent.
+        if members is None:
+            prefix = directory.as_posix().casefold() + "/" if directory.parts else ""
+            members = {p.casefold(): p for p in archive.namelist() if p.casefold().startswith(prefix)}
+        relative = PurePosixPath(name)
+        resolved = None
+        for parent in reversed(parts[:-1]):
+            candidate = directory / relative
+            match = members.get(candidate.as_posix().casefold())
+            if match is None and candidate.suffix.casefold() in {".png", ".jpg", ".jpeg", ".tga"}:
+                match = members.get(candidate.with_suffix(".dds").as_posix().casefold())
+            if match:
+                resolved = match
+            if not parent or parent in {".", ".."} or ":" in parent:
+                break
+            relative = parent / relative
+        # 2026-11-29: If the author never shipped the bitmap, retain its
+        # filename as a relative COLLADA hint. Material IDs and BeamNG's
+        # independent mapTo bindings still select the original game materials.
+        source.text = quote("/" + resolved if resolved else name, safe="/")
+
+
+def parse_dae(source_zip: Path, dae_path: str, *, portable_images: bool = False) -> ET.ElementTree:
     with zipfile.ZipFile(source_zip) as zf, zf.open(dae_path) as fh:
-        return ET.parse(fh)
+        tree = ET.parse(fh)
+        if portable_images:
+            _portable_source_images(tree.getroot(), zf, dae_path)
+        return tree
+
+
+def dae_node_matrix(node: ET.Element) -> list[list[float]] | None:
+    """2026-11-18: Read an authored matrix or an implicit mesh identity."""
+    matrix = node.find("c:matrix", NS)
+    if matrix is not None:
+        return transform_helpers.parse_matrix(matrix.text) if matrix.text else None
+    # 2026-11-18: Common GPS geometry omits identity transforms. Do not invent
+    # geometry aliases for grouping nodes, or mistake unsupported TRS for identity.
+    if node.find("c:instance_geometry", NS) is None or any(
+        child.tag.rsplit("}", 1)[-1] in {"translate", "rotate", "scale", "skew", "lookat"}
+        for child in node
+    ):
+        return None
+    return np.eye(4).tolist()
+
+
+def ensure_dae_node_matrix(node: ET.Element) -> ET.Element | None:
+    """2026-11-18: Materialize implicit identity on a private export node."""
+    matrix = node.find("c:matrix", NS)
+    if matrix is None:
+        values = dae_node_matrix(node)
+        if values is not None:
+            matrix = ET.Element(f"{{{NS['c']}}}matrix")
+            matrix.text = transform_helpers.format_matrix(values)
+            node.insert(0, matrix)
+    return matrix
 
 
 def dae_unit_scale(root: ET.Element) -> float:
@@ -102,10 +178,9 @@ def dae_objects_from_tree(
         instance_geometries = node.findall(".//c:instance_geometry", NS)
         if not instance_geometries:
             continue
-        matrix_elem = node.find("c:matrix", NS)
-        if matrix_elem is None or not matrix_elem.text:
+        matrix = dae_node_matrix(node)
+        if matrix is None:
             continue
-        matrix = transform_helpers.parse_matrix(matrix_elem.text)
         geometry_ids = tuple(
             inst.get("url", "")[1:]
             for inst in instance_geometries
@@ -213,6 +288,7 @@ def preview_data_for_file(
 def preview_data_from_tree(
     tree: ET.ElementTree,
     max_points_per_object: int = 350,
+    *, cancel_check=None,
 ) -> dict[str, dict[str, object]]:
     """Preview payload from an already-parsed DAE.
 
@@ -230,20 +306,21 @@ def preview_data_from_tree(
         for geom in library_geometries.findall("c:geometry", NS)
         if geom.get("id")
     }
-    local_points_by_geometry = {
-        geom_id: geometry_position_points(geom)
-        for geom_id, geom in geometries_by_id.items()
-    }
+    check = cancel_check or (lambda: None)
+    local_points_by_geometry = {}
+    for geom_id, geom in geometries_by_id.items():
+        check()
+        local_points_by_geometry[geom_id] = geometry_position_points(geom)
 
     preview: dict[str, dict[str, object]] = {}
     for node in root.findall(".//c:node", NS):
+        check()
         object_id = node.get("id")
         if not object_id:
             continue
-        matrix_elem = node.find("c:matrix", NS)
-        if matrix_elem is None or not matrix_elem.text:
+        matrix = dae_node_matrix(node)
+        if matrix is None:
             continue
-        matrix = transform_helpers.parse_matrix(matrix_elem.text)
 
         object_points: list[tuple[float, float, float]] = []
         geometry_ids: list[str] = []
@@ -307,10 +384,10 @@ def surface_triangles_from_tree(
 
     surfaces: dict[str, np.ndarray] = {}
     for node in root.findall(".//c:node", NS):
-        matrix_elem = node.find("c:matrix", NS)
-        if matrix_elem is None or not matrix_elem.text:
+        values = dae_node_matrix(node)
+        if values is None:
             continue
-        matrix = np.asarray(transform_helpers.parse_matrix(matrix_elem.text), dtype=float)
+        matrix = np.asarray(values, dtype=float)
         chunks: list[np.ndarray] = []
         for instance in node.findall(".//c:instance_geometry", NS):
             url = instance.get("url", "")
@@ -336,6 +413,7 @@ def load_common_dae_objects(
     zip_candidates: Iterable[Path],
     wanted_meshes: set[str],
     existing_objects: dict[str, DaeObject],
+    *, cancel_check=None,
 ) -> tuple[dict[str, DaeObject], dict[str, dict[str, object]], list[str]]:
     """Find meshes a vehicle references but does not ship.
 
@@ -345,6 +423,9 @@ def load_common_dae_objects(
 
     Returns the objects found, their preview payloads, and the DAE paths hit.
     """
+    from concurrent.futures import CancelledError
+
+    check = cancel_check or (lambda: None)
     still_missing = wanted_meshes - set(existing_objects)
     if not still_missing:
         return {}, {}, []
@@ -354,6 +435,7 @@ def load_common_dae_objects(
     found_paths: set[str] = set()
 
     for candidate_zip in zip_candidates:
+        check()
         if not still_missing:
             break
         paths = common_dae_paths(candidate_zip)
@@ -367,6 +449,7 @@ def load_common_dae_objects(
         # central directory of a multi-hundred-MB archive every time.
         with zf:
             for dae_path in paths:
+                check()
                 if not still_missing:
                     break
                 try:
@@ -390,7 +473,9 @@ def load_common_dae_objects(
                     continue
 
                 try:
-                    file_previews = preview_data_from_tree(tree)
+                    file_previews = preview_data_from_tree(tree, cancel_check=check)
+                except CancelledError:
+                    raise
                 except Exception:
                     file_previews = {}
                 for object_id in matched_ids:

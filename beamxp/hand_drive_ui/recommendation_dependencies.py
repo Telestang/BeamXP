@@ -382,6 +382,7 @@ def _source_components(context, assembly, configs, center_x):
     graphs = {}
     expected_roots = set().union(*assembly.mechanical_steering_sources.values()) if assembly.mechanical_steering_sources else set()
     for config in sorted(configs):
+        getattr(context, "_recommendation_cancel_check", lambda: None)()
         try:
             selected = core.selected_parts_for_config(context, config)
             positions = core.selected_node_positions_for_config(context, config)

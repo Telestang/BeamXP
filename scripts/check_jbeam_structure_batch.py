@@ -98,7 +98,7 @@ def main():
         if enabled:
             write_structure_concerns(vehicle / "jbeam/structure_fixes.report.json", output,
                                      vehicle=context.vehicle_id,
-                                     tolerance_mm=conversion.get("structureSymmetryToleranceMm", 0))
+                                     tolerance_percent=core.normalized_symmetry_tolerance_percent(conversion.get("structureSymmetryTolerancePercent")))
     (output / "summary.json").write_text(json.dumps(summaries, indent=2), encoding="utf-8")
     if (args.project / "conversion.json").read_bytes() != saved_input:
         raise AssertionError("Saved conversion changed during regression")

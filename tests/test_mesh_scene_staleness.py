@@ -12,6 +12,7 @@ of the preview until the app was restarted.
 from __future__ import annotations
 
 import unittest
+from concurrent.futures import CancelledError
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -110,6 +111,36 @@ class Harness(BuildAndPreviewMixin):
 
 
 class MeshSceneStalenessTests(unittest.TestCase):
+    def test_cancelled_scene_does_not_restart_while_replacement_vehicle_loads(self):
+        app = Harness("old vehicle")
+        app._schedule_mesh_scene(immediate=True)
+        app.model_load_busy = True
+        app._vehicle_analysis_seq = None
+        app.complete("old vehicle", error=RuntimeError("cancelled"))
+        self.assertFalse(app.mesh_scene_running)
+        self.assertEqual(app.dispatched, ["old vehicle"])
+        app.mesh_scene_after = 'old idle callback'
+        BuildAndPreviewMixin._start_mesh_scene(app)
+        self.assertIsNone(app.mesh_scene_after)
+        self.assertEqual(app.dispatched, ["old vehicle"])
+        app.snapshot = 'new vehicle'
+        app._vehicle_analysis_seq = 2
+        app._schedule_mesh_scene(immediate=True)
+        self.assertEqual(app.dispatched, ['old vehicle', 'new vehicle'])
+
+    def test_old_vehicle_completion_cannot_discard_new_vehicle_work(self):
+        for error in (None, RuntimeError("cancelled old vehicle")):
+            with self.subTest(error=error):
+                app = Harness("new vehicle")
+                app._schedule_mesh_scene(immediate=True)
+                app._handle_mesh_scene_done((app.mesh_scene_seq - 1, "old vehicle", FakeFuture(error=error)))
+                self.assertTrue(app.mesh_scene_running)
+                self.assertEqual(app.mesh_scene_hash, "new vehicle")
+                self.assertEqual(app.dispatched, ["new vehicle"])
+                self.assertEqual(app.viewer.messages, [])
+                app.complete("new vehicle")
+                self.assertEqual(app.viewer.shown, ["scene"])
+
     def test_unchanged_scene_resumes_textures_cancelled_by_a_foreground_build(self):
         app = Harness("A")
         app.mesh_scene_hash = "A"
@@ -237,11 +268,28 @@ class MeshSceneStalenessTests(unittest.TestCase):
     def test_a_failed_build_can_be_retried(self) -> None:
         # A hash left behind by a build that raised would refuse the retry.
         app = Harness("A")
+        app._cancel_texture_preparation = Mock()
         app._schedule_mesh_scene(immediate=True)
         app.complete("A", error=RuntimeError("boom"))
         self.assertEqual(app.viewer.messages[-1], "preview failed: boom")
+        self.assertFalse(app.mesh_scene_running)
+        self.assertEqual(app.dispatched, ["A"])
+        app._cancel_texture_preparation.assert_called_once_with()
         app._schedule_mesh_scene(immediate=True)
         self.assertEqual(app.dispatched, ["A", "A"])
+
+    def test_cancelled_build_can_resume_when_selection_returns_before_completion(self):
+        app = Harness("A")
+        app._schedule_mesh_scene(immediate=True)
+        app.snapshot = "B"
+        app._schedule_mesh_scene()
+        app.snapshot = "A"
+        app._schedule_mesh_scene()
+        app.complete("A", error=CancelledError())
+        self.assertEqual(app.dispatched, ["A", "A"])
+        self.assertFalse(app.viewer.messages)
+        app.complete("A")
+        self.assertEqual(app.viewer.shown, ["scene"])
 
     def test_an_edit_arriving_mid_build_still_rebuilds_afterwards(self) -> None:
         # The path that already worked, which the fix must not disturb.

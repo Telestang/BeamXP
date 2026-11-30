@@ -11,12 +11,36 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from zipfile import ZipFile
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
 from test_plate_runtime import ASSETS, instance, plate_data
 
 from beamxp.core.sjson import decode
+from beamxp.mesh_preview import geometry_from_root
 from beamxp.plates import generator
+
+
+def check_print_direction(geometry, node, material):
+    # 2026-11-25: The plate backing samples a tiny corner of the atlas. Weight
+    # normals by printed UV area to measure the facing used by the Lua loader.
+    normal = np.zeros(3)
+    for (matrix, gid), bindings in zip(geometry.nodes[node], geometry.node_bindings[node]):
+        vertices, triangles = geometry.geoms[gid]
+        for first, end, symbol in geometry.symbols[gid]:
+            target, channel = bindings.get(symbol, (symbol, 0))
+            if target != material:
+                continue
+            faces = triangles[first:end]
+            points = vertices[faces] @ matrix[:3, :3].T
+            normals = np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0])
+            normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-15)
+            uv = geometry.uvs[gid][channel][faces]
+            ab, ac = uv[:, 1] - uv[:, 0], uv[:, 2] - uv[:, 0]
+            weights = np.abs(ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0])
+            normal += weights @ normals
+    assert -normal[1] > .99 * np.linalg.norm(normal), f'{node}: printed face no longer points along local -Y'
 
 
 def main():
@@ -35,6 +59,7 @@ def main():
         for member in ('vehicles/common/licenseplate.dae',
                        'vehicles/common/licenseplates/driver_training/licenseplate-52-11.dae'):
             tree = ET.fromstring(archive.read(member))
+            geometry = geometry_from_root(tree)
             names = {m.get('id'): m.get('name') for m in tree.findall('.//c:library_materials/c:material', ns)}
             for node in tree.findall('.//c:library_visual_scenes//c:node', ns):
                 for bind in node.findall('./c:instance_geometry/c:bind_material/c:technique_common/c:instance_material', ns):
@@ -44,6 +69,7 @@ def main():
                     fmt = {'@licenseplate-52-11': '52-11', '@licenseplate-default': '30-15',
                            '@licenseplate-30-15': '30-15'}.get(tag)
                     if fmt:
+                        check_print_direction(geometry, node.get('name'), mat)
                         catalog[node.get('name')] = {'material': mat, 'format': fmt}
         sources = json.loads((ASSETS / 'source_materials.json').read_text())
         for name in ('licenseplate', 'licenseplate-52-11'):

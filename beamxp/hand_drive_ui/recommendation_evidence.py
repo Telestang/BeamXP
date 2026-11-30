@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from beamxp import transform_helpers
 from beamxp.core import sjson
@@ -48,6 +49,49 @@ from .shared import core
 _EVIDENCE_ATTR = "_recommendation_evidence"
 
 _SLOT_TYPE_RE = re.compile(r'"slotType"\s*:')
+
+
+@lru_cache(maxsize=4096)
+def _source_material_functions(body):
+    # 2026-11-11: Immutable declaration evidence is independent of fitted
+    # variables/poses. Merge it only for the currently selected parts below.
+    result = {}
+    if '"glowMap"' in body:
+        glow = transform_helpers.extract_keyed_object(body, "glowMap")
+        try:
+            entries = sjson.decode(glow[glow.index("{"):]) if glow else {}
+        except (ValueError, TypeError):
+            entries = {}
+        if isinstance(entries, dict):
+            for material, entry in entries.items():
+                if not isinstance(entry, dict):
+                    continue
+                simple = entry.get("simpleFunction")
+                funcs = {simple} if isinstance(simple, str) else set(simple) if isinstance(simple, dict) else set()
+                advanced = entry.get("advancedFunction")
+                if isinstance(advanced, dict) and isinstance(advanced.get("triggers"), list):
+                    funcs.update(value for value in advanced["triggers"] if isinstance(value, str))
+                result.setdefault(str(material).lower(), set()).update(funcs)
+    return tuple((material, frozenset(funcs)) for material, funcs in result.items())
+
+
+@lru_cache(maxsize=4096)
+def _source_slot_types(body):
+    return tuple(transform_helpers.extract_part_slot_types(body)) if _SLOT_TYPE_RE.search(body) else ()
+
+
+@lru_cache(maxsize=4096)
+def _source_prop_evidence(array):
+    # 2026-11-11: Preserve the tableSchema modifier/header reader; caching
+    # its immutable evidence must not turn scoped rows into a line parser.
+    result = []
+    for row in core.iter_jbeam_table_rows(array):
+        func, mesh = row.get("func"), row.get("mesh")
+        if not isinstance(func, str) or not isinstance(mesh, str) or not mesh:
+            continue
+        frame = tuple(row.get(key) for key in ("idRef:", "idX:", "idY:"))
+        result.append((mesh, func, frame if all(isinstance(node, str) and node for node in frame) else ()))
+    return tuple(result)
 
 
 @dataclass(frozen=True)
@@ -145,31 +189,13 @@ def vehicle_evidence(
         # 2026-09-10: materials.lua/process matches each glowMap base to its
         # bound meshes, then evaluates simpleFunction/advancedFunction.triggers.
         # These are actual indicator channels, independent of material spelling.
-        if '"glowMap"' in body:
-            glow = transform_helpers.extract_keyed_object(body, "glowMap")
-            try:
-                entries = sjson.decode(glow[glow.index("{"):]) if glow else {}
-            except (ValueError, TypeError):
-                entries = {}
-            if isinstance(entries, dict):
-                for material, entry in entries.items():
-                    if not isinstance(entry, dict):
-                        continue
-                    simple = entry.get("simpleFunction")
-                    funcs = {simple} if isinstance(simple, str) else set(simple) if isinstance(simple, dict) else set()
-                    advanced = entry.get("advancedFunction")
-                    if isinstance(advanced, dict) and isinstance(advanced.get("triggers"), list):
-                        funcs.update(value for value in advanced["triggers"] if isinstance(value, str))
-                    material_funcs.setdefault(str(material).lower(), set()).update(funcs)
+        for material, funcs in _source_material_functions(body):
+            material_funcs.setdefault(material, set()).update(funcs)
         meshes = core.part_mesh_names_for_context(context, part_id)
         if not meshes:
             continue
         meshes_by_part[part_id] = frozenset(meshes)
-        declared = (
-            transform_helpers.extract_part_slot_types(body)
-            if _SLOT_TYPE_RE.search(body)
-            else []
-        )
+        declared = _source_slot_types(body)
         for mesh in meshes:
             part_ids.setdefault(mesh, set()).add(part_id)
             if declared:
@@ -178,13 +204,9 @@ def vehicle_evidence(
             # 2026-09-10: Table rows support compact/multiline arrays and
             # modifier rows, matching tableSchema rather than line layout.
             props = core.part_named_array_for_context(context, part_id, "props")
-            for row in core.iter_jbeam_table_rows(props or "[]"):
-                func, mesh = row.get("func"), row.get("mesh")
-                if not isinstance(func, str) or not isinstance(mesh, str) or not mesh:
-                    continue
+            for mesh, func, frame in _source_prop_evidence(props or "[]"):
                 prop_funcs.setdefault(mesh, set()).add(func)
-                frame = tuple(row.get(key) for key in ("idRef:", "idX:", "idY:"))
-                if all(isinstance(node, str) and node for node in frame):
+                if frame:
                     prop_frames.setdefault(mesh, set()).add(frame)
 
     evidence = VehicleEvidence(

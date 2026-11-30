@@ -35,10 +35,18 @@ class ExhaustPlan:
         return path
 
 
-def prepare(core, context, conversion, config, *, strict=False, check=lambda: None):
+def prepare(core, context, conversion, config, *, strict=False, check=lambda: None, inputs=None, authored=()):
     setting = normalized(conversion.get('exhaustReroute'))
     if not setting['enabled']:
         return None
+    if 'pipes' in setting:
+        if inputs is None:
+            from beamxp.prepared_build import prepare_inputs
+            from beamxp.prepared_support import prepare_support
+            inputs, _ = prepare_inputs(core, context, conversion, check)
+            return prepare_support(core, context, conversion, config, inputs=inputs, check=check)[1]
+        from .pipes import prepare as prepare_pipes
+        return prepare_pipes(core, context, conversion, config, inputs=inputs, authored=set(authored), check=check)
     mesh = setting['mesh']
     if not mesh:
         if strict:
@@ -96,18 +104,36 @@ def apply_preview(core, context, conversion, payload, check=lambda: None):
         payload['exhaust_status'] = 'Exhaust reroute unavailable: '+str(exc)
         return payload
     if plan is None:
-        payload['exhaust_status'] = 'Select an active exhaust mesh' if not setting['mesh'] else 'Selected exhaust mesh is inactive in this configuration'
+        payload['exhaust_status'] = 'No selected pipe is active in this configuration'
         return payload
+    from .pipes import plans
+    for item in plans(plan):
+        problem = _placement_error(payload, item)
+        if problem:
+            payload['exhaust_status'] = 'Pipe reroute unavailable: '+problem
+            return payload
+    for item in plans(plan):
+        _apply_instance(payload, item)
+    payload['exhaust_status'] = ('Pipe preview ready; export blocked: '+'; '.join(plan.errors)) if plan.errors else 'Pipe reroute and JBeam correction ready'
+    payload['exhaust_report'] = report_for(plan)
+    return payload
+
+
+def _placement_error(payload, plan):
     selected = [row for row in payload['instances'] if row['mesh'] == plan.mesh and row.get('view') != 'stock' and not row.get('extra')]
     if len(selected) != 1 or selected[0].get('relocated'):
-        payload['exhaust_status'] = 'Exhaust reroute unavailable: unsupported converted placement'
-        return payload
-    instance = selected[0]
-    original = payload['dae_files'][instance['dae']]
+        return 'unsupported converted placement'
     import numpy as np
-    if not np.allclose(np.asarray(instance['stock_matrix']).reshape(4, 4), np.eye(4), atol=1e-8):
-        payload['exhaust_status'] = 'Exhaust reroute unavailable: mesh is not authored in place'
-        return payload
+    if not np.allclose(np.asarray(selected[0]['stock_matrix']).reshape(4, 4), np.eye(4), atol=1e-8):
+        return 'mesh is not authored in place'
+    return None
+
+
+def _apply_instance(payload, plan):
+    import numpy as np
+    instance = next(row for row in payload['instances'] if row['mesh'] == plan.mesh
+                    and row.get('view') != 'stock' and not row.get('extra'))
+    original = payload['dae_files'][instance['dae']]
     instance['view'] = 'stock'
     replacement = copy.deepcopy(instance)
     replacement.update(view='converted', dae=len(payload['dae_files']), node=plan.node, node_names=[plan.node],
@@ -115,13 +141,17 @@ def apply_preview(core, context, conversion, payload, check=lambda: None):
                        keep_node_translation=False, mode='skip', preview_mode='exhaustReroute', material_source_node=original.get('node', plan.geometry['source_node']))
     payload['dae_files'].append({**original, 'path': str(plan.directory/'splice.dae')})
     payload['instances'].append(replacement)
-    payload['exhaust_status'] = ('Exhaust preview ready; export blocked: '+'; '.join(plan.errors)) if plan.errors else 'Exhaust reroute and JBeam correction ready'
-    payload['exhaust_report'] = {'geometry': plan.geometry, 'physics': plan.physics}
     return payload
 
 
 def write_report(plan, output, config):
     path = output/'exhaust_reroute.report.json'
     reports = json.loads(path.read_text()) if path.exists() else {}
-    reports[config] = {'geometry': plan.geometry, 'physics': plan.physics}
+    reports[config] = report_for(plan)
     path.write_text(json.dumps(reports, indent=2))
+
+
+def report_for(plan):
+    if hasattr(plan, 'plans'):
+        return {'pipes': [report_for(item) for item in plan.plans]}
+    return {'geometry': plan.geometry, 'physics': plan.physics}

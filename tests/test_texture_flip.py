@@ -388,6 +388,39 @@ class IslandLabellingTests(unittest.TestCase):
             self.assertEqual(int(np.nonzero(claimed.any(axis=0))[0].min()),
                              int(stats[label, 0]))
 
+    def test_overlapping_switch_cells_keep_their_words_in_both_planners(self) -> None:
+        charts = [self.chart(*bounds, float(i * 10)) for i, bounds in enumerate((
+            (0.05, 0.2, 0.70, 0.8), (0.1, 0.4, 0.25, 0.6),
+            (0.50, 0.4, 0.65, 0.6), (0.77, 0.2, 0.95, 0.8),
+        ))]
+        uv, xyz = (tuple(np.concatenate(arrays)) for arrays in zip(*charts))
+        mirror = rhd.rasterise_uv_triangles(list(uv), 128, 128)
+        masks = rhd.DomainMasks(mirror, ~mirror, 0, len(uv), 0, 1, mirrored_uv=uv, mirrored_xyz=xyz)
+        config = rhd.DEFAULT_RHD_CONFIG
+        components = rhd.domain_island_labels(masks, config.detection_crop_padding_px)
+        _, labels, _ = components
+        sheet, independent = labels[64, 20], labels[64, 108]
+        self.assertEqual(len(masks.overlapping_charts[sheet]), 3)
+        simple = rhd.planned_simple_uv_flips(masks, config, components, None)
+        self.assertEqual([f.label for f in simple], [independent])
+        proposed, covered = rhd.plan_island_flips(
+            mirror, [(19, 61, 5, 5), (65, 61, 5, 5), (106, 61, 5, 5)], config, components=components,
+        )
+        self.assertEqual({f.label for f in proposed}, {sheet, independent})
+        allowed = rhd.chart_preserving_flips(proposed, masks, config, covered)
+        self.assertEqual([f.label for f in allowed], [independent])
+        np.testing.assert_array_equal(covered, labels == independent)
+
+    def test_subchart_is_checked_about_the_applied_axis(self) -> None:
+        chart = rhd.UvIslandCrop((12, 3, 18, 7), np.ones((4, 6), dtype=bool))
+        flip = rhd.IslandFlip(1, (5, 0, 20, 20), 400, "horizontal", 1.0, 1.0, 2)
+        self.assertTrue(rhd.chart_preserved_by_flip(chart, flip, 1.0))
+        self.assertFalse(rhd.chart_preserved_by_flip(chart, replace(flip, bounds=(6, 0, 20, 20)), 1.0))
+        self.assertFalse(rhd.chart_preserved_by_flip(chart, replace(flip, axis="vertical"), 1.0))
+        rotated = replace(flip, rotated_corners=((5, 0), (24, 0), (24, 19), (5, 19)), rotated_axis="long")
+        self.assertTrue(rhd.chart_preserved_by_flip(chart, rotated, 1.0))
+        self.assertFalse(rhd.chart_preserved_by_flip(chart, replace(rotated, rotated_axis="short"), 1.0))
+
     def test_the_labels_are_cached_on_the_masks(self) -> None:
         masks = self.stacked_charts()
 

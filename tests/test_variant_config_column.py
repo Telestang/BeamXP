@@ -1,9 +1,4 @@
-"""The variants table and the Build Settings Config dropdown name trims alike.
-
-Both used to show the config name a trim is filed under ("facelift") beside
-or instead of the name the game shows ("LC500 Facelift (A)"). They now show
-only the display name, so a trim picked in one is recognisable in the other.
-"""
+"""Check trim labels and selection in the variants table and Config dropdown."""
 
 from __future__ import annotations
 
@@ -226,19 +221,32 @@ class ConfigDropdownLabelTests(unittest.TestCase):
         # Falls back to the config name with the hand suffix trimmed, which is
         # what the label always was before display names were available.
         app = Harness({"sport_lhd": ""})
-        self.assertEqual(app._preview_config_label("sport_lhd"), "sport")
+        self.assertEqual(app._output_config_sources_for_ui()[0], {"sport": "sport_lhd"})
 
     def test_a_real_trim_name_ending_in_a_hand_is_left_alone(self) -> None:
         # The suffix trim applies to config names only; "Sport LHD" is a name
         # the game shows and must survive intact.
         app = Harness({"sport": "Sport LHD"})
-        self.assertEqual(app._preview_config_label("sport"), "Sport LHD")
+        self.assertEqual(app._output_config_sources_for_ui()[0], {"Sport LHD": "sport"})
 
-    def test_two_trims_sharing_a_name_are_still_told_apart(self) -> None:
-        app = Harness({"early": "GT", "late": "GT"})
-        choices, _outputs = app._output_config_sources_for_ui()
-        self.assertEqual(sorted(choices), ["GT", "GT 2"])
-        self.assertEqual(sorted(choices.values()), ["early", "late"])
+    def test_all_namesakes_show_their_ids_even_when_only_one_is_enabled(self) -> None:
+        names = ("2400ix_M", "2400ix_M_alt", "etki_career")
+        app = Harness(dict.fromkeys(names, "2400ix (M)"))
+        labels = {f"2400ix (M) [{name}]": name for name in names}
+        self.assertEqual({row[1]: name for name, row in refresh(app).items()}, labels)
+        choices, outputs = app._output_config_sources_for_ui()
+        self.assertEqual(choices, labels)
+        self.assertEqual(outputs, {label: name + "_rhd" for label, name in labels.items()})
+        for name in names[:2]:
+            core.set_variant_build_mode(app.conversion["variants"][name], core.BUILD_OFF)
+        self.assertEqual(app._output_config_sources_for_ui()[0], {"2400ix (M) [etki_career]": "etki_career"})
+        self.assertEqual({row[1]: name for name, row in refresh(app).items()}, labels)
+
+    def test_authored_label_matching_a_qualified_label_stays_selectable(self) -> None:
+        app = Harness({"early": "GT", "late": "GT", "custom": "GT [early]"})
+        choices, _ = app._output_config_sources_for_ui()
+        self.assertEqual(choices, {row[1]: name for name, row in refresh(app).items()})
+        self.assertEqual(set(choices.values()), {"early", "late", "custom"})
 
 
 if __name__ == "__main__":

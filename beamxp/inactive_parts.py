@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import copy
 import re
+import zipfile
 from pathlib import Path
 
 from beamxp.core import sjson
+from beamxp.optional_preview_cache import (
+    INVENTORY_VERSION,
+    OptionalPlacements,
+    project_cache,
+    record_key,
+    source_key,
+)
 
-INACTIVE_LABEL = "Inactive"
-_REQUIRED_COMPONENT = re.compile(r"\$=\s*\$components\.([A-Za-z_]\w*)\s*~=\s*true\s*\Z")
+INACTIVE_LABEL = "Optional"
+_REQUIRED_COMPONENT = re.compile(r"\$=\s*\$components\.([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*~=\s*true\s*\Z")
 
 
 def _component_keys(core, context, reachable, check):
@@ -17,7 +26,22 @@ def _component_keys(core, context, reachable, check):
     # from every reachable part cannot enable a `flag ~= true` declaration.
     # Any provider counts, even an expression: this proves absence, not whether
     # compatible selections can actually supply a particular value.
-    keys = set()
+    keys, dynamic_prefixes = set(), set()
+
+    def collect(table, prefix):
+        for key, value in table.items():
+            if str(key).startswith("$"):
+                dynamic_prefixes.add(prefix)
+                continue
+            path = prefix + str(key)
+            keys.add(path)
+            if isinstance(value, dict):
+                collect(value, path + ".")
+            elif isinstance(value, list) or isinstance(value, str) and value.startswith("$"):
+                # 2026-11-25: variables.lua/unifyComponents applies slot variables
+                # before merging nested tables. An indirect table can supply children.
+                dynamic_prefixes.add(path + ".")
+
     for part in sorted(reachable):
         check()
         found = core.part_body_for_context(context, part)
@@ -30,10 +54,10 @@ def _component_keys(core, context, reachable, check):
         if not isinstance(body, dict) or any(str(key).startswith("$") for key in body):
             return None
         components = body.get("components", {})
-        if not isinstance(components, dict) or any(str(key).startswith("$") for key in components):
+        if not isinstance(components, dict):
             return None
-        keys.update(components)
-    return keys
+        collect(components, "")
+    return keys, tuple(dynamic_prefixes)
 
 
 def _always_disabled(row, components):
@@ -48,7 +72,10 @@ def _always_disabled(row, components):
     if gate is True:
         return True
     match = _REQUIRED_COMPONENT.fullmatch(gate) if isinstance(gate, str) else None
-    return components is not None and match is not None and match[1] not in components
+    if components is None or match is None:
+        return False
+    keys, dynamic_prefixes = components
+    return match[1] not in keys and not match[1].startswith(dynamic_prefixes)
 
 
 def _available_declarations(core, context, part, declared, components):
@@ -72,13 +99,54 @@ def _available_declarations(core, context, part, declared, components):
     return available | (declared - seen)
 
 
-def inventory(core, context, check=lambda: None):
-    """Find optional and conditional meshes without changing any slot choices."""
-    key = (2, id(context.part_body_index), len(context.part_body_index), id(context.objects),
-           tuple((name, variant.pc_path) for name, variant in sorted(context.variants.items())))
+def inventory_key(context):
+    return (INVENTORY_VERSION, id(context.part_body_index), len(context.part_body_index), id(context.objects),
+            tuple((name, variant.pc_path) for name, variant in sorted(context.variants.items())))
+
+
+def cached_inventory(context, key):
     cached = getattr(context, "_inactive_mesh_inventory", None)
     if cached is not None and cached[0] == key:
         return cached[1]
+
+
+def _source_record(core, context, key, check):
+    saved = getattr(context, "_optional_preview_source", None)
+    if saved is None or saved[0] != key:
+        try:
+            digest = source_key(core, context, check)
+        except (OSError, ValueError, TypeError, RuntimeError, KeyError, zipfile.BadZipFile):
+            # 2026-11-25: Optional cache lookup runs during normal startup.
+            # A missing or malformed accessory PC must not block that vehicle.
+            return None
+        saved = key, digest
+        context._optional_preview_source = saved
+    return saved[1]
+
+
+def restore_inventory(core, context, check):
+    cache = project_cache(context)
+    if cache is None or not cache.directory.is_dir():
+        return
+    key = inventory_key(context)
+    digest = _source_record(core, context, key, check)
+    if digest is None:
+        return
+    cached = cache.load(record_key("inventory", key[0], digest))
+    if cached is not None:
+        check()
+        context._inactive_mesh_inventory = key, cached
+    return cached
+
+
+def inventory(core, context, check=lambda: None):
+    """Find optional and conditional meshes without changing any slot choices."""
+    key = inventory_key(context)
+    if (cached := cached_inventory(context, key)) is not None:
+        return cached
+    check()
+    if (cached := restore_inventory(core, context, check)) is not None:
+        return cached
     active = set()
     selected_parts = set()
     for config in sorted(context.variants):
@@ -125,19 +193,33 @@ def inventory(core, context, check=lambda: None):
     result = {"meshes": tuple(sorted(owners)), "owners": owners,
               "unavailable": tuple(sorted(declared_meshes - owners.keys()))}
     check()
+    if (cache := project_cache(context)) is not None:
+        digest = _source_record(core, context, key, check)
+        check()
+        if digest is not None:
+            cache.store(record_key("inventory", key[0], digest), result)
     context._inactive_mesh_inventory = key, result
     return result
 
 
-def preview_payload(core, context, conversion, config, run_dir, check=lambda: None):
+def preview_payload(core, context, conversion, config, run_dir, check=lambda: None, *, source_only=False, provisional=None):
     data = inventory(core, context, check)
+    cache = project_cache(context)
+    digest = _source_record(core, context, inventory_key(context), check) if cache is not None else None
+    fitments = OptionalPlacements(core, context, data["meshes"], cache, digest, check)
     payload = core.full_vehicle_preview_payload(
-        context, conversion, config, run_dir,
-        extra_meshes=data["meshes"], cancel_check=check,
+        context, copy.deepcopy(conversion), config, run_dir,
+        extra_meshes=data["meshes"], optional_placements=fitments, cancel_check=check,
+        source_only=source_only, **({'provisional': provisional} if provisional is not None else {}),
     )
     wanted = set(data["meshes"])
     payload["instances"] = [item for item in payload["instances"] if item["mesh"] in wanted]
     payload["trigger_boxes"] = []
     payload["inactive_meshes"] = data["meshes"]
+    positioned = {item["mesh"] for item in payload["instances"]}
+    payload["inactive_unpositioned"] = {
+        mesh: fitments.unresolved.get(mesh, payload["skipped_meshes"].get(mesh, "No equipped placement was resolved."))
+        for mesh in sorted(wanted - positioned)
+    }
     payload["output_name"] = INACTIVE_LABEL
     return payload

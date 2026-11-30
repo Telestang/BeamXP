@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+from beamxp.jbeam_structure_tolerance import DEFAULT_TOLERANCE_PERCENT
+
 from .build_and_preview import BuildAndPreviewMixin
+from .config_persistence import ConfigPersistenceMixin
 from .conversion_preparation import ConversionPreparationMixin
 from .exhaust_workflow import ExhaustWorkflowMixin
 from .folder_setup import FolderSetupMixin
+from .jbeam_preview import JbeamPreviewMixin
+from .jbeam_suggestions import JbeamSuggestionsMixin
 from .layout import LayoutMixin
 from .part_editing import PartEditingMixin
 from .parts_workflow import PartsWorkflowMixin
@@ -11,6 +16,7 @@ from .plates_workflow import PlatesWorkflowMixin
 from .recommendations_ui import RecommendationsUIMixin
 from .shared import *
 from .slots_workflow import SlotsWorkflowMixin
+from .steering_workflow import SteeringWorkflowMixin
 from .texture_preparation import TexturePreparationMixin
 from .triggers_workflow import TriggersWorkflowMixin
 from .variant_workflow import VariantWorkflowMixin
@@ -21,9 +27,13 @@ from .worker_handlers import WorkerHandlersMixin
 
 
 class HandDriveToolApp(
+    JbeamSuggestionsMixin,
+    JbeamPreviewMixin,
+    ConfigPersistenceMixin,
     WindowingMixin,
     LayoutMixin,
     ExhaustWorkflowMixin,
+    SteeringWorkflowMixin,
     VehicleBrowserMixin,
     FolderSetupMixin,
     VehicleWorkflowMixin,
@@ -101,6 +111,11 @@ class HandDriveToolApp(
         self.part_table_snapshot: dict[str, object] | None = None
         self.resolved_part_ids: list[str] = []
         self.vehicle_load_seq = 0
+        self._vehicle_analysis_seq = None
+        self._vehicle_analysis_meshes = set()
+        self._vehicle_analysis_triggers = set()
+        self._vehicle_analysis_rows = []
+        self._vehicle_analysis_status = ""
         self.recommendation_seq = 0
         self.recommendation_modal: tk.Toplevel | None = None
         self.plate_editor_modal: PlateEditorDialog | None = None
@@ -123,6 +138,8 @@ class HandDriveToolApp(
         self.source_var = tk.StringVar(value=NO_VEHICLE_LOADED)
         self.vehicle_var = tk.StringVar()
         self.project_var = tk.StringVar(value="")
+        self.analysis_var = tk.StringVar(value="")
+        self.autosave_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="Ready")
         self.detail_var = tk.StringVar(value="")
         self.filter_var = tk.StringVar()
@@ -142,16 +159,16 @@ class HandDriveToolApp(
             value=bool(self.settings.get("includeAutomationVehicles"))
         )
         self.blender_var = tk.StringVar(value=str(self.settings.get("blenderExecutable") or ""))
-        self.texture_quality_var = tk.StringVar(value="")
         self.rear_window_sticker_var = tk.BooleanVar(value=False)
-        self.fix_jbeam_structures_var = tk.BooleanVar(value=False)
+        self.fix_jbeam_structures_var = tk.BooleanVar(value=True)
         self.exhaust_enabled_var = tk.BooleanVar(value=False)
         self.exhaust_mesh_var = tk.StringVar(value="")
         self.exhaust_status_var = tk.StringVar(value="")
-        self.structure_tolerance_var = tk.StringVar(value="0")
-        self.texture_quality_to_tier: dict[str, str] = {}
+        self.steering_ref_var = tk.StringVar(value="No mesh selected")
+        self._steering_ref_picking = False
+        self._steering_ref_escape_binding = None
+        self.structure_tolerance_var = tk.StringVar(value=f"{DEFAULT_TOLERANCE_PERCENT:g}")
         self.preview_output_var = tk.StringVar(value="")
-        self.derived_output_var = tk.StringVar(value="")
         self.preview_output_to_config: dict[str, str] = {}
         self.preview_output_to_output: dict[str, str] = {}
         # While the Config dropdown list is open, the highlighted (not

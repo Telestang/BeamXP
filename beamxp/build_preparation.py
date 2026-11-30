@@ -5,6 +5,21 @@ import pickle
 from types import SimpleNamespace
 
 
+class IncompleteBuildInputs(RuntimeError):
+    """2026-11-14: Editable settings do not yet define a buildable transform."""
+
+
+def prepared_node_mirror_map(core, context):
+    # 2026-11-09: Preserve source iteration order: equally scored candidates
+    # are resolved by that order. Return an isolated map to every consumer.
+    key = tuple(context.node_positions.items())
+    cached = getattr(context, "_prepared_node_mirror_map", None)
+    if cached is None or cached[0] != key:
+        cached = key, pickle.dumps(core.build_node_mirror_map(context.node_positions), protocol=5)
+        context._prepared_node_mirror_map = cached
+    return pickle.loads(cached[1])
+
+
 def prepared_authored_groups(core, context, conversion, variant_targets, source_hands=None):
     """2026-11-07: Reuse source-only counterpart searches across mesh edits."""
     if not variant_targets:
@@ -40,8 +55,11 @@ def prepared_authored_groups(core, context, conversion, variant_targets, source_
 
 
 def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
-                         generated_variant_targets=None, authored_groups=None, slot_pair_plans=None):
+                         generated_variant_targets=None, authored_groups=None, slot_pair_plans=None,
+                         cancel_check=lambda: None, resolve_fallback=True, before_fallback=None):
     """Resolve build scope without creating or replacing output files."""
+    from beamxp.instance_transforms import project
+    context, conversion = project(core, context, conversion, cancel_check)
     if variant_targets is None:
         variant_targets, _, source_hands = core.selected_variant_targets_and_source_hands(context, conversion)
         generated_variant_targets, authored_groups = core.split_authored_hand_drive_targets(
@@ -70,6 +88,9 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
     origin_repairs: dict[str, tuple[float, float, float]] = {}
     if generated_variant_targets:
         object_modes = core.active_part_modes(conversion)
+        sources = getattr(context, "_instance_mesh_sources", {})
+        for alias in sources:
+            object_modes.setdefault(alias, core.MODE_SKIP)
         from beamxp.prop_origin_repair import preview_shifts, repairs
         origin_repairs = repairs(core, context, conversion)
         # 2026-11-04: Origin repair is independent of movement. A skipped prop
@@ -80,15 +101,16 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
         # transform; its mixed retained/mirrored faces cannot use a whole
         # mirrored-atlas correction either. Saved choices remain intact.
         from beamxp.exhaust.settings import normalized as normalized_exhaust_reroute
+        from beamxp.exhaust.settings import selected_meshes
         exhaust_setting = normalized_exhaust_reroute(conversion.get("exhaustReroute"))
-        if exhaust_setting["enabled"]:
-            object_modes.pop(exhaust_setting["mesh"], None)
+        for pipe_mesh in selected_meshes(exhaust_setting):
+            object_modes.pop(pipe_mesh, None)
         # A vehicle whose every converted trim is fully covered by an authored
         # swap needs no transformed parts at all, so an empty mode set is only
         # an error when nothing authored is carrying the conversion.
         swap_driven = bool(authored_groups or slot_pair_plans or exhaust_setting["enabled"])
         if not object_modes and not swap_driven:
-            raise RuntimeError(
+            raise IncompleteBuildInputs(
                 "Converted outputs require at least one mesh or slot change"
             )
         selected_configs = sorted(generated_variant_targets)
@@ -98,6 +120,24 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
         )
         # Empty means unfiltered, so decide that before anything is added to it.
         filter_by_scope = bool(mesh_scope)
+        from beamxp.optional_build import candidates, mesh_roles
+
+        handled_parts = {part for name in selected_configs
+                         for part in core.selected_parts_for_config(context, name)["parts"]}
+        # 2026-11-19: Explicit transforms also apply to compatible accessories
+        # in empty/non-default slots. Use declarations for roles and the same
+        # source graph as the clone planner, without equipping saved configs.
+        for config_name in selected_configs:
+            cancel_check()
+            covered = core.authored_group_source_parts(authored_groups.get(config_name))
+            covered |= core.authored_group_source_parts(slot_pair_plans.get(config_name))
+            optional = candidates(core, context, core.selected_parts_for_config(context, config_name),
+                                  object_modes, covered, cancel_check, handled_parts=handled_parts)
+            optional_flex, optional_props = mesh_roles(core, context, optional)
+            mesh_scope.update(optional_flex | optional_props)
+            flexbody_meshes.update(optional_flex)
+            prop_meshes.update(optional_props)
+        filter_by_scope = filter_by_scope or bool(mesh_scope)
         # 2026-10-21: a part an Equivalent Parts plan fits keeps its Swap Mesh
         # (see core.slot_plan_placed_parts), so its swapped meshes stay in scope even
         # where the plan covers the parts that used to render them.
@@ -131,7 +171,7 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
         for mesh in relocated - reflected_by_twin:
             object_modes[mesh] = core.MODE_MIRROR
         if not object_modes and not swap_driven:
-            raise RuntimeError(
+            raise IncompleteBuildInputs(
                 "No mesh or slot changes apply to the converted trims"
             )
         texture_flip_ids = core.texture_flip_mesh_ids(context, object_modes)
@@ -142,8 +182,9 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
             selected_configs=selected_configs,
         )
         if exhaust_setting["enabled"]:
-            object_modes.pop(exhaust_setting["mesh"], None)
-            texture_flip_ids.discard(exhaust_setting["mesh"])
+            for mesh in selected_meshes(exhaust_setting):
+                object_modes.pop(mesh, None)
+                texture_flip_ids.discard(mesh)
         # Read once the modes are final: the correction only applies to a mesh
         # some transform reflected, and both the mesh scope and the Replace
         # Source fallback to Mirror have had their say by here.
@@ -151,6 +192,7 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
             conversion, object_modes=object_modes
         )
         structural_sources = core.structural_mirror_sources(context, conversion, object_modes)
+        structural_sources = {**{m: src for m, src in sources.items() if m in object_modes}, **structural_sources}
         for mesh in sorted(texture_correction_ids):
             source_mesh = structural_sources.get(mesh, mesh)
             texture_correction_targets.setdefault(source_mesh, set()).add(mesh)
@@ -165,7 +207,7 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
             whole_mesh_mirror_ids = core.whole_mesh_mirror_correction_ids(
                 object_modes, structural_sources, prop_meshes, flexbody_meshes
             )
-        node_mirror_map = core.build_node_mirror_map(context.node_positions)
+        node_mirror_map = prepared_node_mirror_map(core, context)
         translated_prop_meshes = {
             mesh for mesh, mode in object_modes.items() if mode == core.MODE_TRANSLATE and mesh in prop_meshes
         }
@@ -199,14 +241,14 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
             if mode == core.MODE_TRANSLATE and translate_magnitudes.get(object_id, 0.0) == 0
         )
         if zero_translate:
-            raise RuntimeError(
+            raise IncompleteBuildInputs(
                 "Delta X magnitude is zero for translated part(s): "
                 + ", ".join(zero_translate[:8])
                 + ("..." if len(zero_translate) > 8 else "")
                 + ". Select a steering reference, enter a global manual delta, or set per-part offsets."
             )
 
-    return SimpleNamespace(
+    inputs = SimpleNamespace(
         variant_targets=variant_targets,
         generated_variant_targets=generated_variant_targets,
         authored_groups=authored_groups,
@@ -232,3 +274,15 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
         prop_meshes=prop_meshes,
         origin_repairs=origin_repairs,
     )
+    if resolve_fallback:
+        from beamxp.structural_fallback import resolve
+
+        if before_fallback is not None:
+            before_fallback(inputs)
+            cancel_check()
+        inputs = resolve(core, context, conversion, inputs,
+                         lambda recipe: prepare_build_inputs(
+                             core, context, recipe, variant_targets=variant_targets,
+                             generated_variant_targets=generated_variant_targets, authored_groups=authored_groups,
+                             cancel_check=cancel_check, resolve_fallback=False), cancel_check)
+    return inputs

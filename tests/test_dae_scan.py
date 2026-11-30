@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 import xml.etree.ElementTree as ET
+from unittest.mock import patch
 
 import numpy as np
 
@@ -10,6 +11,35 @@ from beamxp import transform_helpers
 
 
 class DaeSurfaceTriangleTests(unittest.TestCase):
+    def test_surface_reads_only_referenced_positions_with_exact_accessor_and_primitive_offsets(self) -> None:
+        geometry = ET.fromstring('''<geometry xmlns="http://www.collada.org/2005/11/COLLADASchema"><mesh>
+          <source id="positions"><float_array>0 0 0 1 0 0 0 1 0</float_array>
+            <technique_common><accessor count="3" stride="3">
+              <param name="X"/><param name="Y"/><param name="Z"/>
+            </accessor></technique_common></source>
+          <source id="alternate"><float_array>99 30 10 20 0 60 40 50 0 90 70 80 0</float_array>
+            <technique_common><accessor count="3" stride="4" offset="1">
+              <param name="Z"/><param name="X"/><param name="Y"/><param/>
+            </accessor></technique_common></source>
+          <source id="normals"><float_array>0 0 1</float_array>
+            <technique_common><accessor count="1" stride="3">
+              <param name="X"/><param name="Y"/><param name="Z"/>
+            </accessor></technique_common></source>
+          <vertices id="v"><input semantic="POSITION" source="#positions"/></vertices>
+          <triangles><input semantic="VERTEX" source="#v" offset="0"/><p>0 1 2</p></triangles>
+          <triangles><input semantic="NORMAL" source="#normals" offset="0"/>
+            <input semantic="POSITION" source="#alternate" offset="1"/><p>0 0 0 1 0 2</p></triangles>
+          <polygons><input semantic="VERTEX" source="#v" offset="0"/><p>2 1 0</p></polygons>
+        </mesh></geometry>''')
+        with patch.object(transform_helpers, "source_xyz_array", wraps=transform_helpers.source_xyz_array) as read:
+            triangles = transform_helpers.geometry_surface_triangles(geometry)
+        np.testing.assert_array_equal(triangles, [
+            [(0, 0, 0), (1, 0, 0), (0, 1, 0)],
+            [(10, 20, 30), (40, 50, 60), (70, 80, 90)],
+            [(0, 1, 0), (1, 0, 0), (0, 0, 0)],
+        ])
+        self.assertEqual([call.args[0].get("id") for call in read.call_args_list], ["positions", "alternate"])
+
     def test_extracts_triangles_and_triangulates_polylist(self) -> None:
         data = b'''<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema">
           <library_geometries><geometry id="g"><mesh>

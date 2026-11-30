@@ -12,6 +12,7 @@ from beamxp.hand_drive_core import (
     flatten_component_values,
     iter_resolved_rows,
     iter_trigger_rows,
+    resolve_jbeam_value,
     trigger_sections_as_instance,
 )
 
@@ -37,6 +38,23 @@ def scope(components):
 
 
 class InlineDisableTest(unittest.TestCase):
+    def test_nested_component_table_exists_independently_of_its_leaf_value(self):
+        rows = '''[["mesh"],
+            ["short", {"disable":"$=$components.upfit ~= nil and $components.upfit.frontOffset ~= 0.0"}],
+            ["long", {"disable":"$=$components.upfit == nil or $components.upfit.frontOffset == 0.0"}]]'''
+        self.assertEqual(meshes(rows, scope({'upfit': {'frontOffset': -.3}})), ['long'])
+        self.assertEqual(meshes(rows, scope({'upfit': {'frontOffset': 0}})), ['short'])
+        self.assertEqual(meshes(rows, scope({})), ['short'])
+        self.assertIs(resolve_jbeam_value('$=$components.upfit ~= nil', scope({'upfit': {}})), True)
+        self.assertIs(resolve_jbeam_value('$=$components.upfit and true or false', scope({'upfit': {}})), True)
+
+    def test_component_table_values_match_resolved_leaves_without_mutating_the_source(self):
+        original = {'nested': {'distance': '$=$offset + 2', 'enabled': False}}
+        values = flatten_component_values(original, {'$offset': 3})
+        self.assertEqual(values['$components.nested'], {'distance': 5., 'enabled': False})
+        self.assertEqual(values['$components']['nested']['distance'], values['$components.nested.distance'])
+        self.assertEqual(original['nested']['distance'], '$=$offset + 2')
+
     def test_without_the_pump_the_pto_panel_is_gone(self):
         self.assertEqual(
             meshes(FLEXBODIES, scope({})),
@@ -125,7 +143,9 @@ class ComponentValuesTest(unittest.TestCase):
     def test_booleans_and_strings_are_kept(self):
         self.assertEqual(
             scope({"enableHydraulicPump": True, "cab": {"size": "XL"}, "offset": 2}),
-            {"$components.enableHydraulicPump": True, "$components.cab.size": "XL",
+            {"$components": {"enableHydraulicPump": True, "cab": {"size": "XL"}, "offset": 2.0},
+             "$components.cab": {"size": "XL"},
+             "$components.enableHydraulicPump": True, "$components.cab.size": "XL",
              "$components.offset": 2.0},
         )
 

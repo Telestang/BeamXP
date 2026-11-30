@@ -60,32 +60,13 @@ def generate(core, context, conversion, output, *, many=False):
     targets, skipped = core.selected_variant_targets(context, conversion)
     if not targets:
         raise ValueError(f"No conversion target: {skipped}")
-    generated, authored = core.split_authored_hand_drive_targets(context, conversion, targets)
-    slots = core.slot_pair_plans_for_variants(context, conversion, sorted(targets))
-    configs = sorted(generated)
-    flex, props, _ = core.selected_mesh_roles(context, configs)
-    modes = core.active_part_modes(conversion)
-    scope = core.generated_mesh_scope(context, configs, authored, slots)
-    filter_scope = bool(scope)
-    placed_modes = core.placed_swap_mesh_modes(modes)
-    for config in configs:
-        for part in core.slot_plan_placed_parts(context, config, slots.get(config)):
-            scope.update(core.part_mesh_names_for_context(context, part) & placed_modes.keys())
-    # 2026-10-24: Match build_batch's reflected-twin handling; forcing Mirror
-    # here overwrites Swap Mesh and diagnoses conflicts absent in the app.
-    reflections = core.swap_mesh_reflections(modes, core.structural_mirror_sources(context, conversion, modes))
-    relocated = core.relocation_meshes(context, slots)
-    reflected_by_twin = {mesh for mesh in relocated if mesh in reflections and mesh not in props}
-    scope.update(reflections[mesh] for mesh in reflected_by_twin)
-    if filter_scope:
-        modes = {mesh: mode for mesh, mode in modes.items() if mesh in scope}
-    for mesh in relocated - reflected_by_twin:
-        modes[mesh] = core.MODE_MIRROR
-    modes = core.fallback_structural_part_modes(
-        context, conversion, modes, selected_configs=configs,
-    )
-    sources = core.structural_mirror_sources(context, conversion, modes)
-    magnitudes = core.part_translate_magnitudes(context, conversion, modes)
+    # 2026-11-14: Use production scope/fallback resolution for native replays.
+    from beamxp.prepared_build import prepare_inputs
+
+    inputs, _ = prepare_inputs(core, context, conversion)
+    authored, slots = inputs.authored_groups, inputs.slot_pair_plans
+    flex, props = inputs.flexbody_meshes, inputs.prop_meshes
+    modes, sources, magnitudes = inputs.object_modes, inputs.structural_sources, inputs.translate_magnitudes
 
     def meshes(mode, role):
         return {mesh for mesh, value in modes.items() if value == mode and mesh in role}
@@ -114,9 +95,12 @@ def generate(core, context, conversion, output, *, many=False):
 
 
 def reload_generated(core, source, output, config):
+    from beamxp.jbeam_slot_schema import validate_slot_tables
+
     texts = dict(source.jbeam_texts)
     for path in output.rglob("*.jbeam"):
         text = path.read_text(encoding="utf-8")
+        validate_slot_tables(text)
         core.parse_beamng_json(text, label=str(path))
         texts[str(path)] = text
     pc_path = output / f"{config}.pc"
@@ -367,19 +351,67 @@ def compare(baseline, current):
                 length_violations.append({"before": old, "after": new})
             else:
                 remounted.append(mount)
-        elif change and change.get("referenceArmReversed"):
-            # 2026-11-02: Independently check the exported moved lever and
-            # opposite stationary reference; cross-arm diagonals legitimately
+        elif change and "sliderRestShift" in change:
+            # 2026-11-29: Independently measure the serialized result. Exactly
+            # one node translates along the fixed path; throw and speeds in m/s
+            # must still match after converting the hydro's length ratios.
+            refs = old["nodes"]
+            delta = change["sliderRestShift"]
+            moved = [n for n in refs if math.dist(old_nodes[n], new_nodes[n]) > 1e-8]
+            valid = len(moved) == 1 and math.dist(
+                (old_nodes[moved[0]][0] + delta, *old_nodes[moved[0]][1:]), new_nodes[moved[0]]) < 1e-7
+            if old["section"] == "slidenodes":
+                valid = valid and moved == refs[:1] and old["options"] == new["options"]
+            elif old["section"] == "hydros":
+                def travel_rates(row):
+                    length, = row["distances"]
+                    opts = row["options"]
+                    rate = opts.get("inRate", 2)
+                    return (opts["extentFactor"] if "extentFactor" in opts else length * opts["factor"],
+                            length * rate, length * opts.get("outRate", rate), length * opts.get("autoCenterRate", rate))
+                valid = valid and all(abs(a-b) < 1e-7 for a,b in zip(travel_rates(old), travel_rates(new)))
+            else:
+                valid = False
+            if not valid:
+                length_violations.append({"before": old, "after": new})
+        elif change and (change.get("referenceArmReversed") or change.get("referenceArmReoriented")):
+            # 2026-11-14: Independently check the exported moved lever and
+            # reoriented stationary reference; cross-arm diagonals legitimately
             # change while the live axis, lever lengths and relative angle do not.
             p = [old_nodes[n] for n in old["nodes"]]
             q = [new_nodes[n] for n in new["nodes"]]
             delta = [q[1][i] - p[1][i] for i in range(3)]
             axis = [p[2][i] - p[1][i] for i in range(3)]
             reference = [p[3][i] - p[2][i] for i in range(3)]
+            target_reference = [q[3][i] - q[2][i] for i in range(3)]
             valid = (old["section"] == "torsionHydros" and old["options"] == new["options"]
-                     and all(math.dist([p[j][i] + delta[i] for i in range(3)], q[j]) < 1e-8 for j in range(3))
-                     and math.dist([q[3][i] - q[2][i] for i in range(3)], [-v for v in reference]) < 1e-8
-                     and abs(sum(a*b for a, b in zip(axis, reference))) < 1e-10)
+                     and all(math.dist([p[j][i] + delta[i] for i in range(3)], q[j]) < 1e-8 for j in range(3)))
+            if change.get("referenceArmReversed"):
+                valid = (valid and math.dist(target_reference, [-v for v in reference]) < 1e-8
+                         and abs(sum(a*b for a, b in zip(axis, reference))) < 1e-10)
+            else:
+                # 2026-11-14: Check exported leverage independently of the
+                # planner: the reference can rotate, but neither stretch nor
+                # shift along the control axis. Sample its signed response too.
+                import numpy as np
+                axis_length = math.sqrt(sum(a*a for a in axis))
+                valid = valid and axis_length > 1e-8
+                if valid:
+                    unit = np.asarray(axis) / axis_length
+                    arm = np.asarray(p[0]) - p[1]
+                    arm -= unit * np.dot(unit, arm)
+                    old_ref, new_ref = np.asarray(reference), np.asarray(target_reference)
+                    valid = (abs(np.linalg.norm(old_ref) - np.linalg.norm(new_ref)) < 1e-8
+                             and abs(np.dot(unit, old_ref - new_ref)) < 1e-8
+                             and min(np.linalg.norm(arm), np.linalg.norm(np.cross(unit, old_ref))) > 1e-8)
+                    for rotation in (-0.3, 0.0, 0.3):
+                        rotated = arm * math.cos(rotation) + np.cross(unit, arm) * math.sin(rotation)
+                        responses = []
+                        for ref in (old_ref, new_ref):
+                            rest = math.atan2(np.dot(unit, np.cross(ref, arm)), np.dot(ref, arm))
+                            angle = math.atan2(np.dot(unit, np.cross(ref, rotated)), np.dot(ref, rotated)) - rest
+                            responses.append(math.atan2(math.sin(angle), math.cos(angle)))
+                        valid = valid and abs(responses[0] - responses[1]) < 1e-10
             if not valid:
                 length_violations.append({"before": old, "after": new})
             else:

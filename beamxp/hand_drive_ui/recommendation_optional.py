@@ -119,23 +119,53 @@ def _accepted_dependencies(active_rows, additions, requirements, conflicts):
         additions = [row for row in additions if not {row.get("object_id"), row.get("source_id")} & rejected]
 
 
+def evaluate_fitment(core, context, witness, optional, blocked, active_rows, active_keys, recommend):
+    """2026-11-11: Independent evidence; only the parent merges global votes."""
+    targets = witness.targets & optional
+    fitment = {"id": witness.id, "base_config": witness.base_config,
+               "targets": sorted(targets), "positioned": [], "overrides": witness.overrides}
+    if targets <= blocked:
+        return {}, fitment, frozenset(), [], ()
+    resolved = fitment_context(core, context, witness)
+    unresolved = {mesh: reason for mesh, reason in resolved.unresolved.items() if mesh in targets}
+    usable = (targets & resolved.meshes) - blocked
+    fitment["positioned"] = sorted(usable)
+    if not usable:
+        return unresolved, fitment, usable, [], ()
+    new_trigger_keys = {_trigger_key(box) for box in resolved.boxes if _trigger_key(box) not in active_keys}
+    rows = recommend(resolved.context, sorted(resolved.meshes), (resolved.config_name,), list(resolved.boxes),
+                     target_ids=usable, seed_rows=active_rows, trigger_keys=new_trigger_keys)
+    rows = _explicit_offsets(core, resolved.context, rows, resolved.meshes)
+    return unresolved, fitment, usable, rows, resolved.boxes
+
+
 def include_optional_recommendations(core, context, object_ids, config_names, boxes, recommend):
     if not context.variants or getattr(context, "_recommendation_fitment_source", False):
         return recommend(context, object_ids, config_names, boxes)
     source_inventory = inactive_parts.inventory(core, context)
     optional = frozenset(source_inventory["meshes"])
     active_ids = sorted(set(object_ids) - optional - set(source_inventory.get("unavailable", ())))
-    active_rows = recommend(context, active_ids, config_names, boxes)
-    if not optional:
-        context._recommendation_optional_summary = {"requested": 0, "positioned": {}, "unresolved": {}, "conflicts": {}}
-        return active_rows
-    key = (id(context.objects), id(context.part_body_index), tuple(config_names), tuple(active_ids), tuple(sorted(optional)),
-           repr(active_rows), tuple(sorted(_trigger_key(box) for box in boxes or () if _trigger_key(box))))
-    cached = getattr(context, "_recommendation_optional_result", None)
-    if cached is not None and cached[0] == key:
-        context._recommendation_optional_summary = copy.deepcopy(cached[2])
-        return active_rows + copy.deepcopy(cached[1])
-    inventory = optional_fitments(core, context, optional, config_names)
+    from .recommendation_workers import fitment_discovery
+
+    with fitment_discovery(core, context, optional, config_names, recommend, optional_fitments) as discovered:
+        active_rows = recommend(context, active_ids, config_names, boxes)
+        from beamxp.single_seats import recommendation_rows
+        active_rows = active_rows + recommendation_rows(core, context, config_names, active_rows)
+        # 2026-11-12: Active rows are final here; optional consensus only adds
+        # rows. Publish once so the loading UI can show earned transforms while
+        # the private fitment workers finish. Never publish individual votes.
+        if ready := getattr(context, "_recommendation_active_ready", None):
+            ready(active_rows)
+        if not optional:
+            context._recommendation_optional_summary = {"requested": 0, "positioned": {}, "unresolved": {}, "conflicts": {}}
+            return active_rows
+        key = (id(context.objects), id(context.part_body_index), tuple(config_names), tuple(active_ids), tuple(sorted(optional)),
+               repr(active_rows), tuple(sorted(_trigger_key(box) for box in boxes or () if _trigger_key(box))))
+        cached = getattr(context, "_recommendation_optional_result", None)
+        if cached is not None and cached[0] == key:
+            context._recommendation_optional_summary = copy.deepcopy(cached[2])
+            return active_rows + copy.deepcopy(cached[1])
+        inventory = discovered()
     active_explicit = active_rows
     if any(row.get("kind") == "steering" for row in active_rows):
         from .recommendation_placement import source_context
@@ -146,23 +176,14 @@ def include_optional_recommendations(core, context, object_ids, config_names, bo
     positioned, fitments = defaultdict(list), []
     active_keys = {_trigger_key(box) for box in boxes or ()}
     active_keys.update(_trigger_key(row) for row in active_rows if row.get("kind") == "trigger")
-    for witness in inventory.witnesses:
-        targets = witness.targets & optional
-        if targets <= inventory.unresolved.keys():
-            fitments.append({"id": witness.id, "base_config": witness.base_config,
-                             "targets": sorted(targets), "positioned": [], "overrides": witness.overrides})
-            continue
-        resolved = fitment_context(core, context, witness)
-        unresolved.update({mesh: reason for mesh, reason in resolved.unresolved.items() if mesh in targets})
-        usable = (targets & resolved.meshes) - inventory.unresolved.keys()
-        fitments.append({"id": witness.id, "base_config": witness.base_config,
-                         "targets": sorted(targets), "positioned": sorted(usable), "overrides": witness.overrides})
+    from .recommendation_workers import fitted_results
+    results = fitted_results(core, context, inventory.witnesses, optional, frozenset(inventory.unresolved),
+                             active_explicit, active_keys, recommend)
+    for witness, (missing, fitment, usable, rows, fitted_boxes) in zip(inventory.witnesses, results):
+        unresolved.update(missing)
+        fitments.append(fitment)
         if not usable:
             continue
-        new_trigger_keys = {_trigger_key(box) for box in resolved.boxes if _trigger_key(box) not in active_keys}
-        rows = recommend(resolved.context, sorted(resolved.meshes), (resolved.config_name,), list(resolved.boxes),
-                         target_ids=usable, seed_rows=active_explicit, trigger_keys=new_trigger_keys)
-        rows = _explicit_offsets(core, resolved.context, rows, resolved.meshes)
         by_mesh = _mesh_rows(rows)
         for mesh in sorted(usable):
             positioned[mesh].append(witness.id)
@@ -179,7 +200,7 @@ def include_optional_recommendations(core, context, object_ids, config_names, bo
             if row.get("kind") == "texture" and row["object_id"] in usable:
                 textures[row["object_id"]].append(row)
         triggers = {_trigger_key(row): row for row in rows if row.get("kind") == "trigger"}
-        for box in resolved.boxes:
+        for box in fitted_boxes:
             trigger_key = _trigger_key(box)
             if trigger_key is not None and trigger_key not in active_keys:
                 row = triggers.get(trigger_key)

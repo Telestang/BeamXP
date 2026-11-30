@@ -100,6 +100,7 @@ def load_common_dae_objects(
     source_zip: Path,
     wanted_meshes: set[str],
     existing_objects: dict[str, DaeObject],
+    *, cancel_check=None,
 ) -> tuple[dict[str, DaeObject], dict[str, dict[str, object]], list[str]]:
     """Resolve meshes this vehicle references but does not ship.
 
@@ -110,6 +111,7 @@ def load_common_dae_objects(
         common_zip_candidates(source_zip),
         wanted_meshes,
         existing_objects,
+        cancel_check=cancel_check,
     )
 
 

@@ -13,6 +13,39 @@ from beamxp import hand_drive_core as core
 from beamxp.preview_source_cache import PreviewSourceAssembly
 
 
+def test_preview_row_reuse_keeps_material_scope_and_source_changes(monkeypatch, tmp_path):
+    from beamxp import preview_bindings
+
+    context = preview_context(tmp_path)
+    context.part_body_index = dict(context.part_body_index)
+    body = {"slotType": "panel_L", "flexbodies": [["mesh", "[group]:"],
+        ["mesh_L", [], {"pos": {"x": 0.7}, "materialOverride": [["paint", "$paint"]]}]]}
+    context.part_body_index["panel_L"] = json.dumps({"panel_L": body}), "doors.jbeam"
+    context.pc_cache["trim.pc"]["vars"] = {"$paint": "red"}
+    conversion = conversion_with({"mesh_L": {"mode": core.MODE_MIRROR}})
+    reader = Mock(wraps=preview_bindings.resolved_material_rows)
+    monkeypatch.setattr(preview_bindings, "resolved_material_rows", reader)
+
+    def panel():
+        payload = core.full_vehicle_preview_payload(context, conversion, "trim", tmp_path / "preview")
+        return next(row for row in payload["instances"] if row["mesh"] == "mesh_L")
+
+    first = panel()
+    assert first["material_overrides"] == {"paint": "red"}
+    calls = reader.call_count
+    first["material_overrides"]["paint"] = "caller edit"
+    assert panel()["material_overrides"] == {"paint": "red"}
+    assert reader.call_count == calls
+    context.pc_cache["trim.pc"]["vars"]["$paint"] = "blue"
+    assert panel()["material_overrides"] == {"paint": "blue"}
+    assert reader.call_count > calls
+    body["flexbodies"][1][2]["materialOverride"] = [["trim", "$paint"]]
+    context.part_body_index["panel_L"] = json.dumps({"panel_L": body}), "doors.jbeam"
+    # 2026-11-19: Model the source loader replacing its parsed section cache.
+    context.part_array_cache.clear()
+    assert panel()["material_overrides"] == {"trim": "blue"}
+
+
 def source_case():
     documents = {
         "car": {"slotType": "main", "slots": [["type", "default", "description"],

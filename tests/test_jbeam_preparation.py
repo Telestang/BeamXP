@@ -3,6 +3,7 @@
 import copy
 import json
 import os
+import pickle
 import zipfile
 from concurrent.futures import CancelledError
 from types import SimpleNamespace
@@ -60,6 +61,93 @@ def test_completed_plan_and_bodies_are_reused_with_independent_snapshots(tmp_pat
     planner.assert_called_once()
     with pytest.raises(ValueError, match="source changed"):
         replayed.rewrite("net", source + " ")
+
+
+def test_captured_fallback_evidence_is_reused_by_export_and_diagnostics(tmp_path, monkeypatch):
+    context, selected = fixture(tmp_path)
+    ordinary = prepare(context, selected, excluded_parts={'frame'})
+    assert not hasattr(ordinary.plan, 'fallback_attempts')
+    planner = Mock(wraps=jbeam_structures.plan_jbeam_structures)
+    monkeypatch.setattr(jbeam_structures, 'plan_jbeam_structures', planner)
+    diagnostic = prepare(context, selected, excluded_parts={'frame'}, capture_attempts=True)
+    assert diagnostic.plan.fallback_attempts
+    assert diagnostic.plan.positions == ordinary.plan.positions
+    expected = copy.deepcopy(diagnostic.plan.fallback_attempts)
+    diagnostic.plan.fallback_attempts.clear()
+    del context._prepared_jbeam_structures
+    replayed = prepare(context, selected, excluded_parts={'frame'}, capture_attempts=True)
+    assert replayed.plan.fallback_attempts == expected
+    exported = prepare(context, selected, excluded_parts={'frame'})
+    assert exported.bodies == replayed.bodies
+    planner.assert_called_once()
+
+
+def test_old_cached_rejection_text_is_replaced_after_diagnostic_revision(tmp_path, monkeypatch):
+    from beamxp import jbeam_preparation
+
+    documents = window_net()
+    documents['frame']['nodes'] = [row for row in documents['frame']['nodes']
+                                    if not isinstance(row, list) or row[0] != 'a_target']
+    context, selected = context_for(documents)
+    context.project_dir = tmp_path
+    planner = jbeam_structures.plan_jbeam_structures
+
+    def legacy(*args, **kwargs):
+        plan = planner(*args, **kwargs)
+        for decision in plan.decisions:
+            decision['reason'] = 'Attachment has no unique equivalent node at its destination.'
+        return plan
+
+    with monkeypatch.context() as old:
+        old.setattr(jbeam_preparation, 'VERSION', jbeam_preparation.VERSION - 1)
+        old.setattr(jbeam_structures, 'plan_jbeam_structures', legacy)
+        cached = prepare(context, selected)
+    refreshed = prepare(context, selected)
+    assert refreshed.directory != cached.directory
+    assert any('no compatible node within' in item['reason'] for item in refreshed.plan.decisions)
+    assert refreshed.plan.positions == cached.plan.positions
+    assert refreshed.plan.edits == cached.plan.edits
+
+
+def test_visual_evidence_refresh_preserves_cached_physical_identity_and_bodies(tmp_path, monkeypatch):
+    from beamxp import jbeam_visual_support
+
+    context, selected = fixture(tmp_path)
+    cached = prepare(context, selected)
+    bodies = (cached.directory / 'structure.jbeam').read_bytes()
+    del cached.plan.visual_support
+    del cached.plan.visual_support_revision
+    (cached.directory / 'structure.pickle').write_bytes(pickle.dumps(
+        (cached.key, cached.plan, cached.bodies, cached.sources), protocol=5))
+    del context._prepared_jbeam_structures
+    monkeypatch.setattr(jbeam_structures, 'plan_jbeam_structures', Mock(side_effect=AssertionError('replanned')))
+    assessment = Mock(return_value={'net_mesh': {'basis': 'accepted', 'instances': [], 'dependencies': []}})
+    monkeypatch.setattr(jbeam_visual_support, 'assess', assessment)
+    refreshed = prepare(context, selected)
+    assert refreshed.key == cached.key and refreshed.directory == cached.directory
+    assert refreshed.bodies == cached.bodies and refreshed.sources == cached.sources
+    assert refreshed.plan.positions == cached.plan.positions and refreshed.plan.edits == cached.plan.edits
+    assert refreshed.plan.decisions == cached.plan.decisions
+    assert (cached.directory / 'structure.jbeam').read_bytes() == bodies
+    assert refreshed.plan.visual_support == assessment.return_value
+    del context._prepared_jbeam_structures
+    assert prepare(context, selected).plan.visual_support == assessment.return_value
+    assessment.assert_called_once()
+
+
+@pytest.mark.parametrize("missing", [("structure.jbeam",), ("structure.pickle",),
+                                    ("structure.jbeam", "structure.pickle")])
+def test_worker_memory_restores_evicted_artifacts_without_replanning(tmp_path, monkeypatch, missing):
+    context, selected = fixture(tmp_path)
+    completed = prepare(context, selected)
+    expected = {name: (completed.directory / name).read_bytes()
+                for name in ("structure.jbeam", "structure.pickle")}
+    for name in missing:
+        (completed.directory / name).unlink()
+    monkeypatch.setattr(jbeam_structures, "plan_jbeam_structures", Mock(side_effect=AssertionError("replanned")))
+    restored = prepare(context, selected)
+    assert restored.plan == completed.plan
+    assert {name: (restored.directory / name).read_bytes() for name in expected} == expected
 
 
 @pytest.mark.parametrize("change", ["mode", "magnitude", "hand", "exclude", "tolerance", "swap",
@@ -199,10 +287,12 @@ def test_revision_and_export_config_entry_share_complete_results(tmp_path, monke
     inputs = SimpleNamespace(variant_targets={"config": core.HAND_RHD}, authored_groups={}, slot_pair_plans={},
                              object_modes={"net_mesh": core.MODE_MIRROR}, structural_sources={},
                              node_mirror_map={}, translate_magnitudes={})
-    conversion = {"fixJbeamStructures": True, "structureSymmetryToleranceMm": 0}
+    conversion = {"fixJbeamStructures": True, "structureSymmetryTolerancePercent": 0}
     messages = []
     result = prepare_jbeam_revision(core, context, conversion, inputs=inputs, progress=messages.append)
-    assert len(messages) == 1 and "config" in messages[0]
+    assert [event["current"] for event in messages] == [0, 1]
+    assert all(event["total"] == 1 and event["phase"] == "prepare_jbeam" for event in messages)
+    assert "config" in messages[-1]["message"]
     monkeypatch.setattr(jbeam_structures, "plan_jbeam_structures", Mock(side_effect=AssertionError("replanned")))
     exported = prepare_config_structure(core, context, conversion, "config", inputs=inputs, selected=selected,
                                         authored_parts=set(), exhaust_plan=None, seat_bodies={})

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from beamxp.build_progress import progress_detail, stage_label, work_counts
+
 from .shared import *
 
 # What share of the bar each build stage gets, in order. Eight equal stages
@@ -31,6 +33,10 @@ def _stage_span(stage: int, stage_total: int) -> tuple[float, float]:
 # masks, 37 s detecting, 19 s on final masks and 27 s correcting. Rounded
 # shares reserve a little room for material resolution and final output.
 STAGE_PHASE_SPANS: dict[tuple[int, str], tuple[float, float]] = {
+    # 2026-11-09: Direct builds prepare independent physical plans before
+    # finalizing generated names/config files in the same stage.
+    (3, "prepare_jbeam"): (0.0, 0.8),
+    (3, "write_generated_configs"): (0.8, 1.0),
     (5, "resolve_materials"): (0.00, 0.01),
     (5, "sweep_parts"): (0.01, 0.36),
     (5, "prepare_surgery_masks"): (0.36, 0.39),
@@ -55,23 +61,38 @@ class WorkerHandlersMixin:
             # context is replaced. Old work still finishes its captured output,
             # but cannot release that session's busy state or change its UI.
             if not job.current(self):
-                if (kind in {"build_success", "preview_success", "error"}
+                if (kind in {"build_success", "build_test_finished", "build_cancelled", "preview_success", "error"}
                         and getattr(self, "_foreground_job", None) is job and not job.finished):
                     self._foreground_job = None
                 return
+            if job.cancelled.is_set() and kind in {"status", "build_progress"}:
+                return
+            if kind == "build_committing":
+                self._refresh_build_button()
+                return
+        if kind == "config_autosaved":
+            self._handle_config_autosaved(payload)
+            return
         if kind in {"settings_saved", "config_saved"}:
             self._handle_file_task_done(kind, payload)
             return
         if kind == "config_import_done":
             self._handle_config_import_done(payload)
             return
-        if kind in {"vehicle_catalog_done", "model_preview_done", "variant_plates_done",
+        if kind in {"vehicle_catalog_done", "model_preview_done", "variant_plates_done", "optional_parts_done",
+                    "jbeam_preview_done", "jbeam_suggestions_done", "jbeam_suggestions_progress",
                     "box_preview_done", "variant_position_done", "plate_preview_done", "plate_export_done",
                     "plate_designs_done", "plate_saved"}:
             getattr(self, f"_handle_{kind}")(payload)
             return
         if kind == "parts_success":
             self._handle_parts_success(payload)
+            return
+        if kind == "vehicle_load_ready":
+            self._handle_vehicle_load_ready(payload)
+            return
+        if kind == "vehicle_load_recommendations":
+            self._handle_vehicle_load_recommendations(payload)
             return
         if kind == "vehicle_load_success":
             self._handle_vehicle_load_success(payload)
@@ -94,6 +115,9 @@ class WorkerHandlersMixin:
         if kind == "mesh_scene_done":
             self._handle_mesh_scene_done(payload)
             return
+        if kind == 'mesh_scene_partial':
+            self._handle_mesh_scene_partial(payload)
+            return
         if kind == "texture_preparation_done":
             self._handle_texture_preparation_done(payload)
             return
@@ -105,6 +129,9 @@ class WorkerHandlersMixin:
             return
         if kind == "part_table_success":
             self._handle_part_table_success(payload)
+            return
+        if kind == "part_table_progress":
+            self._handle_part_table_progress(payload)
             return
         if kind == "variant_hands_done":
             self._handle_variant_hands_done(payload)
@@ -119,8 +146,16 @@ class WorkerHandlersMixin:
         if job is not None:
             job.finished = True
             self._foreground_preparation_key = None
-        self._set_busy(False, complete=kind == "build_success")
-        if kind == "build_success":
+        self._set_busy(False, complete=kind in {"build_success", "build_test_finished"})
+        if kind in {"build_success", "build_test_finished"}:
+            test_note = ""
+            if kind == "build_test_finished":
+                payload, output, launch_error = payload
+                if launch_error:
+                    test_note = " · Gridmap test could not start"
+                    self._show_error("Mod installed · test could not start", launch_error)
+                else:
+                    test_note = f" · Gridmap test launched for {output}"
             result: core.BuildResult = payload
             plate_note = ""
             plates = result.plate_summary or {}
@@ -135,7 +170,7 @@ class WorkerHandlersMixin:
             if result.installed_zip:
                 self.status_var.set(
                     f"Built and installed {result.installed_zip}; "
-                    f"{len(result.generated_configs)} config(s){plate_note}"
+                    f"{len(result.generated_configs)} config(s){plate_note}{test_note}"
                 )
             else:
                 self.status_var.set(
@@ -145,6 +180,8 @@ class WorkerHandlersMixin:
             if concerns:
                 self.after_idle(lambda: self._show_structure_concerns(concerns)
                                 if job is None or job.current(self, allow_finished=True) else None)
+        elif kind == "build_cancelled":
+            self.status_var.set("Build cancelled")
         elif kind == "preview_success":
             self.status_var.set(f"Blender preview launched: {payload}")
         else:
@@ -193,37 +230,9 @@ class WorkerHandlersMixin:
             stage_total = int(payload.get("stage_total") or 0)
         except (TypeError, ValueError):
             return
-        message = str(payload.get("message") or "Working...")
-        prefix = (
-            f"Stage {stage}/{stage_total} — "
-            if stage > 0 and stage_total > 0
-            else ""
-        )
         phase = str(payload.get("phase") or "")
-        current = payload.get("current")
-        total = payload.get("total")
-        try:
-            current = int(current) if current is not None else None
-            total = int(total) if total is not None else None
-        except (TypeError, ValueError):
-            current = total = None
-
-        if phase == "prepare_surgery_masks" and total and current is not None:
-            message = f"Glyph detection masks — {current}/{total} atlas files"
-        elif phase == "detect_surgery_glyphs" and total and current is not None:
-            workers = int(payload.get("workers") or 1)
-            message = f"Glyph detection — {current}/{total} material groups checked ({workers} worker(s))"
-        elif phase == "build_domain_masks" and total and current is not None:
-            message = f"UV masks — {current}/{total} atlas files"
-        elif phase == "correct_textures" and total and current is not None:
-            remaining = int(payload.get("remaining_corrections") or 0)
-            workers = int(payload.get("workers") or 1)
-            message = (
-                f"Texture correction — {current}/{total} groups complete; "
-                f"{remaining} map corrections remaining ({workers} worker(s))"
-            )
-
-        self.status_var.set(prefix + message)
+        current, total = work_counts(payload)
+        self.status_var.set(stage_label(stage, progress_detail(payload, current, total), stage_total))
         if not hasattr(self, "busy_progress"):
             return
         if stage <= 0 or stage_total <= 0:
@@ -241,15 +250,22 @@ class WorkerHandlersMixin:
             within = 1.0
         phase_start, phase_end = STAGE_PHASE_SPANS.get((stage, phase), (0.0, 1.0))
         within = phase_start + within * (phase_end - phase_start)
+        # 2026-11-12: Geometry and glyph detection can complete out of order.
+        # Their exporter supplies the sum of completed work across both phases.
+        if stage == 5 and "stage_fraction" in payload:
+            within = max(0.0, min(1.0, float(payload["stage_fraction"])))
         stage_start, stage_end = _stage_span(stage, stage_total)
-        self._advance_progress(stage_start + within * (stage_end - stage_start))
+        fraction = stage_start + within * (stage_end - stage_start)
+        start = float(payload.get("progress_start", 0.0))
+        self._advance_progress(start + fraction * (1.0 - start))
 
     def _clear_part_loading_status(self) -> None:
         # 2026-11-08: Counts live in the compact footer detail. Clear only our
         # loading message so completion cannot erase a newer action/error.
         status = self.status_var.get()
         if status == "Preparing part table..." or status.startswith("Resolving used parts for "):
-            self.status_var.set("")
+            pending = getattr(self, "_vehicle_analysis_seq", None) == getattr(self, "vehicle_load_seq", -1)
+            self.status_var.set(self._vehicle_analysis_status if pending else "")
 
     def _handle_parts_success(self, payload: object) -> None:
         seq, context, reset_view, _selected, future = payload
@@ -274,6 +290,16 @@ class WorkerHandlersMixin:
         if self.part_table_snapshot_key == self._part_table_snapshot_key():
             self._clear_part_loading_status()
         self._schedule_pending_parts_refresh()
+
+    def _handle_part_table_progress(self, payload: object) -> None:
+        seq, context, key, snapshot = payload
+        if (getattr(self, "_closing", False) is True or seq != self.part_table_seq
+                or context is not self.context or key != self._part_table_snapshot_key()):
+            return
+        self.part_table_snapshot_key = key
+        self.part_table_snapshot = snapshot
+        self._refresh_parts(reset_view=self.part_table_pending_reset)
+        self._refresh_detail()
 
     def _handle_part_table_success(self, payload: object) -> None:
         seq, context, key, future = payload

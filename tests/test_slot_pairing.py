@@ -902,6 +902,27 @@ WING_MIRROR_PARTS = {
 
 
 class MeshRowNamingAPartTests(unittest.TestCase):
+    def test_two_mounts_accepting_the_same_mesh_owner_keep_the_fitted_variant(self) -> None:
+        slots = (
+            ', "slots2": [["name","allowTypes","denyTypes","default","description"],'
+            '["seat_FL",["bucket"],[],"","Left"],["seat_FR",["bucket"],[],"","Right"]]'
+        )
+        parts = {"car": (part("car", "main", "Car", extra=slots), "car.jbeam")}
+        for colour in ("gray", "red"):
+            name = f"seat_race_{colour}"
+            parts[name] = (part(name, "bucket", name, extra=flexbodies("racing_seat")), "seats.jbeam")
+        left = (("car", "main", "/"), ("seat_race_gray", "seat_FL", "/seat_FL/"))
+        context = context_with_parts(parts, {
+            "same": selection((*left, ("seat_race_gray", "seat_FR", "/seat_FR/"))),
+            "different": selection((*left, ("seat_race_red", "seat_FR", "/seat_FR/"))),
+        })
+        pairs = [{"left": "racing_seat@@/seat_FL/", "right": "racing_seat@@/seat_FR/"}]
+        self.assertIsNone(core.resolve_side_pair_plan(context, "same", pairs))
+        plan = core.resolve_side_pair_plan(context, "different", pairs)
+        self.assertEqual(plan["relocations"], [])
+        self.assertEqual({entry["slotId"]: entry["partId"] for entry in plan["selections"]},
+                         {"seat_FR": "seat_race_gray", "seat_FL": "seat_race_red"})
+
     def test_a_mesh_row_reaches_the_fitted_twin_not_the_part_sharing_its_name(self) -> None:
         # Read as a part, the row fitted the plain mirrors over the two-tone
         # pair and moved both originals out of the generated pass.

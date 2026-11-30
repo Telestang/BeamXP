@@ -5,12 +5,32 @@ from collections import defaultdict
 import numpy as np
 from scipy.spatial import cKDTree
 
-from beamxp.jbeam_structure_bindings import SUPPORT_EXACT, groups_for
+from beamxp.jbeam_structure_bindings import (
+    bound_members,
+    generated_node_groups,
+    groups_for,
+)
+from beamxp.jbeam_structure_tolerance import support_measurement, support_severity
 from beamxp.jbeam_structure_visuals import supported_structure_visual_frame
 
 
-def assess_support(core, nodes, rows, plan, transform_for, excluded_parts, row_cloud, tolerance, row_correspondence=None):
+def visual_only_from_decisions(decisions):
+    """2026-11-29: Preview and reports use the final outcome across bindings."""
+    supported = {mesh for decision in decisions
+                 if decision["status"] in {"fixed", "existing", "rebound", "separate", "prop-visual"}
+                 for mesh in decision["meshes"]}
+    return {mesh for decision in decisions if decision["status"] == "visual-only"
+            for mesh in decision["meshes"]} - supported
+
+
+def visual_only_meshes(plan):
+    return visual_only_from_decisions(plan.decisions)
+
+
+def assess_support(core, nodes, rows, plan, transform_for, excluded_parts, row_cloud, tolerance,
+                   row_correspondence=None, *, generated_groups=None):
     groups = groups_for(nodes)
+    generated = generated_node_groups(core, rows) if generated_groups is None else generated_groups
     before = {name: node.position for name, node in nodes.items()}
     after = {**before, **plan.positions}
     by_mesh = defaultdict(list)
@@ -54,7 +74,11 @@ def assess_support(core, nodes, rows, plan, transform_for, excluded_parts, row_c
             if "[group]:" not in row.header:
                 break
             target = plan.edits.get(row.key, {}).get(row.header.index("[group]:"), original)
-            if not original or not target or any(g not in groups for g in [*original, *target]):
+            if target and tuple(target) != tuple(original) and any(g not in groups for g in target):
+                break
+            source_names = sorted(bound_members(original, groups, generated))
+            target_names = sorted(bound_members(target, groups, generated))
+            if not source_names or not target_names:
                 break
             cloud = row_cloud(row)
             if cloud is None or not len(cloud):
@@ -62,8 +86,6 @@ def assess_support(core, nodes, rows, plan, transform_for, excluded_parts, row_c
             points = np.asarray(cloud, dtype=float)[:, :3]
             moved = points.copy()
             moved[:, 0] = transform[0] * moved[:, 0] + transform[1]
-            source_names = sorted(set().union(*(groups[g] for g in original)))
-            target_names = sorted(set().union(*(groups[g] for g in target)))
             old_distances, old_indices = cKDTree([before[n] for n in source_names]).query(points)
             new_distances, new_indices = cKDTree([after[n] for n in target_names]).query(moved)
             change = float(np.abs(new_distances - old_distances).max())
@@ -78,14 +100,15 @@ def assess_support(core, nodes, rows, plan, transform_for, excluded_parts, row_c
                     change = spatial
             measurements.append({
                 "vertices": len(points), "maxDistanceChange": change, **extra,
+                **support_measurement(tolerance, nodes, source_names, change),
                 "nearestNodes": sorted({source_names[i] for i in old_indices} | {target_names[i] for i in new_indices}),
             })
         else:
             if not measurements:
                 continue
-            evidence = {"vertices": sum(m["vertices"] for m in measurements),
-                        "maxDistanceChange": round(max(m["maxDistanceChange"] for m in measurements), 6),
-                        "tolerance": max(tolerance, SUPPORT_EXACT),
+            worst = max(measurements, key=support_severity)
+            evidence = {**worst, "vertices": sum(m["vertices"] for m in measurements),
+                        "maxDistanceChange": round(worst["maxDistanceChange"], 6),
                         "nearestNodes": sorted({n for m in measurements for n in m["nearestNodes"]})}
             if any("surfaceOffset" in m for m in measurements):
                 evidence.update(surfaceOffset=max(m.get("surfaceOffset", 0) for m in measurements),

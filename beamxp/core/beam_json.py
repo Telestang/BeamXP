@@ -146,10 +146,11 @@ def parse_beamng_json(text: str, *, label: str) -> dict[str, object]:
 
 def load_pc(source_zip: Path, pc_path: str) -> dict[str, object]:
     with zipfile.ZipFile(source_zip) as zf:
-        pc = parse_beamng_json(
-            zf.read(pc_path).decode("utf-8", errors="replace"),
-            label=pc_path,
-        )
+        return read_archive_pc(zf, pc_path)
+
+
+def read_archive_pc(archive: zipfile.ZipFile, pc_path: str) -> dict[str, object]:
+    pc = parse_beamng_json(archive.read(pc_path).decode("utf-8", errors="replace"), label=pc_path)
     # 2026-09-09: lua/ge/extensions/core/vehicle/partmgmt.lua,
     # buildConfigFromString(), wraps legacy file contents in `parts`. Midsize's
     # DX/LX configs still use that layout. Normalize at the shared load boundary

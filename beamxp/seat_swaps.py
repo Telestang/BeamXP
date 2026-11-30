@@ -9,7 +9,8 @@ import math
 from collections import defaultdict
 
 from beamxp.core import sjson
-from beamxp.jbeam_structures import _node_links, _read_graph, _table_rows
+from beamxp.jbeam_structures import _node_links, _table_rows
+from beamxp.source_structure_cache import source_graph_for_selection
 
 ATTACHMENTS = ("FL", "FR", "RL", "RR", "TL", "TR", "Rigifier")
 OPPOSITE = dict(zip(ATTACHMENTS, ("FR", "FL", "RR", "RL", "TR", "TL", "Rigifier")))
@@ -139,7 +140,7 @@ def plan(core, context, config, selected, modes, sources, hand, excluded=()):
         return {}
 
     positions = core.selected_node_positions_for_config(context, config)
-    nodes, rows, _, repeated, unreadable = _read_graph(core, context, selected, positions)
+    nodes, rows, _, repeated, unreadable = source_graph_for_selection(core, context, selected, positions)
     own = {part: {name for name, node in nodes.items() if node.part == part} for part in pairs}
     cameras = {}
     for part in pairs:

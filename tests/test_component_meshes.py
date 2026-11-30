@@ -61,3 +61,14 @@ def test_missing_or_dynamic_component_definition_is_not_guessed():
     names, _ = component_mesh_index(bodies)
     assert "$dynamic" not in names["suspension"]
     assert names["cab"] == set()
+
+
+def test_source_copy_is_verified_before_reusing_component_index():
+    context, bodies = fixture()
+    assert "frame_s" in core.part_mesh_names_for_context(context, "suspension")
+    changed = bodies["cab"].replace('"frame_s"', '"new_frame"')
+    private = SimpleNamespace(part_mesh_names_cache={}, jbeam_texts={}, _component_mesh_source=context,
+                              part_body_index={**context.part_body_index, "cab": (changed, "cab.jbeam")})
+    assert "new_frame" in core.part_mesh_names_for_context(private, "suspension")
+    assert "frame_s" not in core.part_mesh_names_for_context(private, "suspension")
+    assert "new_frame" not in core.part_mesh_names_for_context(context, "suspension")

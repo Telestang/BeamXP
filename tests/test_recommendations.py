@@ -154,6 +154,42 @@ class PropFuncTests(unittest.TestCase):
         recs = recommend(centers, parts)
         self.assertEqual(recs["veh_lever"]["mode"], core.MODE_MIRROR)
 
+    def test_selector_in_a_powertrain_part_only_carries_its_fitted_mount(self) -> None:
+        centers = named_cabin()
+        for mesh in ("lever", "bezel", "casting", "pan", "partial"):
+            centers[mesh] = (0.02, -0.20, 0.65)
+        parts = cabin_parts()
+        parts["mixed"] = """{
+            "slotType":"mechanism",
+            "powertrain":[["type","name","inputName","inputIndex"],["automaticGearbox","device","engine",1]],
+            "nodes":[["id","posX","posY","posZ"],{"group":"cabin"},
+                     ["s1",0,0,0],["s2",1,0,0],["s3",0,1,0],{"group":"driveline"},["g1",0,0,-1]],
+            "props":[["func","mesh","idRef:","idX:","idY:"],["gearModeIndex","lever","s1","s2","s3"],
+                     ["rotor","partial","s1","s2","g1"]],
+            "flexbodies":[["mesh","[group]:"],["bezel",["cabin"]],["casting",["driveline"]],["pan",["driveline"]]]
+        }"""
+        rows = recommend(centers, parts)
+        self.assertEqual(rows["lever"]["mode"], core.MODE_MIRROR)
+        self.assertEqual(rows["bezel"]["mode"], core.MODE_MIRROR)
+        for mesh in ("casting", "pan", "partial"):
+            self.assertNotIn(mesh, rows)
+
+    def test_selector_on_ungrouped_body_nodes_carries_only_adjacent_body_mounted_trim(self) -> None:
+        centers = named_cabin()
+        centers.update({"lever": (.02, -.20, .65), "bezel": (.02, -.20, .61), "remote": (.02, .80, .61)})
+        parts = cabin_parts()
+        parts["shell"] = """{"slotType":"shell", "nodes":[["id","posX","posY","posZ"],
+            ["s1",0,0,0],["s2",1,0,0],["s3",0,1,0],{"group":"floor"},["f1",0,-1,0]]}"""
+        parts["bracket"] = """{"slotType":"bracket", "nodes":[["id","posX","posY","posZ"],
+            {"group":"floor"},["f2",0,-1,1]]}"""
+        parts["mixed"] = """{"slotType":"mechanism",
+            "powertrain":[["type","name","inputName","inputIndex"],["automaticGearbox","device","engine",1]],
+            "props":[["func","mesh","idRef:","idX:","idY:"],["gearModeIndex","lever","s1","s2","s3"]],
+            "flexbodies":[["mesh","[group]:"],["bezel",["floor"]],["remote",["floor"]]]}"""
+        rows = recommend(centers, parts)
+        self.assertEqual(rows["bezel"]["mode"], core.MODE_MIRROR)
+        self.assertNotIn("remote", rows)
+
     def test_an_assembly_follows_the_lever_it_is_bolted_to(self) -> None:
         """A handbrake's body and boots carry no func of their own."""
         centers = named_cabin()

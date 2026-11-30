@@ -46,10 +46,10 @@ def test_the_text_names_trims_and_deviations(tmp_path):
     summary = write_structure_concerns(path, tmp_path / "project", vehicle="percheron", tolerance_mm=30)
     assert summary["visualOnly"] == 2 and summary["toleranceUsed"] == 1 and summary["trims"] == 2
     text = (tmp_path / "project" / "structure_fixes_concerns.txt").read_text(encoding="utf-8")
-    assert "Applies to all 2 configs [C1]" in text
-    assert text.index("Mirror: physical correction not applied") < text.index("exhaust_box") < text.index("Move: physical correction not applied") < text.index("dashboard")
-    assert "Applies to 1 of 2 configs [C2]" in text
-    assert "C2 - 1 of 2 configs\n  b" in text
+    assert "Configs: a, b" in text
+    assert text.index('1. dashboard\n') < text.index('Move: physical correction unverified')
+    assert text.index('2. exhaust_box\n') < text.index('Mirror: physical correction unverified')
+    assert 'Configs: b' in text and 'CONFIG GROUPS' not in text
     assert "c21ll: 28.0 mm from its mirror image" in text
     assert "stalk" not in text and "fender" not in text
 
@@ -57,6 +57,48 @@ def test_the_text_names_trims_and_deviations(tmp_path):
 def test_a_clean_run_says_so():
     text = format_structure_concerns({"visualOnly": [], "toleranceUsed": []}, vehicle="v", tolerance_mm=0, trim_count=1)
     assert "No concerns" in text
+
+
+def test_retained_braces_are_explained_only_for_the_trims_using_them():
+    decision = {"meshes": ["panel"], "status": "existing", "sourceGroups": ["door"],
+                "mirrorDeviations": {"mount": .01}}
+    concerns = structure_concerns({"configs": {
+        "stock": {"candidates": [decision]},
+        "braced": {"candidates": [{**decision, "retainedBraceCount": 3}]},
+    }})
+    assert not concerns["visualOnly"]
+    assert {tuple(entry["configs"]): entry.get("retainedBraceCount") for entry in concerns["toleranceUsed"]} == {
+        ("braced",): 3, ("stock",): None,
+    }
+    text = format_structure_concerns(concerns, vehicle="v", trim_count=2)
+    assert text.count("One side retains 3 additional stock braces.") == 1
+
+
+def test_dialog_shows_build_total_and_reports_include_per_config_counts(tmp_path):
+    import json
+
+    from beamxp.jbeam_structure_report import structure_summary_text
+
+    data = report()
+    data['configs']['clean'] = {'candidates': []}
+    path = tmp_path / 'structure_fixes.report.json'
+    path.write_text(json.dumps(data), encoding='utf-8')
+    summary = write_structure_concerns(path, tmp_path, vehicle='test')
+    assert summary['visualOnly'] == 2
+    assert summary['visualOnlyByConfig'] == {'a': 1, 'b': 2, 'clean': 0}
+    dialog = structure_summary_text(summary)
+    assert 'Distinct visual-only meshes across the build · 2' in dialog
+    assert 'Visual-only meshes in ' not in dialog
+    text = (tmp_path / 'structure_fixes_concerns.txt').read_text(encoding='utf-8')
+    assert '0 — clean' in text and '1 — a' in text and '2 — b' in text
+    html = (tmp_path / 'build_review.html').read_text(encoding='utf-8')
+    assert 'value="clean" data-visual="0"' in html and 'value="a" data-visual="1"' in html
+
+
+def test_unreadable_part_is_not_reported_as_a_missing_node():
+    data = {"configs": {"a": {"graphErrors": [{"parts": ["part"], "missingNodes": []}]}}}
+    text = format_structure_concerns(structure_concerns(data), vehicle="test", trim_count=1)
+    assert "Could not read selected JBeam parts" in text and "Missing resolved nodes" not in text
 
 
 def test_assembly_refusal_exposes_the_conflicting_consumer():
@@ -77,8 +119,8 @@ def test_a_refused_swap_reports_how_far_off_its_twin_is():
     [entry] = concerns["visualOnly"]
     assert entry["mirrorMiss"] == 0.155
     text = format_structure_concerns(concerns, vehicle="v", tolerance_mm=50, trim_count=2)
-    assert "Applies to all 2 configs" in text
-    assert "mirror_L: closest mirror 155.0 mm off" in text
+    assert "Configs: a, b" in text
+    assert "1. mirror_L\n" in text and "closest mirror 155.0 mm off" in text
 
 
 def test_a_report_without_transforms_still_lists_its_meshes():
@@ -97,7 +139,8 @@ def test_distinct_failure_reasons_do_not_double_count_meshes(tmp_path):
     summary = write_structure_concerns(path, tmp_path, vehicle='test', tolerance_mm=0)
     assert summary['visualOnly'] == 1
     text = (tmp_path / 'structure_fixes_concerns.txt').read_text()
-    assert 'Mirror: physical correction not applied' in text
+    assert summary['findingGroups'] == 1 and text.count('1. m\n') == 1
+    assert 'Mirror: physical correction unverified' in text
     assert 'first cause' in text and 'second cause' in text
 
 
@@ -130,8 +173,18 @@ def test_a_rider_rebound_within_the_tolerance_is_reported():
     assert len(concerns["toleranceUsed"]) == 1
     text = format_structure_concerns(concerns, vehicle="v", tolerance_mm=50, trim_count=1)
     assert "gauges_cluster" in text and "rebound from dashboard to column" in text
-    assert "Applies to all 1 configs" in text
+    assert "Configs: a" in text
     assert "Vertices sit up to 3.2 mm nearer or further from their nearest node than before" in " ".join(text.split())
+
+
+def test_symmetric_panel_report_distinguishes_support_change_from_surface_offset():
+    support = {"vertices": 4, "maxDistanceChange": .04, "matchedDistanceChange": .035, "surfaceOffset": .04}
+    concerns = structure_concerns({"configs": {"auto": {"candidates": [
+        {"meshes": ["panel"], "status": "existing", "supportChange": .04, "meshSupport": {"panel": support}}]}}})
+    text = format_structure_concerns(concerns, vehicle="v", tolerance_mm=41, trim_count=1)
+    text = " ".join(text.split())
+    assert "nearest-node distance changed by up to 35.0 mm" in text
+    assert "40.0 mm from its reflected position" in text
 
 
 def test_changed_mount_lengths_are_reported_with_exact_anchors():
@@ -143,6 +196,6 @@ def test_changed_mount_lengths_are_reported_with_exact_anchors():
     assert entry["anchors"] == {} and entry["configs"] == ["manual"]
     text = format_structure_concerns(concerns, vehicle="v", tolerance_mm=0, trim_count=1)
     assert "Mount beams 35.0% shorter / 49.0% longer" in text
-    assert "boot, shifter" in text
+    assert "1. boot\n" in text and "2. shifter\n" in text
     assert "All 1 matched anchors are exact; the change is in mounting-beam geometry" in text
     assert "2 mount beam(s) re-lengthened to 0.650-1.490 of their rest length" in text

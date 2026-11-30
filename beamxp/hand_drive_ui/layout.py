@@ -82,11 +82,17 @@ class LayoutMixin:
         )
         self.vehicle_combo.grid(row=1, column=2, sticky="w", padx=(6, 12), pady=(6, 0))
         self.vehicle_combo.bind("<<ComboboxSelected>>", lambda _event: self._on_model_selected())
-        ttk.Label(top, textvariable=self.source_var).grid(
-            row=1, column=3, columnspan=4, sticky="ew", padx=(8, 0), pady=(6, 0)
-        )
-
-        ttk.Label(top, textvariable=self.project_var).grid(row=2, column=0, columnspan=7, sticky="ew", pady=(6, 0))
+        # 2026-11-14: Keep source, persistent analysis and autosave status on
+        # the Model row; the source path clips to leave both statuses visible.
+        source_row = ttk.Frame(top)
+        source_row.grid(row=1, column=3, columnspan=4, sticky="ew", padx=(8, 0), pady=(6, 0))
+        source_row.columnconfigure(0, weight=1)
+        ttk.Label(source_row, textvariable=self.source_var, width=1).grid(
+            row=0, column=0, sticky="ew")
+        ttk.Label(source_row, textvariable=self.analysis_var, foreground="#a04000").grid(
+            row=0, column=1, sticky="e", padx=(12, 0))
+        ttk.Label(source_row, textvariable=self.autosave_var).grid(
+            row=0, column=2, sticky="e", padx=(12, 0))
 
         # ttk.PanedWindow cannot change orientation after creation, so keep
         # one paned window per orientation and move the two panes between
@@ -503,7 +509,7 @@ class LayoutMixin:
 
         columns = (
             "visible", "solo", "active", "mode", "textureCorrection",
-            "source", "children", "offset", "offsetY", "offsetZ", "steering",
+            "source", "children", "offset", "offsetY", "offsetZ",
         )
         self.part_tree = ttk.Treeview(frame, columns=columns, show=("tree", "headings"), selectmode="extended")
         self.part_tree.heading("#0", text="Mesh", anchor="w")
@@ -515,7 +521,6 @@ class LayoutMixin:
             "offset": "ΔX",
             "offsetY": "ΔY",
             "offsetZ": "ΔZ",
-            "steering": "Steering Ref",
             "visible": "Visible",
             "solo": "Solo",
             "active": "Active",
@@ -529,7 +534,6 @@ class LayoutMixin:
             "offset": 82,
             "offsetY": 82,
             "offsetZ": 82,
-            "steering": 96,
             "visible": 70,
             "solo": 60,
             "active": 64,
@@ -545,7 +549,7 @@ class LayoutMixin:
                 width=widths[col],
                 minwidth=50,
                 stretch=False,
-                anchor="center" if col in {"steering", "visible", "solo", "active", "children", "textureCorrection"} else "w",
+                anchor="center" if col in {"visible", "solo", "active", "children", "textureCorrection"} else "w",
             )
         self._register_tree_headings(self.part_tree, {"#0": "Mesh", **headings})
         yscroll = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=self.part_tree.yview)
@@ -565,6 +569,8 @@ class LayoutMixin:
         self.part_tree.bind("<Configure>", lambda _event: self._close_tree_combo_editor(), add="+")
 
     def _build_right_panel(self, parent: ttk.Frame) -> None:
+        from beamxp.preview_diagnostics import PreviewDiagnostics
+
         parent.rowconfigure(0, weight=1)
         self.viewer_holder = ttk.Frame(parent)
         self.viewer_holder.grid(row=0, column=0, sticky="nsew")
@@ -572,8 +578,14 @@ class LayoutMixin:
         self.viewer_holder.rowconfigure(0, weight=1)
         ttk.Label(self.viewer_holder, text="Load a vehicle zip to use the built-in part viewer").grid(row=0, column=0)
 
+        self.preview_diagnostics = PreviewDiagnostics(parent)
+        self.preview_diagnostics.grid(row=1, column=0, sticky="ew")
+        self.preview_diagnostics.attach("exhaust", self.exhaust_status_var)
+        self.jbeam_suggestions_button = self.preview_diagnostics.add_action(
+            "Suggest fixes…", self._open_jbeam_suggestions)
+
         controls = ttk.LabelFrame(parent, text="Build Settings", padding=8)
-        controls.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        controls.grid(row=2, column=0, sticky="ew", pady=(4, 0))
         controls.columnconfigure(1, weight=1)
 
         ttk.Label(controls, text="Config").grid(row=0, column=0, sticky="w")
@@ -590,19 +602,21 @@ class LayoutMixin:
         )
         self._wire_preview_output_popdown()
 
-        ttk.Label(controls, text="Auto delta X").grid(row=1, column=0, sticky="w", pady=(6, 0))
         delta_row = ttk.Frame(controls)
-        delta_row.grid(row=1, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=(6, 0))
-        delta_row.columnconfigure(0, weight=1)
-        ttk.Label(delta_row, textvariable=self.auto_delta_var).grid(row=0, column=0, sticky="w")
-        ttk.Checkbutton(
+        delta_row.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        delta_row.columnconfigure(1, weight=1)
+        self._build_steering_ref_controls(delta_row)
+        ttk.Label(delta_row, text="Auto delta X").grid(row=0, column=3, padx=(12, 6))
+        ttk.Label(delta_row, textvariable=self.auto_delta_var, width=10).grid(row=0, column=4, sticky="w")
+        self.manual_delta_check = ttk.Checkbutton(
             delta_row,
-            text="Manual magnitude",
+            text="Manual",
             variable=self.manual_delta_enabled,
             command=self._manual_delta_toggled,
-        ).grid(row=0, column=1, sticky="e", padx=(12, 0))
-        self.manual_delta_entry = ttk.Entry(delta_row, textvariable=self.manual_delta_var, width=12)
-        self.manual_delta_entry.grid(row=0, column=2, sticky="e", padx=(6, 0))
+        )
+        self.manual_delta_check.grid(row=0, column=5, sticky="e", padx=(12, 0))
+        self.manual_delta_entry = ttk.Entry(delta_row, textvariable=self.manual_delta_var, width=10)
+        self.manual_delta_entry.grid(row=0, column=6, sticky="e", padx=(6, 0))
         self.manual_delta_entry.bind("<FocusOut>", lambda _event: self._commit_delta_from_ui())
         self.manual_delta_entry.bind("<Return>", lambda _event: self._commit_delta_from_ui())
 
@@ -619,91 +633,68 @@ class LayoutMixin:
         )
         self.plate_choice_combo.grid(row=0, column=0, sticky="ew")
         self.plate_choice_combo.bind("<<ComboboxSelected>>", lambda _event: self._main_plate_choice_changed())
+        ttk.Label(plate_row, text="Default registration").grid(row=0, column=1, padx=(8, 4))
+        self.default_registration_var = tk.StringVar(value="")
+        self.default_registration_entry = ttk.Entry(plate_row, width=14, textvariable=self.default_registration_var,
+                                                    state="disabled")
+        self.default_registration_entry.grid(row=0, column=2)
+        self.default_registration_entry.bind("<Return>", lambda _event: self._commit_default_registration())
+        self.default_registration_entry.bind("<FocusOut>", lambda _event: self._commit_default_registration())
         ttk.Button(plate_row, text="Library...", command=self._open_plate_library).grid(
-            row=0, column=1, sticky="e", padx=(6, 0)
+            row=0, column=3, sticky="e", padx=(6, 0)
         )
 
-        # The mods folder moved to the top bar as a folder button: it now picks
-        # which vehicles are listed, not just where builds install to.
-        ttk.Label(controls, text="Blender exe").grid(row=3, column=0, sticky="w", pady=(6, 0))
-        ttk.Entry(controls, textvariable=self.blender_var).grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=(6, 0))
-        ttk.Button(controls, text="Browse", command=self._browse_blender).grid(row=3, column=2, sticky="e", padx=(6, 0), pady=(6, 0))
-
-        ttk.Label(controls, text="Derived").grid(row=4, column=0, sticky="w", pady=(6, 0))
-        ttk.Label(controls, textvariable=self.derived_output_var, wraplength=620).grid(
-            row=4,
-            column=1,
-            columnspan=2,
-            sticky="ew",
-            padx=(8, 0),
-            pady=(6, 0),
-        )
-
-        # Texture correction re-encodes every corrected atlas to BC7, which is
-        # the bulk of a build's time on a vehicle with a big interior.  The
-        # tier trades encode speed against how hard the encoder searches; the
-        # format is BC7 either way, so the game loads all of them the same.
-        ttk.Label(controls, text="Texture quality").grid(
-            row=5, column=0, sticky="w", pady=(6, 0)
-        )
-        self.texture_quality_combo = ttk.Combobox(
-            controls,
-            textvariable=self.texture_quality_var,
-            state="readonly",
-        )
-        self.texture_quality_combo.grid(
-            row=5, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=(6, 0)
-        )
-        self.texture_quality_combo.bind(
-            "<<ComboboxSelected>>",
-            lambda _event: self._texture_quality_changed(),
-        )
-        self._refresh_texture_quality_choices()
-
-        ttk.Checkbutton(
-            controls, text="Rear-window BeamXP sticker (experimental)",
+        experiments = ttk.Frame(controls)
+        experiments.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        experiments.columnconfigure(5, weight=1)
+        ttk.Label(experiments, text="Experimental:").grid(row=0, column=0, padx=(0, 6))
+        self.rear_window_sticker_check = ttk.Checkbutton(
+            experiments, text="Rear-window sticker",
             variable=self.rear_window_sticker_var,
             command=self._rear_window_sticker_changed,
-        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
-
-        # 2026-10-25: how far from an exact mirror image a node may sit and
-        # still count as existing support for a reflected mesh; 0 is exact.
-        structures = ttk.Frame(controls)
-        structures.grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        ttk.Label(structures, text="Symmetry tolerance (mm)").grid(row=0, column=0, sticky="w")
-        self.structure_tolerance_spin = ttk.Spinbox(
-            structures,
-            textvariable=self.structure_tolerance_var,
-            from_=0.0,
-            to=100.0,
-            increment=0.5,
-            width=6,
-            command=self._structure_tolerance_changed,
-            state="disabled",
         )
-        self.structure_tolerance_spin.grid(row=0, column=1, sticky="w", padx=(6, 12))
-        self.structure_tolerance_spin.bind("<Return>", lambda _event: self._structure_tolerance_changed())
-        self.structure_tolerance_spin.bind("<FocusOut>", lambda _event: self._structure_tolerance_changed())
+        self.rear_window_sticker_check.grid(row=0, column=1, sticky="w")
+
+        # 2026-11-10: Percent of the original bound JBeam structure span;
+        # support and shared-transform checks use the same scale; 0 is exact.
         self.fix_jbeam_structures_check = ttk.Checkbutton(
-            structures, text="Fix JBeam structures (experimental)",
+            experiments, text="JBeam structures",
             variable=self.fix_jbeam_structures_var,
             command=self._fix_jbeam_structures_changed,
             state="disabled",
         )
-        self.fix_jbeam_structures_check.grid(row=0, column=2, sticky="w")
-        self._build_exhaust_controls(controls)
+        self.fix_jbeam_structures_check.grid(row=0, column=2, sticky="w", padx=(12, 4))
+        ttk.Label(experiments, text="Tolerance %").grid(row=0, column=3, sticky="w")
+        self.structure_tolerance_spin = ttk.Spinbox(
+            experiments,
+            textvariable=self.structure_tolerance_var,
+            from_=0.0,
+            to=100.0,
+            increment=0.5,
+            width=4,
+            command=self._structure_tolerance_changed,
+            state="disabled",
+        )
+        self.structure_tolerance_spin.grid(row=0, column=4, sticky="w", padx=(4, 0))
+        self.structure_tolerance_spin.bind("<Return>", lambda _event: self._structure_tolerance_changed())
+        self.structure_tolerance_spin.bind("<FocusOut>", lambda _event: self._structure_tolerance_changed())
+        self._build_exhaust_controls(experiments)
 
         buttons = ttk.Frame(parent)
-        buttons.grid(row=2, column=0, sticky="ew", pady=(8, 0))
-        buttons.columnconfigure((0, 1), weight=1)
+        buttons.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        buttons.columnconfigure((0, 1, 2), weight=1, uniform="build_actions")
         self.install_button = ttk.Button(
             buttons, text="Build + Install", command=lambda: self._start_build(install=True), state="disabled"
         )
         self.install_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.test_button = ttk.Button(
+            buttons, text="Build+Install+Test", command=lambda: self._start_build(install=True, test=True), state="disabled"
+        )
+        self.test_button.grid(row=0, column=1, sticky="ew", padx=4)
         self.blender_button = ttk.Button(
             buttons, text="Blender Preview", command=self._start_blender_preview, state="disabled"
         )
-        self.blender_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        self.blender_button.grid(row=0, column=2, sticky="ew", padx=(4, 0))
         self.busy_progress = ttk.Progressbar(buttons, mode="indeterminate")
-        self.busy_progress.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.busy_progress.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
         self.busy_progress.grid_remove()

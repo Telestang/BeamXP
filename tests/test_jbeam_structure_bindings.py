@@ -116,11 +116,13 @@ def test_explicit_default_precompression_matches_absent_default():
     assert rewritten(plan, context, 'spring')['flexbodies'][1][1] == ['b']
 
 
-@pytest.mark.parametrize("problem", ["stiffness", "mass", "ambiguous", "actuator", "mesh_damage"])
+@pytest.mark.parametrize("problem", ["stiffness", "damage_threshold", "mass", "ambiguous", "actuator", "mesh_damage"])
 def test_rebinding_requires_unambiguous_matching_physical_support(problem):
     documents = spring_pair()
     if problem == "stiffness":
         documents["suspension"]["beams"][4][-1]["beamSpring"] = 200
+    elif problem == "damage_threshold":
+        documents["suspension"]["beams"][4][-1]["deformationTriggerRatio"] = 0.1
     elif problem == "mass":
         documents["suspension"]["nodes"][5]["nodeWeight"] = 2
     elif problem == "ambiguous":
@@ -256,6 +258,134 @@ def door_pair(offset=0.0):
 SWAPPED_DOORS = {"door_L_mesh": "door_R_mesh", "door_R_mesh": "door_L_mesh"}
 
 
+def test_swap_preserves_each_doors_own_damage_event_threshold():
+    documents = door_pair()
+    documents["door_L"]["beams"].insert(1, {"deformationTriggerRatio": 0.1})
+    modes = dict.fromkeys(SWAPPED_DOORS, core.MODE_MIRROR_STRUCTURAL)
+    plan, context = planned(documents, modes=modes, swap_sources=SWAPPED_DOORS)
+    assert {d["meshes"][0] for d in plan.decisions if d["status"] == "existing"} == SWAPPED_DOORS.keys()
+    for part in ("door_L", "door_R"):
+        assert rewritten(plan, context, part) == documents[part]
+
+
+def braced_door_pair():
+    documents = door_pair()
+    for side, sign in (("L", 1), ("R", -1)):
+        door = documents["door_" + side]
+        panel = "panel_" + side
+        door["slots"] = [["type", "default"], [panel, panel]]
+        documents[panel] = {"slotType": panel, "flexbodies": door.pop("flexbodies")}
+        tag = side.lower()
+        door["nodes"].extend([["tip" + tag, sign * .8, .1, .1], ["end" + tag, sign * 1.2, .2, .2]])
+        base = ["d1" + tag, "d2" + tag, "d3" + tag]
+        door["beams"].insert(1, {"beamSpring": 1000, "deformationTriggerRatio": 0.1 if sign > 0 else 0})
+        door["beams"].append([base[0], base[2]])
+        door["beams"].extend([[tip + tag, node] for tip in ("tip", "end") for node in base])
+    documents["door_L"]["beams"].append(["tipl", "endl"])
+    return documents
+
+
+@pytest.mark.parametrize("case", ["supported", "flexible", "flat_on_one_side", "damage_group", "preloaded", "owned", "different_spring",
+                                  "extra_collision", "duplicate_edge"])
+def test_swapped_panel_can_keep_extra_stock_braces_only_on_verified_external_support(case):
+    documents = braced_door_pair()
+    left = documents["door_L"]
+    if case == "flexible":
+        for side in ("L", "R"):
+            tag = side.lower()
+            documents["door_" + side]["beams"].remove(["tip" + tag, "d1" + tag])
+    elif case == "flat_on_one_side":
+        left["nodes"][-2][1] = 1.01
+        documents["door_R"]["nodes"][-2][1] = -1
+    elif case == "damage_group":
+        left["beams"][-1].append({"deformGroup": "latch"})
+    elif case == "preloaded":
+        left["beams"][-1].append({"beamPrecompression": .9})
+    elif case == "owned":
+        left["flexbodies"] = documents["panel_L"].pop("flexbodies")
+    elif case == "different_spring":
+        left["beams"][2].append({"beamSpring": 900})
+    elif case == "extra_collision":
+        left["triangles"].append(["tipl", "endl", "d2l", "door_L"])
+    elif case == "duplicate_edge":
+        left["beams"].append(["d1l", "d2l"])
+
+    modes = dict.fromkeys(SWAPPED_DOORS, core.MODE_MIRROR_STRUCTURAL)
+    plan, context = planned(documents, modes=modes, swap_sources=SWAPPED_DOORS, symmetry_tolerance=.03)
+    for mesh in SWAPPED_DOORS:
+        decision = next(d for d in plan.decisions if d["meshes"] == [mesh])
+        assert decision["status"] == ("existing" if case == "supported" else "visual-only")
+        if case == "supported":
+            assert decision["retainedBraceCount"] == 1
+    for part in ("door_L", "door_R"):
+        assert rewritten(plan, context, part) == documents[part]
+
+
+@pytest.mark.parametrize("case", ["supported", "weak_framework", "owned_endpoint", "owned_beam", "damage",
+                                  "damper", "preloaded", "duplicate", "inactive_spring"])
+def test_swap_keeps_different_spring_tuning_only_on_redundant_external_braces(case):
+    documents = braced_door_pair()
+    left, right = documents["door_L"], documents["door_R"]
+    right["beams"].append(["tipr", "endr", {"beamSpring": 900}])
+    if case == "weak_framework":
+        for door in (left, right):
+            door["beams"].pop(5)
+    elif case == "owned_endpoint":
+        documents["panel_R"]["nodes"] = [NODE_HEADER, {"group": "door_R", "nodeWeight": 2}, right["nodes"].pop()]
+    elif case == "owned_beam":
+        documents["panel_R"]["beams"] = [BEAM_HEADER, right["beams"].pop()]
+    elif case == "damage":
+        right["beams"][-1][-1]["deformGroup"] = "impact"
+    elif case == "damper":
+        right["beams"][-1][-1]["beamDamp"] = 22
+    elif case == "preloaded":
+        right["beams"][-1][-1]["beamPrecompression"] = .9
+    elif case == "duplicate":
+        for door, tag in ((left, "l"), (right, "r")):
+            door["beams"].append(["tip"+tag, "end"+tag, {"beamSpring": 800}])
+    elif case == "inactive_spring":
+        right["beams"][-1][-1]["beamSpring"] = 0
+    plan, context = planned(documents, modes=dict.fromkeys(SWAPPED_DOORS, core.MODE_MIRROR_STRUCTURAL),
+                            swap_sources=SWAPPED_DOORS)
+    for mesh in SWAPPED_DOORS:
+        decision = next(d for d in plan.decisions if d["meshes"] == [mesh])
+        assert decision["status"] == ("existing" if case == "supported" else "visual-only")
+        if case == "supported":
+            assert decision["retainedSpringCount"] == 1
+    for part in ("door_L", "door_R"):
+        assert rewritten(plan, context, part) == documents[part]
+
+
+@pytest.mark.parametrize("extra_group, expected", [("rear_door", "existing"), ("door_L", "visual-only")])
+def test_swap_counterparts_are_scoped_to_the_fitted_row(extra_group, expected):
+    documents = door_pair(offset=0.02)
+    documents["cab"]["nodes"] = [NODE_HEADER, ["other", 1.01, 0, 1, {"group": extra_group, "nodeWeight": 2}]]
+    plan, _ = planned(documents, modes=dict.fromkeys(SWAPPED_DOORS, core.MODE_MIRROR_STRUCTURAL),
+                      swap_sources=SWAPPED_DOORS, symmetry_tolerance=0.03)
+    decision = next(d for d in plan.decisions if d["meshes"] == ["door_L_mesh"])
+    assert decision["status"] == expected
+    if expected == "existing":
+        assert decision["mirrorDeviations"] == {"d3r": pytest.approx(0.02)}
+
+
+@pytest.mark.parametrize("different_spring", [False, True])
+def test_swap_verifies_connections_between_the_rows_bound_groups(different_spring):
+    documents = door_pair()
+    for side, x in (("L", 1), ("R", -1)):
+        door = documents["door_" + side]
+        group = "trim_" + side
+        door["flexbodies"][1][1].append(group)
+        door["nodes"].extend([{"group": group}, ["e" + side, x, 2, 0], ["f" + side, x, 3, 0]])
+        door["beams"].extend([["e" + side, "f" + side],
+                              ["e" + side, "d2" + side.lower(), {"beamSpring": 400 if different_spring and x < 0 else 500}]])
+    plan, _ = planned(documents, modes=dict.fromkeys(SWAPPED_DOORS, core.MODE_MIRROR_STRUCTURAL),
+                      swap_sources=SWAPPED_DOORS)
+    decision = next(d for d in plan.decisions if d["meshes"] == ["door_L_mesh"])
+    assert decision["status"] == ("visual-only" if different_spring else "existing")
+    if different_spring:
+        assert decision["equivalenceFailure"]["fields"] == ["beamSpring"]
+
+
 def test_swap_mesh_on_mirrored_handed_parts_is_existing_support():
     modes = dict.fromkeys(SWAPPED_DOORS, core.MODE_MIRROR_STRUCTURAL)
     plan, _ = planned(door_pair(), modes=modes, swap_sources=SWAPPED_DOORS)
@@ -269,10 +399,11 @@ def test_swap_mesh_on_mirrored_handed_parts_is_existing_support():
 
 def test_swap_mesh_off_mirror_needs_the_tolerance_and_reports_the_miss():
     modes = dict.fromkeys(SWAPPED_DOORS, core.MODE_MIRROR_STRUCTURAL)
-    plan, _ = planned(door_pair(offset=0.02), modes=modes, swap_sources=SWAPPED_DOORS)
+    plan, _ = planned(door_pair(offset=0.02), modes=modes, swap_sources=SWAPPED_DOORS, symmetry_tolerance=.01)
     decision = next(d for d in plan.decisions if d["meshes"] == ["door_L_mesh"])
     assert decision["status"] == "visual-only"
     assert decision["mirrorMiss"] == pytest.approx(0.02)
+    assert "10 mm tolerance" in decision["reason"]
 
     plan, _ = planned(door_pair(offset=0.02), modes=modes, swap_sources=SWAPPED_DOORS, symmetry_tolerance=0.03)
     decision = next(d for d in plan.decisions if d["meshes"] == ["door_L_mesh"])

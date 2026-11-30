@@ -1911,12 +1911,19 @@ def detect_opacity_mask_boxes(
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(work, 8)
     min_area = max(int(config.foreground_min_component_px), 1)
     owners = _component_chart_owners(labels, count, island_bits)
+    # 2026-11-22: Reject out-of-domain component bounds before proximity
+    # joining. Otherwise a curved scale on a narrow UV chart absorbs adjacent
+    # lettering (Percheron CB's SQ), then the box filter rejects them together.
+    uv_domain = build_uv_domain_index(uv_mask) if config.enable_box_feature_filter else None
     kept = [
         label
         for label in range(1, count)
         if int(stats[label, cv2.CC_STAT_AREA]) >= min_area
         and int(stats[label, cv2.CC_STAT_WIDTH]) > 0
         and int(stats[label, cv2.CC_STAT_HEIGHT]) > 0
+        and (not config.enable_box_feature_filter or box_uv_coverage(
+            uv_mask, tuple(int(v) for v in stats[label, :4]), image.shape, uv_domain,
+        ) >= config.min_box_uv_coverage)
     ]
     boxes = [
         (int(stats[label, cv2.CC_STAT_LEFT]),

@@ -46,6 +46,9 @@ def test_config_registrations_override_design_defaults_and_source_pc(monkeypatch
     assert sample["registration"] not in {"ORIGINAL", "ONE 123", ""}
     monkeypatch.setattr(generator, "effective_plate_selection", lambda *_: (None, None))
     assert preview_plates.plate_inputs(context, conversion, "A", {}, pc)["registration"] == "ORIGINAL"
+    conversion["defaultRegistration"] = "NEW 123"
+    assert preview_plates.plate_inputs(context, conversion, "A", {}, pc)["registration"] == "NEW 123"
+    assert preview_plates.plate_inputs(context, conversion, "B", {}, pc)["registration"] == "TWO 456"
     assert pc == {"licenseName": "ORIGINAL"}
     scene = SimpleNamespace(texture_sources=(), texture_payload={"appearance": {"plates": first}})
     before = source_signature(scene)
@@ -123,7 +126,7 @@ def test_library_edit_invalidates_scene_snapshot_even_when_set_id_is_unchanged()
     before = BuildAndPreviewMixin._mesh_scene_snapshot(app)
     app.mesh_scene_hash = before
     PlatesWorkflowMixin._plate_settings_applied(app)
-    assert app.mesh_scene_hash is None
+    assert app.mesh_scene_hash == before
     assert BuildAndPreviewMixin._mesh_scene_snapshot(app) != before
     assert app.conversion["plate"]["setId"] == "same"
     app._update_detail.assert_called_once()

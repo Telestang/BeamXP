@@ -5,12 +5,14 @@ import json
 from beamxp.core.sjson import decode
 
 
-def resolved_material_rows(array_text, variables):
+def resolved_material_rows(array_text, variables, *, indexed=False):
     from beamxp import hand_drive_core as core
 
-    rows = core.iter_resolved_rows(array_text, variables)
+    rows = list(core.indexed_resolved_rows(array_text, variables))
+    def output(materials):
+        return [(index, row, materials(row)) if indexed else (row, materials(row)) for index, row in rows]
     if "materialOverride" not in array_text:
-        return [(row, {}) for row in rows]
+        return output(lambda row: {})
     entries = decode(array_text)
     inherited, by_row = {}, {}
     header = None
@@ -36,9 +38,11 @@ def resolved_material_rows(array_text, variables):
         overrides = {pair[0]: pair[1] for pair in pairs
                      if isinstance(pair, list) and len(pair) == 2 and all(isinstance(value, str) for value in pair)
                      and not any(value.startswith("$") for value in pair)} if isinstance(pairs, list) else {}
-        for row in core.resolve_jbeam_row_alternatives(json.dumps(entry), variables):
+        # 2026-11-16: Match the same effective rows as placement, including
+        # section node transforms that distinguish repeated mesh instances.
+        for row in core.iter_resolved_rows(json.dumps([header, inherited, entry]), variables)[1:]:
             by_row[json.dumps(decode(row), sort_keys=True)] = overrides
-    return [(row, by_row.get(json.dumps(decode(row), sort_keys=True), {})) for row in rows]
+    return output(lambda row: by_row.get(json.dumps(decode(row), sort_keys=True), {}))
 
 
 def material_override_requests(payload):

@@ -3,22 +3,22 @@
 from __future__ import annotations
 
 import dataclasses
-import errno
 import json
-import os
 import shutil
 import time
 import zipfile
-from contextlib import contextmanager
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
 
+from beamxp.core.artifact_lock import preparation_lock
 from beamxp.core.work_cache import WorkCache
 from beamxp.core.xml_cache import xml_cache_digest
 from mesh_segmentation_transform.glyph_evidence_cache import _digest
 
-PREPARATION_VERSION = 1
+# 2026-11-18: Separate-mesh adoption changes geometry, prop placement and pixels.
+PREPARATION_VERSION = 10  # 2026-11-29: Qualify corrected pixels with their DAE material slots.
 
 
 class _PreparationCache(WorkCache):
@@ -34,49 +34,10 @@ def preparation_cache():
     return _PreparationCache(USER_DATA_DIR / "cache" / "prepared_corrections", max_bytes=8 * 1024**3)
 
 
-@contextmanager
-def preparation_lock(directory, key, check=lambda: None, *, blocking=True):
-    """2026-11-07: Process death releases the lock; incomplete work is never adopted."""
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    with (directory / f"{key}.lock").open("a+b") as stream:
-        if stream.tell() == 0:
-            stream.write(b"0")
-            stream.flush()
-        acquired = False
-        try:
-            while not acquired:
-                check()
-                stream.seek(0)
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-
-                        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
-
-                        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    acquired = True
-                except OSError as exc:
-                    if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                        raise
-                    if not blocking:
-                        yield False
-                        return
-                    time.sleep(.05)
-            yield True
-        finally:
-            if acquired:
-                stream.seek(0)
-                if os.name == "nt":
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-
-
 def preparation_key(archive, loaded, parts, config, mser_config, relief_config,
-                    texture_member_scope, force_mirrored_part_keys, texture_parts, uv_flipped_materials):
+                    texture_member_scope, force_mirrored_part_keys, texture_parts, uv_flipped_materials,
+                    *, geometry_scope=False):
+    from beamxp.core.racing_texture_sources import racing_checksums, stock_name
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
     from mesh_segmentation_transform.correction_work_cache import WORK_VERSION
     from mesh_segmentation_transform.glyph_evidence_cache import CACHE_VERSION
@@ -84,8 +45,10 @@ def preparation_key(archive, loaded, parts, config, mser_config, relief_config,
     archives = []
     for path in archive.archive_paths or (archive.path,):
         with zipfile.ZipFile(path) as source:
-            archives.append((str(Path(path).resolve()),
-                             [(entry.filename, entry.CRC, entry.file_size) for entry in source.infolist()]))
+            entries = source.infolist()
+            racing = racing_checksums(path, source=source) if any(stock_name(e.filename) for e in entries) else {}
+            archives.append((str(Path(path).resolve()), racing,
+                             [(entry.filename, entry.CRC, entry.file_size) for entry in entries]))
     # 2026-11-07: Encoding and presentation happen after preparation. Everything
     # that affects geometry or corrected pixels, including column surroundings,
     # remains an input. Resolved materials cover in-memory binding changes too.
@@ -98,12 +61,22 @@ def preparation_key(archive, loaded, parts, config, mser_config, relief_config,
     if texture_member_scope is not None:
         wanted = {member.lower() for member in texture_member_scope}
         members = {member for member in members if member.lower() in wanted}
-    return _digest((PREPARATION_VERSION, WORK_VERSION, CACHE_VERSION, archives,
+    prefix = (PREPARATION_VERSION, WORK_VERSION, CACHE_VERSION, archives,
                     xml_cache_digest(loaded.tree.getroot()), loaded.unit_scale,
                     archive.materials, archive.material_switch_targets, archive.material_switch_states,
-                    archive.runtime_material_aliases, parts, texture_parts, sorted(members),
-                    sorted(force_mirrored_part_keys or ()), uv_flipped_materials or {},
-                    settings, mser_config, relief_config, rhd.DEFAULT_GLYPH_LAB_CONFIG))
+                    archive.runtime_material_aliases)
+    domains = (texture_parts, sorted(members), sorted(force_mirrored_part_keys or ()), uv_flipped_materials or {})
+    detectors = (mser_config, relief_config, rhd.DEFAULT_GLYPH_LAB_CONFIG)
+    key = _digest((*prefix, parts, *domains, settings, *detectors))
+    if not geometry_scope:
+        return key
+    # 2026-11-24: Unchecked atlas neighbours contribute geometry. The ordered
+    # pixel inputs and the source geometry for every possible neighbour stay exact.
+    scope_settings = dict(settings)
+    # 2026-11-24: mesh_adoption.propose consults the prop exception only for
+    # forced children. Toggling an unmarked prop elsewhere cannot alter pixels.
+    scope_settings['adoptable_prop_meshes'] = sorted(set(config.adoptable_prop_meshes) & set(force_mirrored_part_keys or ()))
+    return key, _digest((*prefix, ('geometry scope v1', loaded.parts), *domains, scope_settings, *detectors))
 
 
 def _rebase(value, replacements):
@@ -128,10 +101,11 @@ def _pixel_identity(member, parts, layers):
 
 
 def _result_identity(result):
+    from mesh_segmentation_transform.mirror_texture_for_rhd import pixel_layer_bindings
+
     report = result.report
     parts = {str(row["key"]) for row in report.get("selected_parts", ())}
-    return result.texture_member, tuple(sorted(parts)), tuple(sorted(tuple(layer)
-            for layer in report.get("material_layer_scope", ())))
+    return result.texture_member, tuple(sorted(parts)), pixel_layer_bindings(report)
 
 
 def _geometry_images(result):
@@ -143,37 +117,99 @@ def _geometry_images(result):
 def _pixel_cache(cache, key):
     # 2026-11-07: The containing preparation owns eviction. Individual maps
     # cannot disappear underneath its live reader or completed manifest.
-    return WorkCache(cache.directory / key, max_bytes=2**63 - 1)
+    from mesh_segmentation_transform.prepared_pixels import PreparedPixelCache
+
+    return PreparedPixelCache(cache.directory / key, max_bytes=2**63 - 1)
 
 
-def _store_pixels(cache, rgba):
-    key = _digest(rgba)
-    if not cache.store(key, rgba):
+def _store_pixels(cache, rgba, *, descriptions=None):
+    from mesh_segmentation_transform.prepared_pixels import describe
+
+    if descriptions is None:
+        key = _digest(rgba)
+    else:
+        key, description = describe(rgba)
+    if (descriptions is None or key not in descriptions) and not cache.store(key, rgba):
         raise OSError("Could not save prepared texture pixels")
+    if descriptions is not None:
+        descriptions[key] = description
     return key
 
 
-def _load_pixels(cache, key):
+def _load_pixels(cache, key, *, descriptions=None):
+    from mesh_segmentation_transform.prepared_pixels import describe
+
     rgba = cache.load(key)
-    if rgba is None or _digest(rgba) != key:
+    if rgba is None:
         raise ValueError("Missing or damaged prepared texture pixels")
+    if descriptions is None:
+        actual = _digest(rgba)
+    else:
+        actual, description = describe(rgba)
+    if actual != key:
+        raise ValueError("Missing or damaged prepared texture pixels")
+    if descriptions is not None:
+        descriptions[key] = description
     return rgba
 
 
-def _restore_pixels(prepared, pixels):
+def _restore_pixels(prepared, pixels, finished=(), *, references=False):
     # 2026-11-07: Migrate earlier inline records without repeating geometry or
     # detection. Subsequent loads hold only one map in memory at a time.
     changed = False
     validated = set()
+    descriptions = {} if references else None
     for index, (member, scope, layers, value) in enumerate(prepared["pixels"]):
         if isinstance(value, np.ndarray):
-            value = _store_pixels(pixels, value)
+            rgba = value
+            value = _store_pixels(pixels, value, descriptions=descriptions)
             prepared["pixels"][index] = member, scope, layers, value
             changed = True
-        elif value not in validated:
-            _load_pixels(pixels, value)
+        elif value not in validated and _pixel_identity(member, scope, layers) not in finished:
+            rgba = _load_pixels(pixels, value, descriptions=descriptions)
+        else:
+            continue
         validated.add(value)
+        # 2026-11-12: Older array records remain valid; migrate their
+        # container once so both readers can consume the same bytes.
+        if references and not pixels.preview_readable(value) and not pixels.store(value, rgba):
+            raise OSError("Could not retain prepared preview pixels")
+    if references:
+        changed |= prepared.get("pixel_descriptions") != descriptions
+        prepared["pixel_descriptions"] = descriptions
     return changed
+
+
+def _texture_stem(texture):
+    from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+
+    stem = texture.report.get("output_stem") or rhd._texture_stem(texture.texture_member)
+    if texture.report.get("part_group", 0) > 1:
+        stem += f"_{texture.report['part_group']}"
+    return stem
+
+
+def _restore_finished(prepared, pixels, output, config, check):
+    from mesh_segmentation_transform.correction_work_cache import (
+        encoded_reference,
+        restore_encoded_dds,
+    )
+
+    records = {_pixel_identity(member, parts, layers): key
+               for member, parts, layers, key in prepared["pixels"]}
+    finished = {}
+    for texture in prepared["result"].textures:
+        check()
+        identity = _result_identity(texture)
+        key = records.get(identity)
+        if not isinstance(key, str):
+            continue
+        reference = encoded_reference(pixels.directory.name, key, identity, config)
+        path = Path(output) / f"{_texture_stem(texture)}_rhd.dds"
+        info = restore_encoded_dds(path, reference)
+        if info is not None:
+            finished[identity] = path, info
+    return finished
 
 
 def _prune_preparations(cache, keep):
@@ -211,8 +247,10 @@ def _prune_preparations(cache, keep):
             continue
 
 
-def _materialize(prepared, archive, loaded, output, config, pixel_sink, log, check, pixels, prepare_only):
+def _materialize(prepared, archive, loaded, output, config, pixel_sink, log, check, pixels, prepare_only,
+                 finished, *, fresh=False, pixel_reference_sink=None):
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
+    from mesh_segmentation_transform.correction_work_cache import encoded_reference
 
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -232,35 +270,49 @@ def _materialize(prepared, archive, loaded, output, config, pixel_sink, log, che
         # have its exact part/material record; never substitute a sibling map.
         if record is not None and not prepare_only:
             parts, layers, key = record
-            rgba = _load_pixels(pixels, key)
-            if pixel_sink is not None:
+            identity = _result_identity(texture)
+            restored = finished.get(identity)
+            if restored is not None:
+                texture.dds_path, info = restored
+                texture.png_path = preview = None
+                log(f"  reused {texture.dds_path.name}")
+            elif pixel_reference_sink is not None:
+                from beamxp.core.texture_cache import PixelReference
+
+                description = prepared["pixel_descriptions"][key]
+                pixel_reference_sink(texture.texture_member, parts, layers,
+                                     PixelReference(description["key"], pixels.path(key)), description)
+            elif pixel_sink is not None:
+                rgba = _load_pixels(pixels, key)
                 pixel_sink(texture.texture_member, parts, layers, rgba)
             else:
+                rgba = _load_pixels(pixels, key)
                 with rhd.open_cached_texture_image(source, enabled=config.enable_decoded_texture_cache) as image:
                     before = np.asarray(image.convert("RGBA"), dtype=np.uint8)
-                stem = rhd._texture_stem(texture.texture_member)
-                if report.get("part_group", 0) > 1:
-                    stem += f"_{report['part_group']}"
                 texture.png_path, texture.dds_path, preview, info = rhd.write_corrected_texture(
-                    source, rgba, np.any(rgba != before, axis=2), output, stem,
-                    report["layer_kind"], config, log)
+                    source, rgba, np.any(rgba != before, axis=2), output, _texture_stem(texture),
+                    report["layer_kind"], config, log,
+                    encoded_reference=encoded_reference(pixels.directory.name, key, identity, config))
+            if pixel_sink is None:
                 report["encoding"] = info
                 report["outputs"] = {"png": str(texture.png_path) if texture.png_path else None,
                                      "dds": str(texture.dds_path) if texture.dds_path else None,
                                      "preview": str(preview) if preview else None}
-        stem = rhd._texture_stem(texture.texture_member)
-        if report.get("part_group", 0) > 1:
-            stem += f"_{report['part_group']}"
+        stem = _texture_stem(texture)
         (output / f"{stem}_rhd.plan.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     # 2026-11-07: These are finished surgery meshes, not a second export/sweep.
     # Rebase only scratch paths; original image references remain available to
     # Blender while the build's material manifest selects the corrected DDS.
-    for name, contents in prepared["geometry"]:
+    # 2026-11-12: A cold preparation just wrote these exact files in this
+    # output/workspace. Replays must restore them; fresh work already has them.
+    for name, contents in (() if fresh else prepared["geometry"]):
         check()
         (output / name).write_text(_rebase(contents, replacements), encoding="utf-8")
-    for member in prepared["extracted"]:
+    for member in (() if fresh else prepared["extracted"]):
         rhd.extract_archive_member(archive, member)
-    if "assets" in prepared:
+    if fresh:
+        pass
+    elif "assets" in prepared:
         for relative, contents in prepared["assets"]:
             target = output / relative
             target.resolve().relative_to(output.resolve())
@@ -289,11 +341,13 @@ def export_prepared_parts(archive, loaded, parts, output_directory, config, mser
                           bake=False, relief_mser_config=None, log=print, progress=None,
                           texture_member_scope=None, force_mirrored_part_keys=None,
                           texture_part_scope=None, uv_flipped_materials=None, pixel_sink=None,
-                          prepare_only=False, check=lambda: None):
+                          prepare_only=False, check=lambda: None, pixel_reference_sink=None):
     """2026-11-07: Prepare once; preview consumes pixels and Build encodes the same result."""
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
     from mesh_segmentation_transform.correction_work_cache import record_types
 
+    if pixel_reference_sink is not None and pixel_sink is None:
+        raise ValueError("A prepared reference sink requires a fallback pixel sink")
     mser_config = mser_config or rhd.DEFAULT_CONFIG
     relief_mser_config = relief_mser_config or rhd.DEFAULT_RELIEF_DETECTION_CONFIG
     kwargs = {"bake": bake, "relief_mser_config": relief_mser_config, "log": log, "progress": progress,
@@ -310,35 +364,94 @@ def export_prepared_parts(archive, loaded, parts, output_directory, config, mser
     # Preserve both ordered scopes in the work and its preparation identity.
     parts = list(parts)
     texture_parts = list(texture_part_scope if texture_part_scope is not None else parts)
-    key = preparation_key(archive, loaded, parts, config, mser_config, relief_mser_config,
-                          texture_member_scope, force_mirrored_part_keys, texture_parts, uv_flipped_materials)
+    source_parts = {id(part) for part in getattr(loaded, 'parts', ())}
+    scoped = texture_part_scope is not None and all(id(part) in source_parts for part in parts)
+
+    def revision(selected, *, geometry_scope=False):
+        return preparation_key(archive, loaded, selected, config, mser_config, relief_mser_config,
+                               texture_member_scope, force_mirrored_part_keys, texture_parts, uv_flipped_materials,
+                               geometry_scope=geometry_scope)
+
+    keys = revision(parts, geometry_scope=scoped)
+    key, scope = keys if scoped else (keys, None)
     cache = preparation_cache()
     pixel_store = _pixel_cache(cache, key)
     check()
-    with preparation_lock(cache.directory, key, check):
+    with ExitStack() as locks:
+        if scoped:
+            siblings = WorkCache(cache.directory / 'geometry_scopes', max_bytes=8 * 1024**2)
+            locks.enter_context(preparation_lock(siblings.directory, scope, check))
+        locks.enter_context(preparation_lock(cache.directory, key, check))
         prepared = cache.load(key, record_types())
+        derived = False
+        if prepared is None and scoped:
+            from mesh_segmentation_transform.prepared_geometry_edits import (
+                adapt_geometry,
+            )
+
+            previous = siblings.load(scope)
+            if (isinstance(previous, str) and len(previous) == 64 and previous != key
+                    and all(c in '0123456789abcdef' for c in previous)
+                    and locks.enter_context(preparation_lock(cache.directory, previous, check, blocking=False))):
+                prior = cache.load(previous, record_types())
+                if prior is not None:
+                    try:
+                        valid_scope = prior.get('geometry_scope') == scope
+                        if 'geometry_scope' not in prior:
+                            # 2026-11-24: Existing preparations retain their exact
+                            # keys. Verify an older record with its own ordered parts.
+                            by_key = {part.key: part for part in loaded.parts}
+                            old_parts = [by_key[row['key']] for row in prior['result'].report['selected_parts']]
+                            valid_scope = previous == revision(old_parts)
+                        if valid_scope:
+                            prepared = adapt_geometry(prior, archive, loaded, parts, texture_parts, config,
+                                                      force_mirrored_part_keys, check, log)
+                    except (OSError, KeyError, ValueError, EOFError, zipfile.BadZipFile):
+                        # 2026-11-24: An evicted or incomplete neighbour is a miss.
+                        prepared = None
+                    if prepared is not None:
+                        if revision(parts) != key:
+                            raise RuntimeError("Texture sources changed during preparation")
+                        derived = True
+                        pixel_store = _pixel_cache(cache, previous)
+        finished = {}
         if prepared is not None:
             try:
-                if _restore_pixels(prepared, pixel_store):
+                # 2026-11-09: Stage verified finished bytes before pixel validation.
+                # Eviction after this point cannot remove the build's own copy.
+                # Preview/inspection still validate and consume their pixel maps.
+                if not prepare_only and pixel_sink is None and not config.write_preview_png:
+                    finished = _restore_finished(prepared, pixel_store, output_directory, config, check)
+                if _restore_pixels(prepared, pixel_store, finished, references=pixel_reference_sink is not None) and not derived:
                     cache.store(key, prepared)
             except (OSError, ValueError):
                 prepared = None
+                derived = False
+                pixel_store = _pixel_cache(cache, key)
+                finished = {}
         reused = prepared is not None
         if prepared is None:
             pixels = []
+            descriptions = {} if pixel_reference_sink is not None else None
 
             def capture(member, scope, layers, rgba):
                 check()
-                pixels.append((member, tuple(scope), tuple(layers), _store_pixels(pixel_store, rgba)))
+                pixels.append((member, tuple(scope), tuple(layers),
+                               _store_pixels(pixel_store, rgba, descriptions=descriptions)))
 
             result = rhd.export_parts_preview(archive, loaded, parts, Path(output_directory), config, mser_config,
                 **{**kwargs, "texture_part_scope": texture_parts}, pixel_sink=capture)
             check()
+            persistence_started = time.perf_counter()
             prepared = {"result": result, "pixels": pixels, "output": str(output_directory),
                         "workspace": str(archive.workspace),
                         "geometry": [(path.name, path.read_text(encoding="utf-8")) for path in result.dae_paths],
                         "extracted": [member for member in archive.members
                                       if (archive.workspace / member).is_file()]}
+            if scoped:
+                prepared['geometry_scope'] = scope
+            if descriptions is not None:
+                prepared["pixel_descriptions"] = descriptions
             local_images = {Path(wiring["output_texture"]) for wiring in _geometry_images(result)}
             prepared["assets"] = [(str(path.resolve().relative_to(Path(output_directory).resolve())),
                                     np.frombuffer(path.read_bytes(), dtype=np.uint8))
@@ -353,21 +466,28 @@ def export_prepared_parts(archive, loaded, parts, output_directory, config, mser
                 # report and consume only layers that actually completed.
                 prepared["pixels"] = [record for record in pixels
                                       if _pixel_identity(*record[:3]) in used]
-            if preparation_key(archive, loaded, parts, config, mser_config, relief_mser_config,
-                               texture_member_scope, force_mirrored_part_keys, texture_parts,
-                               uv_flipped_materials) != key:
+            if revision(parts) != key:
                 raise RuntimeError("Texture sources changed during preparation")
             if not result.texture_failures and not result.failed_parts and not any(t.companions for t in result.textures):
                 cache.store(key, prepared)
+            log(f"  saved correction preparation in {time.perf_counter() - persistence_started:.2f}s")
         else:
             log("Reusing prepared texture geometry and corrected pixels")
             if progress:
                 progress({"phase": "prepared_correction", "message": "Reusing prepared texture correction"})
         check()
+        materialize_started = time.perf_counter()
         result = _materialize(prepared, archive, loaded, output_directory, config,
-                              pixel_sink, log, check, pixel_store, prepare_only)
-    _prune_preparations(cache, key)
+                              pixel_sink, log, check, pixel_store, prepare_only, finished, fresh=not reused,
+                              pixel_reference_sink=pixel_reference_sink)
+        if scoped and not derived and not result.failed_parts and not result.texture_failures and cache.path(key).is_file():
+            siblings.store(scope, key)
+        log(f"  materialized correction outputs in {time.perf_counter() - materialize_started:.2f}s")
+    _prune_preparations(cache, pixel_store.directory.name)
     result.report["preparation"] = {"key": key, "reused": reused, "seconds": result.seconds}
+    if derived:
+        result.report["preparation"]["geometry_edit"] = True
+        result.report["preparation"]["pixel_source_key"] = pixel_store.directory.name
     result.seconds = time.perf_counter() - started
     result.report["seconds"] = result.seconds
     result.report_path.write_text(json.dumps(rhd._json_safe(result.report), indent=2) + "\n", encoding="utf-8")

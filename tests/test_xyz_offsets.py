@@ -6,10 +6,62 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from test_preview_payload import context, conversion_with
-from test_transform_hotkeys import AT, ROW_ID, Harness
+from test_transform_hotkeys import AT, ROW_ID, Harness, RealTargetsHarness
 
 from beamxp import hand_drive_core as core
 from beamxp.hand_drive_ui.shared import offset_display
+from beamxp.hand_drive_ui.windowing import WindowingMixin
+
+
+def test_typing_into_new_offset_cell_reaches_the_editor_immediately():
+    import tkinter as tk
+    from tkinter import ttk
+
+    class Editor(RealTargetsHarness, WindowingMixin):
+        pass
+
+    mesh = "vivace_pedal_brake"
+    app = Editor([mesh])
+    app.part_settings[mesh] = {"mode": core.MODE_TRANSLATE, "translateOffset": .8}
+    app._tree_combo_editor = app._tree_combo_focus_after_id = None
+    root = tk.Tk()
+    try:
+        root.attributes("-alpha", 0)
+        app.part_filter_entry = ttk.Entry(root)
+        app.part_filter_entry.pack()
+        app.focus_get = root.focus_get
+        root.bind_all("<Button-1>", app._clear_part_filter_focus_on_click, add="+")
+        tree = app.part_tree = ttk.Treeview(root, columns=("offset",), show="headings")
+        tree.pack()
+        row = mesh + "@@2"
+        tree.insert("", "end", iid=row, values=("0.800000",))
+        tree.bind("<Button-1>", app._part_click)
+        tree.bind("<Double-1>", app._part_double_click)
+        root.update()
+        app.part_filter_entry.focus_force()
+        root.update()
+        x, y, width, height = tree.bbox(row, "offset")
+        click = {"x": x + width // 2, "y": y + height // 2}
+        for times, keys, draft, finish in (((100,), ("period", "7", "4"), ".74", "Return"),
+                                           ((1000, 1100), ("9",), "9", "Escape")):
+            app.part_filter_entry.focus_set()
+            root.update()
+            for when in times:
+                tree.event_generate("<ButtonPress-1>", **click, time=when)
+                tree.event_generate("<ButtonRelease-1>", **click, time=when + 10)
+            if len(times) == 2:
+                # 2026-11-26: The app-wide filter click handler used to give
+                # focus back to the tree after the double-click opened the cell.
+                root.update()
+            for key in keys:
+                root.event_generate(f"<KeyPress-{key}>")
+            assert app._tree_combo_editor.get() == draft
+            root.event_generate(f"<KeyPress-{finish}>")
+            root.update()
+            assert app._tree_combo_editor is None
+            assert app.part_settings[mesh]["translateOffset"] == .74
+    finally:
+        root.destroy()
 
 
 @pytest.mark.parametrize('mode', [core.MODE_TRANSLATE, core.MODE_MIRROR])

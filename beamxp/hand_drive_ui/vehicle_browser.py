@@ -230,7 +230,7 @@ class VehicleBrowserMixin:
 
     def _update_model_combo_state(self) -> None:
         count = len(self.vehicle_combo.cget("values"))
-        if self.model_load_busy or count < 1:
+        if count < 1:
             self.vehicle_combo.configure(state="disabled")
         else:
             self.vehicle_combo.configure(state="readonly")

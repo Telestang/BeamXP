@@ -13,6 +13,7 @@ import numpy as np
 
 from beamxp import mesh_preview, prop_origin_repair
 from beamxp.core import sjson
+from beamxp.optional_fitments import unresolved_placement as _unresolved_placement
 
 from .recommendation_geometry import NS, _appearance_faces
 from .triggers_workflow import TriggersWorkflowMixin
@@ -123,25 +124,6 @@ def _source_nodes_and_groups(core, context, selected, cache):
     return nodes, groups
 
 
-def _unresolved_placement(core, row, options, variables):
-    values = sjson.decode(row)
-    fields = values[-1] if values and isinstance(values[-1], dict) else {}
-    spatial = {"pos", "rot", "scale", "baseRotation", "baseRotationGlobal", "baseTranslation",
-               "baseTranslationGlobal", "baseTranslationGlobalElastic", "baseTranslationGlobalRigid",
-               "rotation", "translation", "translationOffset", "offset", "multiplier", "min", "max"}
-    transforms = {}
-    for inherited in [*(sjson.decode(core.resolve_jbeam_row_strings(text, variables)) for text in options), fields]:
-        for key, value in inherited.items():
-            if core.node_transform_kind(key) is None:
-                continue
-            if isinstance(value, dict):
-                transforms.setdefault(key, {}).update(value)
-            else:
-                transforms.pop(key, None)
-    return (any("$" in json.dumps(value) for key, value in fields.items() if key in spatial)
-            or "$" in json.dumps(transforms))
-
-
 def _file_stamp(path):
     try:
         stat = path.stat()
@@ -158,7 +140,9 @@ def _raw_dae(core, context, obj, source_stamp):
         cache = context._recommendation_fitment_raw = {}
     if key in cache:
         return cache[key]
-    root = core.parse_dae(source, obj.dae_path).getroot()
+    reader = getattr(context, "_recommendation_dae_reader", None)
+    root = (reader(source, obj.dae_path, source_stamp) if reader is not None
+            else core.parse_dae(source, obj.dae_path)).getroot()
     # 2026-11-05: Bounds need source vertices only. Keep source sections lazy;
     # optional fitments must not decode UVs/triangles for the whole vehicle.
     geometries = {geometry.get("id"): {"element": geometry}
@@ -408,6 +392,10 @@ def _private_context(core, context, witness):
     # per-selection authored caches remain discarded above.
     private._authored_mirror_row_index = (private.part_body_index, len(private.part_body_index),
                                          core.authored_mirror_rows(context))
+    # 2026-11-11: The private source table is an unchanged dictionary copy.
+    # Retain its source for lazy component-index reuse. Rebuilding every
+    # declaration for each fitment repeats vehicle-wide work.
+    private._component_mesh_source = context
     assembly_key = id(context.part_body_index), len(context.part_body_index)
     assembly_inputs = getattr(context, "_optional_recommendation_assembly_inputs", None)
     if assembly_inputs is None or assembly_inputs[0] != assembly_key:

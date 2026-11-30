@@ -7,11 +7,14 @@ from unittest.mock import patch
 
 import numpy as np
 
+from mesh_segmentation_transform import hull_symmetry
 from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (
     IslandCandidate,
     SourceFaceRef,
+    _candidate_transform_metres,
     _candidate_union_boundary,
     _classify_region,
+    _closed_vertex_symmetry,
     _find_eager_child_adoptions,
     _IslandGeometry,
     _resolve_late_host_adoptions,
@@ -173,6 +176,198 @@ def _open_square_topology():
         SourceFaceRef(0, "test", 0, 1),
     ]
     return build_topology(vertices, triangles, source_faces)
+
+
+def _housing_sweep(*, warp=0., asymmetric=False, reverse=False, yaw=0.):
+    vertices = np.array([[x, y, z] for y in (-.025, .025) for z in (-.08, .08) for x in (-.1, 0., .1)])
+    vertices[10, 1] += warp
+    if asymmetric:
+        vertices[:6, ::2] *= .65
+        vertices[0, 0] += .012
+        yaw += 12
+    if yaw:
+        angle = math.radians(yaw)
+        vertices[:, :2] = vertices[:, :2] @ [[math.cos(angle), math.sin(angle)],
+                                               [-math.sin(angle), math.cos(angle)]]
+    vertices[:, 0] += .6
+    triangles = []
+    for i in (0, 1):
+        back = [(i, i+1, i+4), (i, i+4, i+3)]
+        triangles.extend(back)
+        triangles.extend(tuple(j+6 for j in reversed(t)) for t in back)
+    perimeter = [0, 1, 2, 5, 4, 3]
+    for a, b in zip(perimeter, perimeter[1:] + perimeter[:1]):
+        triangles.extend([(b, a, a+6), (b, a+6, b+6)])
+    indices = np.asarray(triangles)
+    topology = build_topology(vertices, indices[:, ::-1] if reverse else indices,
+                              [SourceFaceRef(0, "housing", 0, i) for i in range(len(triangles))])
+    with patch("mesh_segmentation_transform.beamxp_transform_sym_mesh_POC.topology_for_part", return_value=topology):
+        return analyse_symmetry_sweep(None, SimpleNamespace(key="housing"), 90., 15., 2, 2,
+                                      10., .35, .001, .0005, .005)
+
+
+def test_closed_vertex_symmetry_does_not_depend_on_diagonals_or_crease_segmentation():
+    # 2026-11-29: The centre vertex rises on both halves, but the diagonals
+    # across the raised panels disagree. Their vertex sets still match.
+    with patch("mesh_segmentation_transform.beamxp_transform_sym_mesh_POC._segment_active_faces",
+               side_effect=AssertionError("whole housing should not be segmented")):
+        result = _housing_sweep(warp=.018)
+    housing, = result.candidates
+    assert housing.qualification == "closed_vertices"
+    assert housing.faces == result.island_faces[0]
+    assert np.allclose(_candidate_transform_metres(housing)[:3], np.column_stack((np.eye(3), [-1.2, 0., 0.])))
+    assert not result.remaining_faces
+
+
+def test_closed_housing_rotated_about_z_stays_whole_and_upright():
+    for yaw in (-35., 17.345, 65., 90.):
+        result = _housing_sweep(warp=.018, yaw=yaw)
+        housing, = result.candidates
+        assert housing.qualification == "closed_vertices"
+        assert not result.remaining_faces
+        matrix = _candidate_transform_metres(housing)
+        angle = math.radians(-2 * yaw)
+        expected = [[math.cos(angle), -math.sin(angle), 0], [math.sin(angle), math.cos(angle), 0], [0, 0, 1]]
+        np.testing.assert_allclose(matrix[:3, :3], expected, atol=1e-10)
+        vertices = result.topology.vertices
+        moved = vertices @ matrix[:3, :3].T + matrix[:3, 3]
+        mirrored = vertices * [-1., 1., 1.]
+        assert np.linalg.norm(moved[:, None] - mirrored, axis=2).min(axis=1).max() < 1e-10
+
+
+def test_symmetric_square_prefers_the_projected_line_closest_to_vehicle_y():
+    yaw = math.radians(32)
+    square = np.array([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]])
+    xy = square @ [[math.cos(yaw), math.sin(yaw)], [-math.sin(yaw), math.cos(yaw)]]
+    vertices = np.array([[x+3, y-2, z] for z in (0., .1) for x, y in xy])
+    measurement = _closed_vertex_symmetry(vertices[::-1], .0005)
+    normal_angle = math.atan2(measurement.plane_normal[1], measurement.plane_normal[0])
+    assert math.isclose(math.degrees(normal_angle), -13., abs_tol=1e-8)
+    vertices[0, 2] += .01
+    vertices[1, 2] += .03
+    assert _closed_vertex_symmetry(vertices, .0005) is None
+
+
+def test_equiangular_hull_matches_the_whole_reversed_sequence_of_edge_lengths():
+    turn = math.tau / 64
+    angles = np.arange(64) * turn
+    directions = np.column_stack((np.cos(angles), np.sin(angles)))
+    lengths = np.full(64, .1)
+    # 2026-11-29: These three length changes sum to zero as vectors, so the
+    # polygon stays closed with all 64 interior angles exactly equal by construction.
+    triplet = .0015 * np.array([1., -2 * math.cos(turn), 1.])
+    lengths[12:15] += triplet
+    hull = np.cumsum(directions * lengths[:, None], axis=0)
+    normal, = hull_symmetry.vertical_hull_normals(hull, .0005)
+    np.testing.assert_allclose(normal, [*directions[13], 0.], atol=1e-12)
+
+    lengths[26:29] -= triplet
+    hull = np.cumsum(directions * lengths[:, None], axis=0)
+    assert not hull_symmetry.vertical_hull_normals(hull, .0005)
+
+
+def test_hull_length_comparison_allows_tolerance_at_both_endpoints():
+    hull = np.array([[-1., -.5], [1., -.4996], [1., .4996], [-1., .5]])
+    # 2026-11-29: Both right endpoints are within 0.5 mm of their reflected
+    # partners, though the right edge is 0.8 mm shorter than the left.
+    assert hull_symmetry.vertical_hull_normals(hull, .0005) == [(1., 0., 0.), (0., 1., 0.)]
+
+
+def test_one_extra_hull_vertex_within_tolerance_does_not_hide_a_rotated_plane():
+    points = np.array([[x, y, z] for z in (0., .055) for y in (-.032, .025)
+                       for x in (-.06, -.03, 0., .03, .06)])
+    points[3, 1] -= .0001
+    points = np.vstack((points, [[0., .011, .073]]))
+    angle = .43
+    points[:, :2] = points[:, :2] @ [[math.cos(angle), math.sin(angle)], [-math.sin(angle), math.cos(angle)]]
+    fit = _closed_vertex_symmetry(points, .0005)
+    assert fit is not None and fit.max_error <= .0005
+    np.testing.assert_allclose(fit.plane_normal, [math.cos(angle), math.sin(angle), 0.], atol=1e-8)
+
+
+def test_round_outline_uses_the_original_heights_to_find_the_valid_plane():
+    angles = np.arange(128) * math.tau / 128
+    ring = .3 * np.column_stack((np.cos(angles), np.sin(angles)))
+    points = np.vstack([np.column_stack((ring, np.full(len(ring), z))) for z in (0., .1)]
+                       + [[[.04, .06, .14], [-.04, .06, .14], [0., .12, .16]]])
+    yaw = math.radians(67.)
+    points[:, :2] = points[:, :2] @ [[math.cos(yaw), math.sin(yaw)], [-math.sin(yaw), math.cos(yaw)]]
+    fit = _closed_vertex_symmetry(points, .0005)
+    assert fit is not None
+    np.testing.assert_allclose(fit.plane_normal, [math.cos(yaw), math.sin(yaw), 0.], atol=1e-8)
+    points[-1, 0] += .005
+    assert _closed_vertex_symmetry(points, .0005) is None
+
+
+def test_hull_corner_clusters_wrap_and_exclude_interior_vertices():
+    hull = np.array([[0., .06], [0., 2.], [3., 2.], [3., 0.], [.06, 0.], [.018, .018]])
+    merged = hull_symmetry._cluster_hull(hull, .05)
+    mean = hull[[0, 4, 5]].mean(axis=0)
+    assert len(merged) == 4
+    assert np.min(np.linalg.norm(merged - mean, axis=1)) < 1e-12
+    original = hull_symmetry.vertical_hull_normals(hull, .05)
+    assert original
+    assert np.allclose(hull_symmetry.vertical_hull_normals(np.vstack((hull, [[.065, .07], [1., 1.]])), .05), original)
+    # 2026-11-29: Neighbour gaps fit the tolerance, but an extended arc
+    # cannot be replaced by its mean without losing the actual outline.
+    ring = .5 * np.column_stack((np.cos(np.arange(40)*math.tau/40), np.sin(np.arange(40)*math.tau/40)))
+    assert set(map(tuple, hull_symmetry._cluster_hull(ring, .05))) == set(map(tuple, ring))
+    # 2026-11-29: This cluster fits in a disc of radius 1 at every yaw, even
+    # though the centre of its XY bounding box need not enclose all three points.
+    for yaw in (0., .3, .85):
+        angles = yaw + np.arange(3) * math.tau / 3
+        triple = np.column_stack((np.cos(angles), np.sin(angles)))
+        assert len(hull_symmetry._cluster_hull(triple, 1.)) == 1
+        assert len(hull_symmetry._cluster_hull(triple * 1.01, 1.)) == 3
+
+
+def test_horizontal_open_panel_recovers_a_yaw_between_grid_angles():
+    angle = math.radians(17.345)
+    xy = np.array([[-.16, -.08], [.16, -.08], [.07, .1], [-.07, .1]])
+    rotated = xy @ [[math.cos(angle), math.sin(angle)], [-math.sin(angle), math.cos(angle)]]
+    vertices = np.column_stack((rotated, np.zeros(4)))
+    args = (vertices, ((0, 1, 2, 3),), .0005, 1e-5, 1e-5)
+    with patch.object(hull_symmetry, "vertical_hull_normals", return_value=[]):
+        assert not measure_perimeter_symmetry(*args).passed
+    fit = measure_perimeter_symmetry(*args)
+    assert fit.passed
+    np.testing.assert_allclose(np.abs(fit.plane_normal), [math.cos(angle), math.sin(angle), 0.], atol=1e-10)
+
+
+def test_approximate_hull_fit_on_an_open_panel_keeps_the_more_accurate_perimeter_fit():
+    angle = math.radians(20.)
+    xy = np.array([[-.16, -.08], [.16, -.08], [.07, .1], [-.07, .1]])
+    xy = xy @ [[math.cos(angle), math.sin(angle)], [-math.sin(angle), math.cos(angle)]]
+    vertices = np.column_stack((xy, np.zeros(4)))
+    rough_angle = math.radians(19.97)
+    proposal = (math.cos(rough_angle), math.sin(rough_angle), 0.)
+    with patch.object(hull_symmetry, "vertical_hull_normals", return_value=[proposal]):
+        fit = measure_perimeter_symmetry(vertices, ((0, 1, 2, 3),), .0005, .001, .0005)
+    assert fit.passed
+    np.testing.assert_allclose(np.abs(fit.plane_normal), [math.cos(angle), math.sin(angle), 0.], atol=1e-8)
+
+
+def test_split_closed_housing_rotates_positive_y_face_and_mirrors_the_back_in_either_winding():
+    for reverse in (False, True):
+        result = _housing_sweep(asymmetric=True, reverse=reverse)
+        front, = result.candidates
+        assert set(front.faces) == {2, 3, 6, 7}
+        assert set(front.faces).isdisjoint(result.remaining_faces)
+        assert set(front.faces) | set(result.remaining_faces) == set(result.island_faces[0])
+        transform = _candidate_transform_metres(front)
+        assert np.isclose(np.linalg.det(transform[:3, :3]), 1.)
+        assert not np.allclose(transform[:3, :3], np.eye(3))
+        vertices = result.topology.vertices[np.unique(result.topology.triangles[list(front.faces)])]
+        mirrored = vertices * [-1, 1, 1]
+        moved = vertices @ transform[:3, :3].T + transform[:3, 3]
+        assert np.max(np.min(np.linalg.norm(moved[:, None] - mirrored, axis=2), axis=1)) < 1e-6
+
+
+def test_closed_vertex_pairs_cannot_reuse_a_vertex():
+    points = np.array([[-1., 0., 0.], [-1., .0001, 0.], [1., 0., 0.]])
+    assert _closed_vertex_symmetry(points, .0005) is None
+    paired = np.vstack((points, [1., .0004, 0.]))
+    assert _closed_vertex_symmetry(paired, .0005).max_error <= .0005
 
 
 def _curved_host_with_child_topology():
@@ -831,6 +1026,23 @@ class SymMeshSegmentationEdgeTests(unittest.TestCase):
         self.assertTrue(set(wall).issubset(host.faces))
         self.assertEqual(host.adoptions[0].adoption_mode, "late_candidate")
         self.assertEqual(host.adoptions[0].faces, tuple(range(2, 12)))
+
+    def test_late_adoption_preserves_the_mirrored_back_after_a_closed_shell_is_split(self):
+        open_knob = _panel_with_capped_knob_topology()
+        vertices = open_knob.vertices.copy()
+        vertices[4, 0] += .005
+        triangles = np.vstack((open_knob.triangles, [[6, 5, 4], [7, 6, 4]]))
+        topology = build_topology(vertices, triangles, [SourceFaceRef(0, "test", 0, i) for i in range(len(triangles))])
+        panel = _candidate_for_faces(topology, (1, 1), (0, 1))
+        cap = _candidate_for_faces(topology, (2, 1), (2, 3))
+        cap.island_index = 2
+        panel.accepted_level, cap.accepted_level = 2, 1
+        survivors, absorbed = _resolve_late_host_adoptions(
+            topology, [cap, panel], {cap.key: 1, panel.key: 2},
+            ((0, 1), tuple(range(2, 14))), closed_islands={2},
+        )
+        self.assertFalse(absorbed)
+        self.assertEqual({face for c in survivors for face in c.faces}, {0, 1, 2, 3})
 
     def test_late_adoption_is_refused_when_the_island_cannot_follow(self) -> None:
         # Another candidate owns part of the knob, so no single transform can

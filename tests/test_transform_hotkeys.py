@@ -271,8 +271,10 @@ class HotkeyOrderTests(unittest.TestCase):
             [mode_label(mode) for mode in MODE_CYCLE_VALUES],
             ["Skip", "Move", "Mirror", "Swap Mesh", "Replace Source"],
         )
-        self.assertEqual(list(MODE_HOTKEYS), list("qwery"))
-        self.assertEqual(list(MODE_HOTKEYS.values()), MODE_CYCLE_VALUES)
+        self.assertEqual(list(MODE_HOTKEYS), list("qweryf"))
+        self.assertEqual(MODE_HOTKEYS['f'], core.MODE_FOLLOW)
+        self.assertNotIn(core.MODE_FOLLOW, MODE_CYCLE_VALUES)
+        self.assertEqual(list(MODE_HOTKEYS.values()), [*MODE_CYCLE_VALUES, core.MODE_FOLLOW])
 
     def test_mirror_move_cannot_be_chosen_from_the_ui(self) -> None:
         """It did not work as intended and is withdrawn, not fixed.
@@ -297,6 +299,19 @@ class TriggerHotkeyTests(unittest.TestCase):
 
     def chosen(self):
         return core.trigger_mode_map(self.app.conversion)
+
+    def test_follow_is_trigger_only_in_a_mixed_selection(self):
+        self.app.add_part('dash')
+        self.app.trigger_tree.selection_set([ROW_ID])
+        self.app._set_selected_mode_shortcut(None, core.MODE_FOLLOW)
+        self.assertEqual(list(self.chosen().values()), [core.MODE_FOLLOW])
+        self.assertEqual(self.app.part_mode_calls, [])
+
+    def test_follow_stands_down_while_typing(self):
+        self.app.trigger_tree.selection_set([ROW_ID])
+        self.app.focused = _FakeWidget('TEntry')
+        self.app._set_selected_mode_shortcut(None, core.MODE_FOLLOW)
+        self.assertEqual(self.chosen(), {})
 
     def test_the_first_three_keys_set_the_selected_box(self) -> None:
         for mode in (core.MODE_SKIP, core.MODE_TRANSLATE, core.MODE_MIRROR):
@@ -767,7 +782,7 @@ class CellEditSelectionTests(unittest.TestCase):
                         handler = app._part_double_click if double else (
                             app._part_click if owner == "parts" else app._trigger_click
                         )
-                        self.assertEqual(handler(event), None if double else "break")
+                        self.assertEqual(handler(event), "break")
                         editor.assert_called_once()
                         editor.call_args.args[4]("0.42")
                         meshes = {mesh for mesh, settings in app.part_settings.items()
@@ -791,7 +806,6 @@ class CellEditSelectionTests(unittest.TestCase):
             "visible": "_toggle_part_bool", "solo": "_toggle_part_bool",
             "mode": "_edit_tree_combo", "textureCorrection": "_toggle_texture_correction",
             "source": "_choose_structural_source", "children": "_toggle_include_children",
-            "steering": "_set_single_steering_ref",
         }
         for column, action in actions.items():
             for selected in (False, True):
@@ -925,7 +939,7 @@ class TextureAndSoloModifierTests(unittest.TestCase):
         self.app.part_settings["dash"] = self.settings
         self.app.part_tree.selection_set(["dash"])
         self.app.focus_get = Mock(return_value=None)
-        for name in ("_refresh_part_texture_correction_cells", "_refresh_derived_output_summary",
+        for name in ("_refresh_part_texture_correction_cells",
                      "_refresh_part_viewer_cells", "_refresh_viewer"):
             setattr(self.app, name, Mock())
         self.toggles = ((self.app._toggle_selected_texture_correction_shortcut, core.PART_TEXTURE_CORRECTION_KEY),

@@ -760,9 +760,13 @@ class SymMeshArchiveMaterialTests(unittest.TestCase):
             base.parent.mkdir(parents=True)
             Image.new("RGBA", (1, 1), (200, 160, 120, 255)).save(base)
             Image.new("L", (1, 1), 255).save(mask)
+            source_zip = workspace / "bolide.zip"
+            with zipfile.ZipFile(source_zip, "w") as source:
+                source.write(base, base.relative_to(workspace).as_posix())
+                source.write(mask, mask.relative_to(workspace).as_posix())
 
             archive = VehicleArchive(
-                path=Path("bolide.zip"),
+                path=source_zip,
                 members=(
                     "vehicles/bolide/bolide_interior_b.color.DDS",
                     "vehicles/bolide/bolide_interior_c.data.DDS",

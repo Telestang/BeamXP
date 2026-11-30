@@ -7,6 +7,7 @@ from beamxp.build_report import (
     format_structure_html,
     format_structure_text,
     structure_findings,
+    structure_mesh_sections,
     structure_status,
 )
 from beamxp.jbeam_structure_report import write_structure_concerns
@@ -53,7 +54,7 @@ def test_html_escapes_names_evidence_and_filter_values(tmp_path):
     assert "<truck>" not in html and "&lt;truck&gt;" in html
     assert "Friendly name" in html and 'id="config"' in html and 'id="search"' in html
     assert 'data-configs="[&quot;a\\&quot;&lt;b&quot;]"' in html
-    assert "Full structure evidence (JSON)" in html
+    assert '<a href=' not in html
 
 
 def test_empty_check_coverage_is_not_presented_as_success():
@@ -68,11 +69,39 @@ def test_graph_errors_come_first_and_do_not_allow_a_clean_headline():
     assert structure_status(concerns, 1) == "JBeam errors need attention"
 
 
-def test_configs_are_listed_once_in_text_legend():
+def test_configs_are_in_each_mesh_section_without_a_separate_legend():
     concerns = {"visualOnly": [visual("dash", ["a", "b"]), visual("battery", ["a", "b"], "Shared binding.")]}
     text = format_structure_text(concerns, vehicle="test", tolerance_mm=50, trim_count=2)
-    assert text.count("[C1]") == 2 and "[C2]" not in text
-    assert text.count("\n  a\n  b\n") == 1
+    assert 'CONFIG GROUPS' not in text and '[C1]' not in text
+    assert '1. battery\n' in text and '2. dash\n' in text
+    assert text.count('Configs: a, b') == 2
+
+
+def test_one_mesh_section_keeps_failure_reasons_and_accepted_outcomes_in_their_configs():
+    concerns = {'visualOnly': [visual('dash', ['auto'], 'Missing mount.'),
+                                visual('dash', ['manual'], 'Shared binding.')],
+                'remounted': [{'meshes': ['dash', 'shifter'], 'configs': ['sport'], 'anchors': {}, 'beamRatios': [1.2]}],
+                'propsPreserved': [{'mesh': 'dash', 'configs': ['race']}]}
+    sections = structure_mesh_sections(concerns)
+    assert [s['mesh'] for s in sections] == ['dash', 'shifter']
+    dash, shifter = sections
+    assert dash['unverifiedConfigs'] == ['auto', 'manual']
+    assert [(f['kind'], f['configs']) for f in dash['findings']] == [
+        ('Visual only', ['auto']), ('Visual only', ['manual']), ('Changed mounts', ['sport']), ('Verified animation', ['race'])]
+    assert dash['findings'][0]['details'] == ['Reason: Missing mount.']
+    assert dash['findings'][1]['details'] == ['Reason: Shared binding.']
+    assert shifter['configs'] == ['sport'] and not shifter['unverifiedConfigs']
+    text = format_structure_text(concerns, vehicle='test', trim_count=4)
+    assert text.count('1. dash\n') == 1
+    assert text.index('Missing mount.') < text.index('Shared binding.') < text.index('2. shifter\n')
+
+
+def test_mesh_sections_do_not_spread_assembly_membership_between_configs():
+    mounts = [{'meshes': meshes, 'configs': [cfg], 'anchors': {}, 'beamRatios': [1.2]}
+              for cfg, meshes in [('auto', ['console', 'shifter']), ('manual', ['console'])]]
+    console, shifter = structure_mesh_sections({'remounted': mounts})
+    assert console['mesh'] == 'console' and console['findings'][0]['configs'] == ['auto', 'manual']
+    assert shifter['mesh'] == 'shifter' and shifter['findings'][0]['configs'] == ['auto']
 
 
 def test_writer_uses_exported_build_snapshot_and_produces_both_formats(tmp_path):

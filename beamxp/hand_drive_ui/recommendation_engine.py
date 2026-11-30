@@ -228,6 +228,7 @@ def _mode_for_cabin_mesh(
     center_x: float,
     side: int,
     lone_stalks: frozenset[str],
+    role: str,
 ) -> tuple[str, str]:
     """Move or Mirror for a mesh in a cabin slot, and why.
 
@@ -241,7 +242,6 @@ def _mode_for_cabin_mesh(
     """
     if evidence.funcs(object_id) & lone_stalks:
         return core.MODE_MIRROR, "column stalk with no opposite stalk modelled"
-    role = assembly_func_role(evidence, object_id)
     if role == "driver":
         return core.MODE_TRANSLATE, "assembly wired to a driver control"
     if role == "centre":
@@ -404,7 +404,11 @@ def build_mode_recommendations(
     trigger_boxes: list[dict[str, object]] | None = None,
 ) -> list[dict[str, object]]:
     """2026-11-05: Evaluate selected and optional parts in valid source fitments."""
+    from beamxp.source_analysis_inputs import source_analysis_inputs
+
     from .recommendation_optional import include_optional_recommendations
+    source_analysis_inputs(context)
+    getattr(context, "_recommendation_cancel_check", lambda: None)()
     return include_optional_recommendations(
         core, context, object_ids, config_names, trigger_boxes, _build_fitted_recommendations)
 
@@ -421,6 +425,8 @@ def _build_fitted_recommendations(
 ) -> list[dict[str, object]]:
     """2026-11-05: Seed candidates, solve assembly constraints, then place triggers."""
     from .recommendation_placement import source_context
+    check = getattr(context, "_recommendation_cancel_check", lambda: None)
+    check()
     context = source_context(context)
     available = sorted(
         object_id for object_id in set(object_ids) if object_id in context.objects
@@ -462,6 +468,7 @@ def _build_fitted_recommendations(
     if config_names:
         memberships = {mesh: set() for mesh in available}
         for config_name in config_names:
+            check()
             for mesh in core.used_meshes_for_config(context, config_name):
                 if mesh in memberships:
                     memberships[mesh].add(config_name)
@@ -593,12 +600,15 @@ def _build_fitted_recommendations(
             "pair_kind": "seat",
         })
 
+    from .recommendation_assemblies import assembly_evidence
+    assemblies = assembly_evidence(context, config_names)
+    check()
     # 3-5. Single meshes.
     for object_id in candidates:
         if object_id in claimed:
             continue
         text = text_by_id[object_id]
-        role = assembly_func_role(evidence, object_id)
+        role = assembly_func_role(evidence, object_id, assemblies.console_mounts_by_powertrain_part)
         slot = slot_role(evidence.slots(object_id), context.vehicle_id)
         inert = recommendation_matches(text, INERT_NAME_PATTERNS)
         cabin = in_cabin(context, object_id, volume)
@@ -679,7 +689,7 @@ def _build_fitted_recommendations(
             mode, reason = core.MODE_MIRROR, "asymmetric parked front wiper assembly" if object_id in front_wipers else "wiper parked on the driver's side"
         elif slot == "cabin" and cabin and not inert:
             mode, reason = _mode_for_cabin_mesh(
-                context, evidence, object_id, text, center_x, side, lone_stalks
+                context, evidence, object_id, text, center_x, side, lone_stalks, role
             )
             cabin_candidate = True
             if mode == core.MODE_MIRROR and twinned:
@@ -704,7 +714,9 @@ def _build_fitted_recommendations(
         })
 
     refine_shapes(context, recommendations, center_x, text_by_id, evidence)
+    check()
     _suppress_symmetric_reflections(context, recommendations, center_x, evidence)
+    check()
     recommendations[:0] = seeds
     _add_move_offsets(
         context, evidence, recommendations, center_x, side, delta, configs_by_mesh, **refinement_options
@@ -714,7 +726,6 @@ def _build_fitted_recommendations(
     # and source surfaces decide which companions must follow them. Run this
     # before deriving texture and trigger settings so those use the final pose.
     from .recommendation_assemblies import (
-        assembly_evidence,
         preserve_supported_pedal_placement,
         refine_assembly_recommendations,
         refine_mechanical_steering,
@@ -727,17 +738,21 @@ def _build_fitted_recommendations(
         seed_control_panels,
     )
     from .recommendation_station import refine_station_housings
-    assemblies = assembly_evidence(context, config_names)
+    check()
     refine_assembly_recommendations(context, available, config_names, recommendations, **refinement_options)
     refine_mechanical_steering(context, available, recommendations, assemblies, reference, center_x, **refinement_options)
     refine_mechanical_dependencies(context, available, recommendations, assemblies, reference, center_x, **refinement_options)
+    check()
     preserve_supported_pedal_placement(recommendations, assemblies, available, delta, **refinement_options)
     refine_station_housings(context, available, recommendations, assemblies, reference, delta, **refinement_options)
     refine_passive_cabin(context, available, config_names, recommendations, evidence, assemblies, center_x, trigger_boxes or (), **refinement_options)
+    check()
     seed_control_panels(context, available, recommendations, assemblies, **refinement_options)
     refine_attachments(context, available, recommendations, assemblies, center_x, evidence, **refinement_options)
+    check()
     from .recommendation_cabin import refine_cabin_attachments
     refine_cabin_attachments(context, available, recommendations, assemblies, evidence, center_x, **refinement_options)
+    check()
     preserve_pedal_clearance(context, recommendations, evidence, delta, side, configs_by_mesh, center_x, **refinement_options)
     _add_texture_rows(recommendations, text_by_id, **refinement_options)
     _add_steering_row(reference, recommendations)

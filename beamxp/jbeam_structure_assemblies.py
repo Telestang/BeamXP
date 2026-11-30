@@ -5,14 +5,23 @@ import math
 from collections import defaultdict
 
 from beamxp.jbeam_structure_attachments import _signature
+from beamxp.jbeam_structure_tolerance import (
+    mesh_tolerances,
+    node_tolerance,
+    support_measurement,
+    support_severity,
+)
 
 
 def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_for,
-                       row_cloud, excluded, couplers, controller_fields, blocked_meshes=()):
+                       row_cloud, excluded, couplers, controller_fields, blocked_meshes=(), tolerance=0.0,
+                       *, seat_candidates=(), occupant_follower=None, h_pattern_axes=None, row_correspondence=None):
     from beamxp import jbeam_structures as structures
+    from beamxp.jbeam_structure_assessment import visual_only_meshes
     from beamxp.jbeam_structure_bindings import groups_for, moved_bindings
 
     groups = groups_for(nodes)
+    limits = mesh_tolerances(core, tolerance, nodes, rows, groups)
     consumers = defaultdict(set)
     for row in rows:
         if row.section == "flexbodies":
@@ -91,6 +100,7 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
                 moving = {n for n in names if opposite(n, transform) is None}
                 if moving:
                     seeds.append((meshes, moving, names, transform))
+    seeds.sort(key=lambda seed: (seed[3], sorted(seed[0])))
     connections = [set(row.refs) for row in rows if row.section in structures.PHYSICAL_SECTIONS | structures.FRAME_SECTIONS]
     connections += [{n for row in rails + sliders for n in row.refs}
                     for _, rails, sliders in structures._rail_mechanisms(rows)]
@@ -100,7 +110,10 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
         for i, (meshes, names, bound, transform) in enumerate(seeds):
             for j in range(i + 1, len(seeds)):
                 other_meshes, other, other_bound, other_transform = seeds[j]
-                if transform == other_transform and (names & other or any(c & names and c & other for c in connections)):
+                if (structures._compatible_transforms(transform, other_transform, min(
+                        node_tolerance(tolerance, nodes, bound), node_tolerance(tolerance, nodes, other_bound),
+                        *(limits.get(mesh, 0.0) for mesh in meshes | other_meshes)))
+                        and (names & other or any(c & names and c & other for c in connections))):
                     seeds[i] = meshes | other_meshes, names | other, bound | other_bound, transform
                     seeds.pop(j)
                     changed = True
@@ -109,6 +122,17 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
                 break
     for meshes, names, bound, transform in seeds:
         names = set(names)
+        admitted, seat_slots = set(), set()
+        candidate_excluded = set(excluded)
+        if seat_candidates:
+            from beamxp.jbeam_structure_seats import expand
+            names, admitted, seat_meshes, seat_slots = expand(
+                nodes, rows, documents, names, transform, transform_for, seat_candidates, plan.positions)
+            if not admitted:
+                continue
+            meshes.update(seat_meshes)
+            bound.update(names)
+            candidate_excluded.difference_update(admitted)
         owners = {nodes[n].part for n in names}
         # 2026-11-02: Adopt hidden rail sliders and internal bracing only
         # within the seeded owners. Every consumer is checked again below.
@@ -126,9 +150,11 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
         while True:
             external = {n for row in rows if row.section in structures.PHYSICAL_SECTIONS
                         and names.intersection(row.refs) for n in row.refs} - names
-            added = {n for n in external if n in nodes and nodes[n].editable and nodes[n].part not in excluded
+            added = {n for n in external if n in nodes and nodes[n].editable and nodes[n].part not in candidate_excluded
                      and len(neighbours[n]) >= 3 and opposite(n, transform) is None
-                     and all(mesh not in blocked_meshes and transform_for(mesh) == transform for mesh in consumers[n])}
+                     and all(mesh not in blocked_meshes
+                             and structures._compatible_transforms(transform_for(mesh), transform, limits.get(mesh, 0.0))
+                             for mesh in consumers[n])}
             if not added:
                 break
             names.update(added)
@@ -142,15 +168,19 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
                     and names.intersection(row.refs) for n in row.refs} - names
         parent_nodes = set()
         for row in rows:
-            if (row.section != "flexbodies" or row.part in excluded
-                    or transform_for(row.effective.get("mesh")) != transform):
+            if (row.section != "flexbodies" or row.part in candidate_excluded
+                    or not structures._compatible_transforms(transform_for(row.effective.get("mesh")), transform,
+                                                               limits.get(row.effective.get("mesh"), 0.0))):
                 continue
             owned = {n for group in core.jbeam_group_names(row.effective.get("[group]:"))
                      for n in groups.get(group, ()) if nodes[n].part == row.part}
             asymmetric = {n for n in owned if opposite(n, transform) is None}
             if asymmetric & external:
                 parent_nodes.update(asymmetric)
-        from beamxp.jbeam_structure_actuators import translated_control_arms
+        from beamxp.jbeam_structure_actuators import (
+            carried_control_frames,
+            translated_control_arms,
+        )
         if parent_nodes - names:
             # 2026-11-02: Preserve an already valid attachment plan. Parent
             # cage recovery is a fallback, not a replacement for an accepted
@@ -159,18 +189,56 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
                 nodes, rows, names, transform, transform_for, consumers, opposite)
             baseline, _ = structures._candidate_edits(
                 core, nodes, rows, documents, repeated, names | baseline_controls.keys(), transform,
-                excluded, couplers, controller_fields=controller_fields,
-                equivalent_mounts=mount_equivalent, remap_rails=True, node_targets=baseline_controls)
+                candidate_excluded, couplers, controller_fields=controller_fields,
+                equivalent_mounts=mount_equivalent, remap_rails=True, node_targets=baseline_controls, seat_slots=seat_slots,
+                h_pattern_axes=h_pattern_axes)
             if baseline is None:
                 names.update(parent_nodes)
         if names & plan.positions.keys():
             continue
         control_targets = translated_control_arms(nodes, rows, names, transform, transform_for, consumers, opposite)
         names.update(control_targets)
-        result, reason = structures._candidate_edits(
-            core, nodes, rows, documents, repeated, names, transform, excluded, couplers,
-            controller_fields=controller_fields, equivalent_mounts=mount_equivalent, remap_rails=True,
-            node_targets=control_targets)
+        followers, candidate_rows = None, rows
+        follower_error = ''
+        if admitted and occupant_follower is not None:
+            try:
+                followers = occupant_follower(admitted, names, transform)
+                candidate_rows = followers.remaining_rows(rows)
+            except (ValueError, TypeError, KeyError) as error:
+                follower_error = f'Occupant following: {error}'
+        if follower_error:
+            result, reason = None, follower_error
+        else:
+            result, reason = structures._candidate_edits(
+                core, nodes, candidate_rows, documents, repeated, names, transform, candidate_excluded, couplers,
+                controller_fields=controller_fields, equivalent_mounts=mount_equivalent, remap_rails=True,
+                node_targets=control_targets, seat_slots=seat_slots, h_pattern_axes=h_pattern_axes)
+            if result is None:
+                # 2026-11-14: Preserve accepted plans. A control may translate
+                # rigidly with the reflected carrier only after its complete
+                # actuator frame is proved; validate all its consumers again.
+                carried = carried_control_frames(
+                    nodes, candidate_rows, names, transform, transform_for, consumers, opposite,
+                    limits, candidate_excluded, plan.positions, blocked_meshes)
+                if carried:
+                    names.update(carried)
+                    control_targets.update(carried)
+                    result, reason = structures._candidate_edits(
+                        core, nodes, candidate_rows, documents, repeated, names, transform, candidate_excluded, couplers,
+                        controller_fields=controller_fields, equivalent_mounts=mount_equivalent, remap_rails=True,
+                        node_targets=control_targets, seat_slots=seat_slots, h_pattern_axes=h_pattern_axes)
+            if result is None:
+                # 2026-11-14: Keep all existing successful plans. A final retry
+                # may retain missing fixed mounts, with ordinary beam limits
+                # and the complete assembly's other validators still enforced.
+                result, reason = structures._candidate_edits(
+                    core, nodes, candidate_rows, documents, repeated, names, transform, candidate_excluded, couplers,
+                    controller_fields=controller_fields, equivalent_mounts=mount_equivalent, remap_rails=True,
+                    node_targets=control_targets, seat_slots=seat_slots, retain_fixed_mounts=True,
+                    h_pattern_axes=h_pattern_axes)
+        if result and followers is not None and any(
+                math.dist(result[0][name], expected) > 1e-7 for name, expected in followers.anchors.items()):
+            result, reason = None, 'Occupant attachment does not follow the final seat transform.'
         if result:
             targets, edits, mapping, evidence = result
             reserved = {n for d in plan.decisions if d["status"] == "fixed"
@@ -181,7 +249,8 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
             # 2026-11-02: Include equally reflected consumers, even if their old binding
             # was already classified as supported.
             meshes.update(row.effective["mesh"] for row in rows if row.section == "flexbodies"
-                          and transform_for(row.effective.get("mesh")) == transform
+                          and structures._compatible_transforms(transform_for(row.effective.get("mesh")), transform,
+                                                               limits.get(row.effective.get("mesh"), 0.0))
                           and any(names & groups.get(g, set()) for g in core.jbeam_group_names(row.effective.get("[group]:"))))
             bound = bound | {n for row in rows if row.section == "flexbodies" and row.effective.get("mesh") in meshes
                              for g in core.jbeam_group_names(row.effective.get("[group]:")) for n in groups.get(g, set())}
@@ -190,12 +259,15 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
                 if target is not None:
                     mapping.setdefault(n, target)
             bindings = moved_bindings(core, nodes, rows, meshes, targets, mapping, edits, map_stationary_groups=True)
-            merged = _merge_edits(plan.edits, edits)
+            if followers is not None:
+                edits = _merge_edits(edits, followers.edits)
+            merged = _merge_edits(plan.edits, edits) if edits is not None else None
             if bindings is None or merged is None:
                 result, reason = None, "Assembly conflicts with existing binding edits."
             else:
-                support, reason = _support(core, nodes, rows, plan, targets, merged, transform_for, row_cloud, excluded,
-                                           blocked_meshes, meshes)
+                support, reason = _support(core, nodes, candidate_rows, plan, targets, merged, transform_for, row_cloud, candidate_excluded,
+                                           blocked_meshes, meshes, tolerance, row_correspondence=row_correspondence,
+                                           mirror_offset=transform[1])
                 if support is None:
                     result = None
                 else:
@@ -205,19 +277,80 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
                                         "targetWeight": nodes[b].effective.get("nodeWeight")}
                                         for a, b in mapping.items() if a not in names
                                         and nodes[a].effective.get("nodeWeight") != nodes[b].effective.get("nodeWeight")])
-                    plan.positions.update(targets)
-                    plan.edits = merged
-                    plan.visual_parts.update(evidence["visualParts"])
-                    for decision in plan.decisions:
-                        decision["meshes"] = [m for m in decision["meshes"] if m not in meshes]
-                    plan.decisions = [d for d in plan.decisions if d["meshes"]]
-                    plan.decisions.append({"meshes": sorted(meshes), "nodes": sorted(names), "status": "fixed",
-                                           "reason": "Verified connected assembly with equivalent stationary supports.",
-                                           "attachments": evidence})
+                    proposed = _supported_proposal(plan, meshes, names, targets, merged, evidence, support, tolerance)
+                    before, after = visual_only_meshes(plan), visual_only_meshes(proposed)
+                    if len(after) < len(before):
+                        evidence["visualOnlyImprovement"] = {"before": len(before), "after": len(after),
+                            "resolved": sorted(before - after), "introduced": sorted(after - before)}
+                        plan.positions = proposed.positions
+                        plan.edits = proposed.edits
+                        plan.visual_parts = proposed.visual_parts
+                        plan.decisions = proposed.decisions
+                        plan.carried_seats.update(admitted)
+                        if followers is not None:
+                            plan.positions.update(followers.targets)
+                            plan.carried_occupants.extend(followers.details)
+                    else:
+                        result, reason = None, "Connected assembly does not reduce visual-only meshes."
         if result is None:
+            from beamxp.jbeam_structure_diagnostics import record
+            targets = {n: point(n, transform) for n in names}
+            targets.update(control_targets)
+            if followers is not None:
+                targets.update(followers.targets)
+            record(nodes, names, transform, reason, targets=targets, meshes=meshes)
             for decision in plan.decisions:
                 if set(decision["meshes"]) & meshes and decision["status"] == "visual-only":
                     decision["assemblyAttempt"] = reason
+
+
+def _supported_proposal(plan, meshes, names, targets, edits, evidence, support, tolerance):
+    """2026-11-09: Retain individual warnings while evaluating a physical plan."""
+    proposed = copy.deepcopy(plan)
+    outcomes = defaultdict(list)
+    for entry in support:
+        outcomes[entry["mesh"]].append(entry)
+    failed = {mesh for mesh, entries in outcomes.items() if any(e.get("visualOnly") for e in entries)}
+    replaced = set(meshes) | outcomes.keys()
+    for decision in proposed.decisions:
+        decision["meshes"] = [m for m in decision["meshes"] if m not in replaced]
+    # 2026-11-09: An earlier physical edit still needs its constraint evidence
+    # even if a later support assessment supersedes its mesh classifications.
+    proposed.decisions = [d for d in proposed.decisions if d["meshes"] or d.get("attachments")]
+    proposed.positions.update(targets)
+    proposed.edits = edits
+    proposed.visual_parts.update(evidence["visualParts"])
+    reason = 'Verified connected assembly with equivalent stationary supports.'
+    if evidence.get('retainedAnchors'):
+        reason = ('Physical assembly corrected; original fixed mounts retained with bounded mounting-beam changes: '
+                  + ', '.join(evidence['retainedAnchors']) + '.')
+    proposed.decisions.append({"meshes": sorted(set(meshes) - failed), "nodes": sorted(names), "status": "fixed",
+                               "reason": reason,
+                               "attachments": evidence})
+    for mesh, entries in sorted(outcomes.items()):
+        worst = max(entries, key=support_severity)
+        error = worst.get("supportChange", 0.0)
+        measurement = {"vertices": sum(e.get("vertices", 0) for e in entries),
+                       "maxDistanceChange": error, "tolerance": worst.get("tolerance", 1e-6),
+                       **{key: worst[key] for key in ("structureSize", "tolerancePercent", "distanceChangePercent",
+                                                      "vertexIdentityChange", "matchedDistanceChange", "surfaceOffset",
+                                                      "correspondence")
+                          if key in worst}}
+        if mesh in failed:
+            proposed.decisions.append({"meshes": [mesh], "status": "visual-only",
+                "reason": "Physical assembly corrected; this mesh's support exceeds the configured tolerance.",
+                "physicalAssemblyCorrected": True,
+                "meshSupport": {mesh: measurement}})
+        elif mesh not in meshes:
+            prop = all(e.get("propFrame") for e in entries)
+            proposed.decisions.append({"meshes": [mesh], "status": "prop-visual" if prop else "existing",
+                "reason": ("Animated prop retained on verified reference nodes with visual frame compensation." if prop
+                           else "Its art retains support on the corrected assembly within the configured tolerance."),
+                **({"supportChange": error, "meshSupport": {mesh: measurement}} if error > 1e-6 else {})})
+        elif error > 1e-6:
+            proposed.decisions.append({"meshes": [mesh], "status": "existing", "supportChange": error,
+                "reason": "Assembly support is within the configured tolerance.", "meshSupport": {mesh: measurement}})
+    return proposed
 
 
 def _merge_edits(existing, proposed):
@@ -240,8 +373,19 @@ def _merge_edits(existing, proposed):
     return merged
 
 
+def _reflected_node_group(source_tree, target_tree, mirror_offset):
+    from beamxp.jbeam_structure_bindings import EXACT_MIRROR_TOLERANCE
+
+    if source_tree.n != target_tree.n:
+        return False
+    reflected = source_tree.data.copy()
+    reflected[:, 0] = mirror_offset - reflected[:, 0]
+    distances, indices = target_tree.query(reflected)
+    return distances.max() <= EXACT_MIRROR_TOLERANCE and len(set(indices)) == source_tree.n
+
+
 def _support(core, nodes, rows, plan, targets, edits, transform_for, row_cloud, excluded, blocked_meshes,
-             corrected_meshes=()):
+             corrected_meshes=(), tolerance=0.0, *, row_correspondence=None, mirror_offset=0.0):
     import numpy as np
     from scipy.spatial import cKDTree
 
@@ -264,18 +408,30 @@ def _support(core, nodes, rows, plan, targets, edits, transform_for, row_cloud, 
     before = {n: node.position for n, node in nodes.items()}
     after = {**before, **plan.positions, **targets}
     checked = []
+    # 2026-11-09: Judge every instance of an affected mesh before changing
+    # its final status. One passing row cannot hide another unsupported row.
+    affected = set()
+    for row in rows:
+        if row.section not in {"props", "flexbodies"}:
+            continue
+        declared = core.jbeam_group_names(row.effective.get("[group]:"))
+        source = set(row.refs) if row.section == "props" else set().union(*(original.get(g, set()) for g in declared))
+        if source & targets.keys() or edits.get(row.key) != plan.edits.get(row.key):
+            affected.add(row.effective.get("mesh"))
     for row in rows:
         mesh = row.effective.get("mesh")
-        if (row.section == "props" and set(row.refs) & targets.keys()
-                and (row.part in excluded or mesh in blocked_meshes
-                     or not supported_structure_visual_frame(core, "props", row.header, row.effective, before, after))):
-            return None, f"Assembly cannot preserve prop frame: {mesh}."
+        if mesh not in affected:
+            continue
+        if row.section == "props":
+            if (row.part in excluded or mesh in blocked_meshes
+                    or not supported_structure_visual_frame(core, "props", row.header, row.effective, before, after)):
+                return None, f"Assembly cannot preserve prop frame: {mesh}."
+            checked.append({"mesh": mesh, "propFrame": True})
+            continue
         if row.section != "flexbodies":
             continue
         declared = core.jbeam_group_names(row.effective.get("[group]:"))
         source = set().union(*(original.get(g, set()) for g in declared))
-        if not source & targets.keys() and edits.get(row.key) == plan.edits.get(row.key):
-            continue
         if (row.part in excluded or mesh in blocked_meshes or any(g not in original for g in declared)
                 or "[group]:" not in row.header):
             return None, f"Assembly touches an excluded or unresolved binding: {mesh}."
@@ -286,27 +442,49 @@ def _support(core, nodes, rows, plan, targets, edits, transform_for, row_cloud, 
         if not destination or cloud is None or not len(cloud):
             return None, f"Assembly lacks surface support evidence: {mesh}."
         points = np.asarray(cloud)[:, :3]
+        if not np.isfinite(points).all():
+            return None, f"Assembly lacks finite surface support evidence: {mesh}."
         placed = points.copy()
         transform = transform_for(mesh)
         if transform is not None:
             placed[:, 0] = placed[:, 0] * transform[0] + transform[1]
-        old_distance = cKDTree([before[n] for n in source]).query(points)[0]
-        new_distance = cKDTree([after[n] for n in destination]).query(placed)[0]
+        source_tree = cKDTree([before[n] for n in source])
+        target_tree = cKDTree([after[n] for n in destination])
+        old_distance = source_tree.query(points)[0]
+        new_distance = target_tree.query(placed)[0]
         error = float(np.abs(old_distance - new_distance).max())
-        if error > 1e-6 and mesh not in corrected_meshes:
-            # 2026-11-02: An independently moved consumer can already have
-            # imperfect support. Correcting a shared column must not worsen
-            # any of its vertices; its existing visual-only warning remains.
+        measurement = support_measurement(tolerance, nodes, source, error)
+        # 2026-11-28: Opposite edges can trade places on a translated symmetric panel.
+        # Require its complete support group to reflect with the carrier as well.
+        if (error > measurement["tolerance"] and row_correspondence and transform and transform[0] == 1
+                and _reflected_node_group(source_tree, target_tree, mirror_offset)):
+            correspondence = row_correspondence(row, transform, mirror_offset)
+            if correspondence is not None:
+                order, offset = correspondence
+                matched = float(np.abs(new_distance - old_distance[order]).max())
+                bound = max(matched, offset)
+                if bound < error:
+                    measurement = support_measurement(tolerance, nodes, source, bound)
+                    measurement.update(vertexIdentityChange=error, matchedDistanceChange=matched,
+                                       surfaceOffset=offset, correspondence="verified surface symmetry")
+                    error = bound
+        preserved = False
+        if error > measurement["tolerance"] and mesh not in corrected_meshes:
+            # 2026-11-09: Keep the per-vertex comparison as evidence of an
+            # existing discrepancy. It remains a warning; acceptance now
+            # depends on the complete proposal's final visual-only count.
             previous_groups = plan.edits.get(row.key, {}).get(column, declared)
             previous_nodes = set().union(*(original.get(g, set()) for g in previous_groups))
             if previous_nodes:
                 previous = {**before, **plan.positions}
                 distance = cKDTree([previous[n] for n in previous_nodes]).query(placed)[0]
                 if np.all(np.abs(new_distance - old_distance) <= np.abs(distance - old_distance) + 1e-6):
-                    checked.append({"mesh": mesh, "vertices": len(points), "supportChange": error,
-                                    "existingSupportPreserved": True})
-                    continue
-        if not math.isfinite(error) or error > 1e-6:
+                    preserved = True
+        if not math.isfinite(error):
             return None, f"Assembly changes vertex support for {mesh} ({error:.6f} m)."
-        checked.append({"mesh": mesh, "vertices": len(points), "supportChange": error})
+        # 2026-11-09: A surface miss is a per-mesh warning. The caller accepts
+        # the physical proposal only if its final distinct warning count falls.
+        checked.append({"mesh": mesh, "vertices": len(points), "supportChange": error,
+                        "visualOnly": error > measurement["tolerance"], **measurement,
+                        **({"existingSupportPreserved": True} if preserved else {})})
     return checked, ""

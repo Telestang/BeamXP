@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import hashlib
 import time
+import weakref
 from collections.abc import Callable, Hashable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Generic, TypeVar
@@ -71,12 +72,16 @@ class ProductionDetectionSession(Generic[DetectionResult]):
         self._flat_ground: dict[tuple[Hashable, ...], np.ndarray] = {}
         self._steepness: dict[tuple[Hashable, ...], np.ndarray] = {}
         self._mesh_seams: dict[tuple[Hashable, ...], np.ndarray | None] = {}
+        # 2026-11-13: Size-independent edges survive across resolutions in
+        # this export session; failed preparation remains retryable.
+        self._mesh_seam_geometry: dict[Hashable, Future] = {}
         # 2026-09-05: sibling skin maps commonly differ in one upholstery or
         # trim chart while the controls on other charts are byte-identical.
         # The glyph_lab front end runs one domain at a time, so retain exact
         # domain results as well as the whole-layer cache above.
         self._glyph_domains: dict[tuple[Hashable, ...], object] = {}
         self._lock = Lock()
+        self._fingerprints = {}
         self.hits = 0
         self.misses = 0
         self.normal_edge_hits = 0
@@ -91,6 +96,41 @@ class ProductionDetectionSession(Generic[DetectionResult]):
     def prewarm_gpu(self) -> None:
         """Start creation of the one shared ModernGL context asynchronously."""
         prewarm_gpu()
+
+    def array_fingerprint(self, value: np.ndarray | None) -> tuple[object, ...] | None:
+        """2026-11-14: Reuse hashes only for views backed by immutable bytes."""
+        if value is None:
+            return None
+        owner = value
+        while isinstance(owner.base, np.ndarray):
+            owner = owner.base
+        # 2026-11-14: A read-only ndarray can still have a writable alias.
+        # Pillow's bytes-backed arrays cannot change through any such alias.
+        if not isinstance(owner.base, bytes) or value.dtype.hasobject:
+            return _array_fingerprint(value)
+        key = (id(owner), value.__array_interface__["data"][0],
+               value.shape, value.strides, value.dtype.str)
+        with self._lock:
+            cached = self._fingerprints.get(key)
+            if cached is not None and cached[0]() is owner:
+                return cached[1]
+        result = _array_fingerprint(value)
+        session_ref = weakref.ref(self)
+
+        def discard(reference):
+            session = session_ref()
+            if session is not None:
+                with session._lock:
+                    cached = session._fingerprints.get(key)
+                    if cached is not None and cached[0] is reference:
+                        session._fingerprints.pop(key)
+
+        # 2026-11-14: The memo holds no pixel buffers alive and expires when
+        # their owner dies, so it cannot grow with disposed texture layers.
+        reference = weakref.ref(owner, discard)
+        with self._lock:
+            self._fingerprints[key] = (reference, result)
+        return result
 
     def key(
         self,
@@ -110,11 +150,11 @@ class ProductionDetectionSession(Generic[DetectionResult]):
         # inside whatever called it.
         with timed("detection cache key"):
             return (
-                _array_fingerprint(image),
-                _array_fingerprint(mirror_mask),
-                _array_fingerprint(domain_mask),
-                tuple(_array_fingerprint(mask) for mask in island_masks),
-                _array_fingerprint(relief_bridge_response),
+                self.array_fingerprint(image),
+                self.array_fingerprint(mirror_mask),
+                self.array_fingerprint(domain_mask),
+                tuple(self.array_fingerprint(mask) for mask in island_masks),
+                self.array_fingerprint(relief_bridge_response),
                 detector_config,
                 policy,
             )
@@ -143,7 +183,7 @@ class ProductionDetectionSession(Generic[DetectionResult]):
         """Return one exact normal-map edge response and whether it was reused."""
         slope_config = replace(relief_config, mode=MODE_SLOPE)
         key = (
-            _array_fingerprint(normal_rgb),
+            self.array_fingerprint(normal_rgb),
             slope_config,
             edge_operator,
             int(edge_kernel_px),
@@ -184,7 +224,7 @@ class ProductionDetectionSession(Generic[DetectionResult]):
         produce: Callable[[], np.ndarray],
     ) -> tuple[np.ndarray, bool]:
         """One normal map's edge-steepness image, derived once per export."""
-        key = (_array_fingerprint(normal_rgb), _array_fingerprint(domains))
+        key = (self.array_fingerprint(normal_rgb), self.array_fingerprint(domains))
         return self._shared(self._steepness, key, produce, "normal_evidence")
 
     def normal_flat_ground(
@@ -196,9 +236,25 @@ class ProductionDetectionSession(Generic[DetectionResult]):
     ) -> tuple[np.ndarray, bool]:
         """The slope-free field every layer of one material groups against."""
         key = (
-            _array_fingerprint(normal_rgb), _array_fingerprint(domains), config,
+            self.array_fingerprint(normal_rgb), self.array_fingerprint(domains), config,
         )
         return self._shared(self._flat_ground, key, produce, "normal_evidence")
+
+    def mesh_seam_geometry(self, identity: Hashable, produce: Callable[[], object]) -> object:
+        """2026-11-13: Join identical preparation without serialising other meshes."""
+        with self._lock:
+            owner = identity not in self._mesh_seam_geometry
+            if owner:
+                self._mesh_seam_geometry[identity] = Future()
+            future = self._mesh_seam_geometry[identity]
+        if owner:
+            try:
+                future.set_result(produce())
+            except BaseException as exc:
+                future.set_exception(exc)
+                with self._lock:
+                    self._mesh_seam_geometry.pop(identity, None)
+        return future.result()
 
     def mesh_seam_extents(
         self,

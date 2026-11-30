@@ -3711,7 +3711,7 @@ if __name__ == "__main__":
 
 
 class TextureQualityTierTests(unittest.TestCase):
-    """The build's encoder tier is a user setting; the family is the image's."""
+    """2026-11-14: Conversions use Basic; alpha selection follows the image."""
 
     def test_the_tier_picks_the_alpha_family_from_the_image(self) -> None:
         from mesh_segmentation_transform.mirror_texture_for_rhd import (
@@ -3731,20 +3731,12 @@ class TextureQualityTierTests(unittest.TestCase):
         self.assertEqual(resolve_bc7_profile("alpha_basic", False), "basic")
         self.assertEqual(resolve_bc7_profile("alpha_basic", True), "alpha_basic")
 
-    def test_the_conversion_setting_is_clamped_to_offered_tiers(self) -> None:
+    def test_future_conversions_ignore_saved_speed_tiers(self) -> None:
         self.assertEqual(core.texture_quality_setting({}), core.DEFAULT_BC7_QUALITY)
-        self.assertEqual(
-            core.texture_quality_setting({"textureQuality": "fast"}), "fast"
-        )
-        self.assertEqual(
-            core.texture_quality_setting({"textureQuality": "alpha_veryfast"}),
-            "veryfast",
-        )
-        # ultrafast and slow are not offered; anything unknown falls back.
-        for rejected in ("ultrafast", "slow", "", None, 7):
+        for rejected in ("basic", "fast", "veryfast", "alpha_fast", "alpha_veryfast", "ultrafast", "slow", "", None, 7):
             self.assertEqual(
                 core.texture_quality_setting({"textureQuality": rejected}),
-                core.DEFAULT_BC7_QUALITY,
+                "basic",
             )
 
     def test_every_offered_tier_has_a_label(self) -> None:

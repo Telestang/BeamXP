@@ -12,6 +12,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from beamxp.hand_drive_ui.parts_workflow import PartsWorkflowMixin
 from beamxp.hand_drive_ui.recommendations_ui import RecommendationsUIMixin
 from beamxp.hand_drive_ui.slots_workflow import SlotsWorkflowMixin
 
@@ -173,12 +174,47 @@ class ModalCommitTests(unittest.TestCase):
         }
         app._side_pair_source_option_maps.return_value = ({"Seat FR": "seat_FR@@b"}, {})
         app._side_pair_partner_ref.return_value = ""
+        app._numbered_side_pair_counterpart.return_value = ""
         app._suggest_side_pair_counterpart.return_value = "seat_FR@@b"
         app._side_pair_ref_part_id = SlotsWorkflowMixin._side_pair_ref_part_id.__get__(app)
         app._default_side_pair_kind.return_value = "Seat"
         app._choose_counterpart_modal.return_value = answer
         app._commit_side_pair.return_value = True
         return app
+
+    def test_missing_numbered_counterpart_is_offered_and_saved_by_slot_path(self):
+        left = "racing_seat@@/dash/seat_FL/race_seat_FL/"
+        right = "racing_seat@@/dash/seat_FR/race_seat_FR/"
+        app = self.make_app(right)
+        app._side_pair_table_context.return_value = {"source_candidates": [
+            {"ref": left, "mesh_id": "racing_seat", "label": "racing_seat #1"},
+            {"ref": "extinguisher", "mesh_id": "extinguisher", "label": "extinguisher"},
+        ]}
+        app._numbered_side_pair_counterpart = SlotsWorkflowMixin._numbered_side_pair_counterpart.__get__(app)
+        app._side_pair_ref = SlotsWorkflowMixin._side_pair_ref
+        app._split_side_pair_ref = SlotsWorkflowMixin._split_side_pair_ref
+        app._mesh_instance_number_for_ref = PartsWorkflowMixin._mesh_instance_number_for_ref.__get__(app)
+        app.mesh_instance_keys_cache = {left: ["L"], right: ["R"]}
+        app._vehicle_mesh_instance_numbering.return_value = {"racing_seat": {"L": 1, "R": 2}}
+        app._mesh_instance_label_for_ref.return_value = "racing_seat #2"
+        app._side_pair_source_option_maps = SlotsWorkflowMixin._side_pair_source_option_maps.__get__(app)
+        self.assertTrue(SlotsWorkflowMixin._choose_and_commit_side_pair(app, left))
+        modal = app._choose_counterpart_modal.call_args.kwargs
+        self.assertEqual(modal["suggested"], right)
+        self.assertEqual(modal["value_by_label"]["racing_seat #2 (not fitted)"], right)
+        self.assertEqual(app._commit_side_pair.call_args.args[0], {"left": left, "right": right, "kind": "seat"})
+
+        del app.mesh_instance_keys_cache[right]
+        self.assertEqual(app._numbered_side_pair_counterpart(left), "")
+        alternate = right.replace("/dash/", "/other_dash/")
+        app.mesh_instance_keys_cache[alternate] = ["R"]
+        self.assertEqual(app._numbered_side_pair_counterpart(left), alternate)
+        app.mesh_instance_keys_cache[alternate] = ["L"]
+        self.assertEqual(app._numbered_side_pair_counterpart(left), "")
+        app.mesh_instance_keys_cache[alternate] = ["R"]
+        app._vehicle_mesh_instance_numbering.return_value["racing_seat"]["third"] = 3
+        app.mesh_instance_keys_cache[right.replace("/dash/", "/another_dash/")] = ["third"]
+        self.assertEqual(app._numbered_side_pair_counterpart(left), "")
 
     def test_the_answer_becomes_a_row(self):
         app = self.make_app("seat_FR@@b")

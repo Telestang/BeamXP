@@ -1,14 +1,55 @@
 """2026-11-05: Optional geometry needs compatible, actually enabled source parts."""
 import copy
 import json
+from concurrent.futures import CancelledError
+
+import pytest
 
 from beamxp import hand_drive_core as core
 from beamxp.optional_fitments import (
+    _can_enable,
     _intern_selection,
     normalize_source_pc,
     optional_fitments,
 )
 from tests.cabin_fixtures import mesh_context
+
+
+def test_component_scope_interning_preserves_values_types_and_isolation_between_selections():
+    table = {"nested": {"offset": 1.5}, "empty": {}}
+    scope = {"$components": table, "$components.nested": table["nested"]}
+    selected = {"part_variables": {"a": dict(scope), "b": dict(scope)},
+                "part_instance_variables": {"c": copy.deepcopy(scope)}}
+    original = copy.deepcopy(selected)
+    pool = {}
+    _intern_selection(selected, pool, {})
+    assert selected == original
+    assert selected["part_variables"]["a"] is selected["part_variables"]["b"]
+    assert selected["part_variables"]["a"] is selected["part_instance_variables"]["c"]
+    changed = copy.deepcopy(original)
+    changed["part_variables"]["a"]["$components"]["nested"]["offset"] = 2.5
+    _intern_selection(changed, pool, {})
+    assert changed["part_variables"]["a"]["$components"]["nested"]["offset"] == 2.5
+    assert selected == original
+
+
+def test_provider_rows_reuse_consumed_scope_but_observe_gate_changes(monkeypatch):
+    from unittest.mock import Mock
+
+    body = mount("main", "panel")
+    body["flexbodies"][1].append({"disable": "$=$components.enabled ~= true"})
+    ctx = fixture({"main": body}, ["panel"])
+    selected = core.selected_parts_for_config(ctx, "base")
+    reader = Mock(wraps=core.iter_resolved_rows)
+    monkeypatch.setattr(core, "iter_resolved_rows", reader)
+    args = core, ctx, selected, "main", {"panel"}
+    assert _can_enable(*args, {"$components.enabled": True}, {})
+    calls = reader.call_count
+    assert _can_enable(*args, {"$components.enabled": True, "$unused": 99}, {})
+    assert reader.call_count == calls
+    assert not _can_enable(*args, {"$components.enabled": False}, {})
+    assert reader.call_count > calls
+    assert _can_enable(*args, {"$components.enabled": True}, {})
 
 
 def fixture(parts, meshes, pc=None):
@@ -108,6 +149,69 @@ def test_distinct_valid_slot_locations_require_review_without_a_guessed_represen
     assert "Multiple source installation" in result.unresolved["optional"]
 
 
+def test_representative_fitment_accepts_one_real_path_without_weakening_recommendation():
+    root = {"slotType": "main", "slots2": [["name", "allowTypes", "denyTypes", "default", "description"],
+        ["left", ["accessory"], [], "", "", {"nodeOffset": {"x": 2}}],
+        ["right", ["accessory"], [], "", "", {"nodeOffset": {"x": -2}}]]}
+    ctx = fixture({"main": root, "part": mount(), "other": mount()}, ["optional"])
+    strict = optional_fitments(core, ctx, {"optional"})
+    assert not strict.witnesses and 'optional' in strict.unresolved
+    shown = optional_fitments(core, ctx, {"optional"}, representative=True)
+    assert len(shown.witnesses) == 1 and not shown.unresolved
+    witness = shown.witnesses[0]
+    assert witness.pc['parts']['/left/'] in {'part', 'other'}
+    assert witness.pc['parts']['/right/'] == ''
+    assert core.selected_node_positions_for_parts(witness.selected, ctx.jbeam_texts, ctx.part_body_index)['a'] == (3, 0, 0)
+    assert optional_fitments(core, ctx, {"optional"}) is strict
+    assert optional_fitments(core, ctx, {"optional"}, representative=True) is shown
+
+
+def test_representative_cancel_does_not_publish_incomplete_inventory():
+    ctx = fixture({'main': mount('main')}, ['optional'])
+    def cancelled():
+        raise CancelledError()
+    with pytest.raises(CancelledError):
+        optional_fitments(core, ctx, {'optional'}, representative=True, cancel_check=cancelled)
+    assert not hasattr(ctx, '_inactive_fitment_inventory')
+
+
+def test_representative_starts_at_equipped_parent_before_unrelated_route_combinations():
+    bodies = {name: {'slotType': 'body', 'slots': [['type','default','description'], ['accessory','','']]}
+              for name in ('a_body', 'b_body', 'z_body')}
+    ctx = fixture({'main': {'slotType': 'main', 'slots': [['type','default','description'], ['body','z_body','']]},
+                   **bodies, 'part': mount()}, ['optional'])
+    result = optional_fitments(core, ctx, {'optional'}, representative=True, max_routes=1)
+    assert len(result.witnesses) == 1 and not result.unresolved
+    witness = result.witnesses[0]
+    assert witness.selected['selected_by_path']['/body/'] == 'z_body'
+    assert witness.overrides == {'/body/accessory/': 'part'}
+
+
+def test_representative_does_not_treat_unresolved_translation_as_zero():
+    body = mount('main')
+    body['flexbodies'][1].append({'pos': {'x': '$unknownPosition', 'y': 0, 'z': 0}})
+    ctx = fixture({'main': body}, ['optional'])
+    result = optional_fitments(core, ctx, {'optional'}, representative=True)
+    assert not result.witnesses and 'optional' in result.unresolved
+
+
+def test_representative_fits_a_provider_for_a_component_table_existence_gate():
+    body = mount('main', slots=[['type','default','description'], ['option','','']])
+    body['flexbodies'][1].append({'disable': '$=$components.accessory == nil'})
+    ctx = fixture({'main': body, 'provider': {'slotType':'option','components':{'accessory':{}}}}, ['optional'])
+    result = optional_fitments(core, ctx, {'optional'}, representative=True)
+    assert result.witnesses and not result.unresolved
+    assert 'provider' in result.witnesses[0].selected['parts']
+
+
+def test_representative_places_neutral_hardware_instead_of_excluding_its_role():
+    ctx = wheel_fixture()
+    strict = optional_fitments(core, ctx, {'optional'})
+    assert 'optional' in strict.excluded_roles
+    result = optional_fitments(core, ctx, {'optional'}, representative=True)
+    assert result.witnesses and not result.excluded_roles
+
+
 def test_attempt_limit_reports_incomplete_coverage_even_with_a_witness():
     root = {"slotType": "main", "slots": [["type", "default", "description"], ["accessory", "", ""]]}
     ctx = fixture({"main": root, "first": mount(mesh="first"), "second": mount(mesh="second")}, ["first", "second"])
@@ -189,6 +293,24 @@ def test_new_parent_keeps_compatible_explicit_descendant_choices():
     result = optional_fitments(core, ctx, {"optional"})
     assert result.witnesses and not result.unresolved
     assert all("valid" in witness.selected["parts"] for witness in result.witnesses)
+
+
+@pytest.mark.parametrize('group', ['mount', 'absent_group'])
+def test_representative_fitment_leaves_missing_child_default_empty_and_revalidates_binding(group):
+    accessory = mount(slots=[["type", "default", "description"], ["child", "absent", ""]])
+    accessory["flexbodies"][1][1] = [group]
+    ctx = fixture({"main": {"slotType": "main", "slots": [["type", "default", "description"], ["accessory", "", ""]]},
+                   "part": accessory}, ["optional"])
+    original = copy.deepcopy(ctx.pc_cache)
+    result = optional_fitments(core, ctx, {"optional"}, representative=True)
+    assert ctx.pc_cache == original
+    assert not optional_fitments(core, ctx, {"optional"}).witnesses
+    if group == 'absent_group':
+        assert not result.witnesses and group in result.unresolved["optional"]
+        return
+    witness, = result.witnesses
+    assert witness.pc["parts"] == witness.overrides == {"/accessory/": "part", "/accessory/child/": ""}
+    assert witness.selected["parts"] == {"main", "part"} and not witness.selected["missing_parts"]
 
 
 def add_config(ctx, name, pc):

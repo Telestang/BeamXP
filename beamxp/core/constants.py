@@ -55,6 +55,7 @@ MODE_MIRROR_STRUCTURAL = "mirrorStructural"
 MODE_REPLACE_SOURCE = "replaceSource"
 MODE_MIRROR_POSITION = "mirrorPosition"
 MODE_TRANSLATE = "translate"
+MODE_FOLLOW = "follow"  # 2026-11-18: Trigger attachment, never a mesh mode.
 MODE_CHOICES = (
     MODE_SKIP,
     MODE_TRANSLATE,

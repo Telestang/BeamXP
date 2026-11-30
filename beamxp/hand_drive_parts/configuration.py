@@ -28,6 +28,7 @@ from beamxp.core.constants import (
     HAND_RHD,
     HAND_UNKNOWN,
     MODE_CHOICES,
+    MODE_FOLLOW,
     MODE_MIRROR,
     MODE_MIRROR_STRUCTURAL,
     MODE_SKIP,
@@ -47,6 +48,7 @@ from beamxp.core.constants import (
     default_user_data_dir,
 )
 from beamxp.core.files import (
+    atomic_write_text_file,
     beamng_game_common_zips,
     clean_dir,
     common_zip_candidates,
@@ -82,6 +84,7 @@ from beamxp.core.portable_paths import (
     resolved_path as resolved_asset_path,
     shareable_path,
 )
+from beamxp.jbeam_structure_tolerance import DEFAULT_TOLERANCE_PERCENT
 from beamxp.plates import generator as plate_generator
 
 
@@ -213,14 +216,20 @@ def normalized_side_pairs(
             continue
         if not bool(entry.get("enabled", True)):
             continue
-        if known_parts is not None and not {base_part_id(left), base_part_id(right)} <= known_parts:
+        kind = str(entry.get("kind") or "part").lower()
+        named_parts = {base_part_id(left)}
+        if kind == "seat_slot":
+            if not left.partition("@@")[2].startswith("/") or not right.startswith("slot:") or not right[5:]:
+                continue
+        else:
+            named_parts.add(base_part_id(right))
+        if known_parts is not None and not named_parts <= known_parts:
             continue
         key = tuple(sorted((left, right)))
         if key in claimed:
             continue
         claimed.add(key)
-        kind = str(entry.get("kind") or "part").lower()
-        if kind not in {"seat", "mirror", "door", "part"}:
+        if kind not in {"seat", "seat_slot", "mirror", "door", "part"}:
             kind = "part"
         pair = {
             "left": left,
@@ -247,7 +256,8 @@ def set_side_pair(
     pairs = [
         pair
         for pair in normalized_side_pairs(conversion.get("sidePairs"))
-        if left not in {pair["left"], pair["right"]} and right not in {pair["left"], pair["right"]}
+        if left not in {pair["left"], pair["right"]}
+        and (kind == "seat_slot" or right not in {pair["left"], pair["right"]})
     ]
     entry: dict[str, object] = {
         "left": left,
@@ -273,7 +283,7 @@ def clear_side_pairs(conversion: dict[str, object]) -> None:
 # and two rows -- "headlights #1", "headlights #2" -- when they do not. Either
 # way the answer travels with the box rather than with a trim's part list.
 TRIGGER_POSITION_PLACES = 3  # a millimetre; finer than any authored offset
-TRIGGER_MODES = (MODE_SKIP, MODE_TRANSLATE, MODE_MIRROR)
+TRIGGER_MODES = (MODE_SKIP, MODE_TRANSLATE, MODE_MIRROR, MODE_FOLLOW)
 # The trigger transforms that actually move the box, and so have a Move X to
 # take. Skip is deliberately absent: it is the mode for leaving a box alone.
 TRIGGER_OFFSET_MODES = frozenset({MODE_TRANSLATE, MODE_MIRROR})
@@ -330,6 +340,9 @@ def normalized_trigger_modes(value: object) -> list[dict[str, object]]:
         if mode not in TRIGGER_MODES:
             continue
         record: dict[str, object] = {"id": key[0], "at": list(key[1]), "mode": mode}
+        # 2026-11-18: Keep the attachment through mode changes and project import.
+        if isinstance(entry.get("host"), str) and entry["host"]:
+            record["host"] = entry["host"]
         # The Move X is kept whatever the transform, exactly as a mesh keeps
         # its translateOffset: flipping a box to Skip to see what it looks like
         # without it, and back, must not silently cost the distance that was
@@ -392,6 +405,7 @@ def set_trigger_mode(
     trigger_id: str,
     position: object,
     mode: str,
+    *, host: str | None = None,
 ) -> None:
     """Record the transform for the box of this id at this position.
 
@@ -409,9 +423,13 @@ def set_trigger_mode(
     record: dict[str, object] = {"id": key[0], "at": list(key[1]), "mode": mode}
     previous = existing.get(key)
     if previous is not None:
+        if previous.get("host"):
+            record["host"] = previous["host"]
         for field in ("offset", "offsetY", "offsetZ"):
             if previous.get(field) is not None:
                 record[field] = previous[field]
+    if host:
+        record["host"] = host
     records.append(record)
     conversion["triggers"] = normalized_trigger_modes(records)
 
@@ -507,15 +525,22 @@ TEXTURE_QUALITY_LABELS = {
 
 
 def normalized_texture_quality(value: object) -> str:
-    """Coerce a saved or imported quality tier to one this build offers."""
-    tier = str(value or "").strip().lower()
-    if tier.startswith("alpha_"):
-        tier = tier[len("alpha_"):]
-    return tier if tier in BC7_QUALITY_TIERS else DEFAULT_BC7_QUALITY
+    """2026-11-14: All conversions use Basic; ignore legacy speed tiers."""
+    return DEFAULT_BC7_QUALITY
 
 
 def texture_quality_setting(conversion: dict[str, object]) -> str:
     return normalized_texture_quality(conversion.get("textureQuality"))
+
+
+def normalized_symmetry_tolerance_percent(value: object) -> float:
+    from beamxp.jbeam_structure_tolerance import normalized_symmetry_tolerance_percent as normalize
+    return normalize(value)
+
+
+def jbeam_fixes_enabled(conversion: dict[str, object]) -> bool:
+    from beamxp.jbeam_structure_tolerance import jbeam_fixes_enabled as enabled
+    return enabled(conversion)
 
 
 def normalized_symmetry_tolerance_mm(value: object) -> float:
@@ -532,27 +557,36 @@ def normalized_symmetry_tolerance_mm(value: object) -> float:
     return value if math.isfinite(value) and value > 0.0 else 0.0
 
 
-def base_conversion_config(context: VehicleContext) -> dict[str, object]:
+def _conversion_global_defaults() -> dict[str, object]:
+    # 2026-11-14: One source for in-memory defaults and omissions in sparse saves.
     return {
-        "toolVersion": TOOL_VERSION,
-        "source": source_summary(context),
-        "variants": default_variant_settings(context),
-        "parts": default_part_settings(context),
         "slotPairs": [],
         "sidePairs": [],
         "triggers": [],
         "plate": plate_generator.default_plate_binding(),
+        "defaultRegistration": "",
         "textureQuality": DEFAULT_BC7_QUALITY,
         "rearWindowSticker": False,
-        "fixJbeamStructures": False,
+        "fixJbeamStructures": True,
         "exhaustReroute": normalized_exhaust_reroute(None),
-        "structureSymmetryToleranceMm": 0.0,
+        "structureSymmetryTolerancePercent": DEFAULT_TOLERANCE_PERCENT,
+    }
+
+
+def base_conversion_config(context: VehicleContext) -> dict[str, object]:
+    parts = default_part_settings(context)
+    return {
+        **_conversion_global_defaults(),
+        "toolVersion": TOOL_VERSION,
+        "source": source_summary(context),
+        "variants": default_variant_settings(context),
+        "parts": parts,
         "delta": {
             "manual": False,
             "magnitude": None,
             "steeringRefs": [
                 object_id
-                for object_id, part in default_part_settings(context).items()
+                for object_id, part in parts.items()
                 if part.get("steeringRef")
             ],
         },
@@ -810,6 +844,7 @@ def merge_with_current_inventory(context: VehicleContext, data: dict[str, object
 
     if isinstance(data.get("plate"), dict):
         merged["plate"] = plate_generator.normalized_plate_binding(data["plate"])
+    merged["defaultRegistration"] = str(data.get("defaultRegistration") or "").strip()
 
     old_parts = data.get("parts", {})
     if isinstance(old_parts, dict):
@@ -836,16 +871,21 @@ def merge_with_current_inventory(context: VehicleContext, data: dict[str, object
     # pin detection off forever: re-run it whenever the merge ends up empty.
     ensure_default_steering_ref(context, merged["parts"])
 
+    from beamxp.instance_transforms import valid_settings
+    overrides = valid_settings(data.get("instanceTransforms"), context.objects)
+    if overrides:
+        merged["instanceTransforms"] = overrides
+
     merged["slotPairs"] = normalized_slot_pairs(data.get("slotPairs"))
     merged["sidePairs"] = normalized_side_pairs(data.get("sidePairs"))
     merged["triggers"] = _migrated_trigger_modes(context, data.get("triggers"))
 
     merged["textureQuality"] = normalized_texture_quality(data.get("textureQuality"))
     merged["rearWindowSticker"] = data.get("rearWindowSticker") is True
-    merged["fixJbeamStructures"] = data.get("fixJbeamStructures") is True
+    merged["fixJbeamStructures"] = jbeam_fixes_enabled(data)
     merged["exhaustReroute"] = normalized_exhaust_reroute(data.get("exhaustReroute"))
-    merged["structureSymmetryToleranceMm"] = normalized_symmetry_tolerance_mm(
-        data.get("structureSymmetryToleranceMm")
+    merged["structureSymmetryTolerancePercent"] = normalized_symmetry_tolerance_percent(
+        data.get("structureSymmetryTolerancePercent")
     )
 
     old_delta = data.get("delta", {})
@@ -923,6 +963,10 @@ def import_matching_conversion(
                 counts["partSkipped"] += 1
         keep_single_steering_ref(context, out["parts"])
     ensure_default_steering_ref(context, out["parts"])
+    from beamxp.instance_transforms import valid_settings
+    overrides = valid_settings(imported.get("instanceTransforms"), context.objects)
+    if overrides:
+        out.setdefault("instanceTransforms", {}).update(overrides)
     imported_pairs = normalized_slot_pairs(imported.get("slotPairs"))
     if imported_pairs:
         out["slotPairs"] = imported_pairs
@@ -937,13 +981,15 @@ def import_matching_conversion(
         counts["triggerModeImported"] = len(imported_triggers)
     if isinstance(imported.get("plate"), dict):
         out["plate"] = plate_generator.normalized_plate_binding(imported["plate"])
+    if "defaultRegistration" in imported:
+        out["defaultRegistration"] = str(imported["defaultRegistration"] or "").strip()
     if "exhaustReroute" in imported:
         out["exhaustReroute"] = normalized_exhaust_reroute(imported["exhaustReroute"])
     if "fixJbeamStructures" in imported:
         out["fixJbeamStructures"] = imported["fixJbeamStructures"] is True
-    if "structureSymmetryToleranceMm" in imported:
-        out["structureSymmetryToleranceMm"] = normalized_symmetry_tolerance_mm(
-            imported["structureSymmetryToleranceMm"]
+    if "structureSymmetryTolerancePercent" in imported or "structureSymmetryToleranceMm" in imported:
+        out["structureSymmetryTolerancePercent"] = normalized_symmetry_tolerance_percent(
+            imported.get("structureSymmetryTolerancePercent")
         )
     return out, counts
 
@@ -955,10 +1001,11 @@ def save_conversion(context: VehicleContext, conversion: dict[str, object]) -> P
     conversion["slotPairs"] = normalized_slot_pairs(conversion.get("slotPairs"))
     conversion["sidePairs"] = normalized_side_pairs(conversion.get("sidePairs"))
     conversion["triggers"] = normalized_trigger_modes(conversion.get("triggers"))
-    conversion["fixJbeamStructures"] = conversion.get("fixJbeamStructures") is True
+    conversion["fixJbeamStructures"] = jbeam_fixes_enabled(conversion)
     conversion["exhaustReroute"] = normalized_exhaust_reroute(conversion.get("exhaustReroute"))
-    conversion["structureSymmetryToleranceMm"] = normalized_symmetry_tolerance_mm(
-        conversion.get("structureSymmetryToleranceMm")
+    conversion.pop("structureSymmetryToleranceMm", None)
+    conversion["structureSymmetryTolerancePercent"] = normalized_symmetry_tolerance_percent(
+        conversion.get("structureSymmetryTolerancePercent")
     )
     variants = conversion.get("variants", {})
     if isinstance(variants, dict):
@@ -975,7 +1022,6 @@ def save_conversion(context: VehicleContext, conversion: dict[str, object]) -> P
     conversion["source"] = source_summary(context)
 
     document = json.dumps(plate_document(conversion), indent=2)
-    write_text_file(plates_path(context), document, encoding="utf-8")
 
     # What reaches the disk: the decisions, not the defaults, and no plate
     # designs. The in-memory conversion is left exactly as the caller has it.
@@ -987,8 +1033,23 @@ def save_conversion(context: VehicleContext, conversion: dict[str, object]) -> P
     saved["configFormat"] = CONVERSION_FORMAT
     saved["parts"] = sparse_part_settings(context, conversion)
     saved["variants"] = sparse_variant_settings(context, conversion)
+    # 2026-11-14: The loader reconstructs defaults and derives steeringRefs
+    # from parts. Preserve every non-default override, including dormant ones.
+    for key, default in _conversion_global_defaults().items():
+        if saved.get(key) == default:
+            saved.pop(key, None)
+    if isinstance(delta, dict):
+        saved_delta = {key: value for key, value in delta.items()
+                       if key != "steeringRefs" and not (key == "manual" and value is False)
+                       and not (key == "magnitude" and value is None)}
+        if saved_delta:
+            saved["delta"] = saved_delta
+        else:
+            saved.pop("delta", None)
     path = conversion_path(context)
-    write_text_file(path, json.dumps(saved, indent=2), encoding="utf-8")
+    recipe = json.dumps(saved, indent=2)
+    atomic_write_text_file(plates_path(context), document, encoding="utf-8")
+    atomic_write_text_file(path, recipe, encoding="utf-8")
     return path
 
 
@@ -1064,4 +1125,4 @@ def set_slot_pair(conversion: dict[str, object], slot_type: str, partner: str) -
     conversion["slotPairs"] = normalized_slot_pairs(pairs)
 
 
-__all__ = ['normalized_slot_pairs', 'normalized_symmetry_tolerance_mm', 'normalized_side_pairs', 'set_side_pair', 'clear_side_pairs', 'TRIGGER_MODES', 'TRIGGER_OFFSET_MODES', 'trigger_position_key', 'trigger_offset_value', 'normalized_trigger_modes', 'trigger_mode_map', 'trigger_offset_map', 'set_trigger_mode', 'set_trigger_offset', 'clear_trigger_mode', 'clear_trigger_modes', 'active_slot_pairs', 'slot_pair_partner', 'set_slot_pair', 'default_part_setting', 'default_part_settings', 'default_variant_settings', 'variant_build_mode', 'set_variant_build_mode', 'BC7_QUALITY_TIERS', 'DEFAULT_BC7_QUALITY', 'TEXTURE_QUALITY_LABELS', 'normalized_texture_quality', 'texture_quality_setting', 'base_conversion_config', 'conversion_path', 'plates_path', 'read_plate_document', 'plate_document', 'apply_plate_document', 'portable_asset_path', 'resolved_asset_path', 'shareable_path', 'source_summary', 'map_asset_paths', 'sparse_part_settings', 'sparse_variant_settings', 'CONVERSION_FORMAT', 'PART_SETTING_KEYS', 'VARIANT_SETTING_KEYS', 'load_or_create_conversion', 'merge_with_current_inventory', 'import_matching_conversion', 'save_conversion', 'load_app_settings', 'save_app_settings']
+__all__ = ['normalized_symmetry_tolerance_percent', 'jbeam_fixes_enabled', 'normalized_slot_pairs', 'normalized_symmetry_tolerance_mm', 'normalized_side_pairs', 'set_side_pair', 'clear_side_pairs', 'TRIGGER_MODES', 'TRIGGER_OFFSET_MODES', 'trigger_position_key', 'trigger_offset_value', 'normalized_trigger_modes', 'trigger_mode_map', 'trigger_offset_map', 'set_trigger_mode', 'set_trigger_offset', 'clear_trigger_mode', 'clear_trigger_modes', 'active_slot_pairs', 'slot_pair_partner', 'set_slot_pair', 'default_part_setting', 'default_part_settings', 'default_variant_settings', 'variant_build_mode', 'set_variant_build_mode', 'BC7_QUALITY_TIERS', 'DEFAULT_BC7_QUALITY', 'TEXTURE_QUALITY_LABELS', 'normalized_texture_quality', 'texture_quality_setting', 'base_conversion_config', 'conversion_path', 'plates_path', 'read_plate_document', 'plate_document', 'apply_plate_document', 'portable_asset_path', 'resolved_asset_path', 'shareable_path', 'source_summary', 'map_asset_paths', 'sparse_part_settings', 'sparse_variant_settings', 'CONVERSION_FORMAT', 'PART_SETTING_KEYS', 'VARIANT_SETTING_KEYS', 'load_or_create_conversion', 'merge_with_current_inventory', 'import_matching_conversion', 'save_conversion', 'load_app_settings', 'save_app_settings']

@@ -4,14 +4,18 @@ from __future__ import annotations
 import copy
 import json
 import zipfile
+from contextlib import nullcontext
 from dataclasses import fields
+from types import SimpleNamespace
 from unittest.mock import patch
+from xml.etree.ElementTree import ParseError, tostring
 
 import numpy as np
 import pytest
 
 from beamxp import hand_drive_core as core
 from beamxp import mesh_preview
+from beamxp.hand_drive_ui import recommendation_archives as archive_module
 from beamxp.hand_drive_ui import recommendation_fitment_context as fitment_module
 from beamxp.hand_drive_ui.recommendation_fitment_context import (
     _resolved_array,
@@ -76,10 +80,12 @@ def fixture(tmp_path, kind="prop", *, repeated=False, enabled=True):
 
 
 @pytest.mark.parametrize("kind", ["prop", "flex"])
-def test_equipped_geometry_matches_actual_cpu_preview_with_units_hierarchy_and_rotation(tmp_path, kind):
+@pytest.mark.parametrize("reuse_archives", [False, True])
+def test_equipped_geometry_matches_actual_cpu_preview_with_units_hierarchy_and_rotation(tmp_path, kind, reuse_archives):
     ctx, witness, dae = fixture(tmp_path, kind)
     before = {field.name: copy.deepcopy(getattr(ctx, field.name)) for field in fields(ctx)}
-    result = fitment_context(core, ctx, witness)
+    with archive_module.source_archive_session(ctx) if reuse_archives else nullcontext():
+        result = fitment_context(core, ctx, witness)
     assert result.meshes == {"control"}
     assert not result.unresolved
     assert source_context(result.context) is result.context
@@ -101,6 +107,89 @@ def test_equipped_geometry_matches_actual_cpu_preview_with_units_hierarchy_and_r
     for field in fields(ctx):
         assert getattr(ctx, field.name) == before[field.name]
     assert fitment_context(core, ctx, witness) is result
+
+
+def test_archive_session_reads_multiple_daes_once_and_reopens_changed_source(tmp_path, monkeypatch):
+    source = tmp_path / "shared.zip"
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("first.dae", DAE)
+        archive.writestr("second.dae", DAE.replace('id="control"', 'id="other"'))
+    opened = []
+
+    def open_archive(path):
+        archive = zipfile.ZipFile(path)
+        opened.append(archive)
+        return archive
+
+    monkeypatch.setattr(archive_module, "ZipFile", open_archive)
+    context = SimpleNamespace()
+    with archive_module.source_archive_session(context):
+        read = context._recommendation_dae_reader
+        stamp = fitment_module._file_stamp(source)
+        for path in ("first.dae", "second.dae"):
+            assert tostring(read(source, path, stamp).getroot()) == tostring(core.parse_dae(source, path).getroot())
+        assert len(opened) == 1 and opened[0].fp is not None
+        read(source, "first.dae", (str(source), stamp[1] + 1, stamp[2]))
+        assert len(opened) == 2 and opened[0].fp is None
+        assert opened[1].fp is not None
+    assert all(archive.fp is None for archive in opened)
+    assert not hasattr(context, "_recommendation_dae_reader")
+
+
+def test_archive_session_limits_handles_and_cleans_up_after_bad_xml(tmp_path, monkeypatch):
+    sources = [tmp_path / f"source-{i}.zip" for i in range(5)]
+    for source in sources:
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("valid.dae", DAE)
+            archive.writestr("broken.dae", "<COLLADA>")
+    opened = []
+
+    def open_archive(path):
+        archive = zipfile.ZipFile(path)
+        opened.append(archive)
+        return archive
+
+    monkeypatch.setattr(archive_module, "ZipFile", open_archive)
+    previous = object()
+    context = SimpleNamespace(_recommendation_dae_reader=previous)
+    with pytest.raises(ParseError), archive_module.source_archive_session(context):
+        read = context._recommendation_dae_reader
+        for source in sources:
+            read(source, "valid.dae", fitment_module._file_stamp(source))
+        assert opened[0].fp is None
+        assert sum(archive.fp is not None for archive in opened) == 4
+        read(sources[-1], "broken.dae", fitment_module._file_stamp(sources[-1]))
+    assert context._recommendation_dae_reader is previous
+    assert all(archive.fp is None for archive in opened)
+
+
+def test_private_fitments_reuse_source_component_index_and_recheck_replaced_source(tmp_path, monkeypatch):
+    from beamxp import component_meshes
+
+    context, witness, _ = fixture(tmp_path)
+    read = component_meshes.component_mesh_index
+    reads = []
+
+    def counted(bodies):
+        reads.append(tuple(bodies))
+        return read(bodies)
+
+    monkeypatch.setattr(component_meshes, "component_mesh_index", counted)
+    first, _ = fitment_module._private_context(core, context, witness)
+    second, _ = fitment_module._private_context(core, context, witness)
+    assert first.part_body_index is not context.part_body_index
+    assert second.part_body_index is not first.part_body_index
+    assert core.part_mesh_names_for_context(first, "mount") == {"control"}
+    assert core.part_mesh_names_for_context(second, "mount") == {"control"}
+    assert len(reads) == 1
+    body = json.dumps({"slotType": "accessory", "components": {"mesh": "other"},
+                       "flexbodies": [["mesh", "[group]:"], ["$=$components.mesh", ["mount"]]]})
+    context.part_body_index = {**context.part_body_index, "accessory": (body, "extra.jbeam")}
+    third, _ = fitment_module._private_context(core, context, witness)
+    assert "other" in core.part_mesh_names_for_context(third, "accessory")
+    assert len(reads) == 2
+    assert "accessory" not in first.part_body_index
+    assert core.part_mesh_names_for_context(first, "mount") == {"control"}
 
 
 def test_distinct_instanced_placements_are_not_averaged(tmp_path):
@@ -274,13 +363,15 @@ def test_known_instance_cannot_hide_another_unknown_placement_of_same_mesh(tmp_p
     assert geometry_for_ids(result.context, ["control"]) == {}
 
 
-def test_source_archive_change_invalidates_same_witness_and_part_geometry(tmp_path):
+@pytest.mark.parametrize("reuse_archives", [False, True])
+def test_source_archive_change_invalidates_same_witness_and_part_geometry(tmp_path, reuse_archives):
     ctx, witness, _dae = fixture(tmp_path)
-    first = fitment_context(core, ctx, witness)
-    before = geometry_for_ids(first.context, ["control"])["control"]["triangles"].copy()
-    with zipfile.ZipFile(ctx.objects["control"].dae_source_zip, "w") as archive:
-        archive.writestr("common.dae", DAE.replace('0 0 0 20 0 0 0 10 5', '0 0 0 40 0 0 0 10 5'))
-    second = fitment_context(core, ctx, witness)
+    with archive_module.source_archive_session(ctx) if reuse_archives else nullcontext():
+        first = fitment_context(core, ctx, witness)
+        before = geometry_for_ids(first.context, ["control"])["control"]["triangles"].copy()
+        with zipfile.ZipFile(ctx.objects["control"].dae_source_zip, "w") as archive:
+            archive.writestr("common.dae", DAE.replace('0 0 0 20 0 0 0 10 5', '0 0 0 40 0 0 0 10 5'))
+        second = fitment_context(core, ctx, witness)
     after = geometry_for_ids(second.context, ["control"])["control"]["triangles"]
     assert first is not second
     assert not np.allclose(before, after)

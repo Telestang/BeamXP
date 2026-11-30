@@ -24,9 +24,39 @@ shading through the existing rear-material exporter.
 successful native-Skia in-game checks. Templates explicitly request normals and
 map the strength slider to relief 0–8; metallic retains the established fallback.
 `scripts/check_plate_load.py` checks it against a supplied game installation.
-Unknown meshes, missing placements, conflicting overrides, ambiguous separation
-and parts owning both ends are left untouched, with a reason in `beamng.log`.
-Rear-only layouts are not yet supported.
+2026-11-25: Separated ends use their resolved positions along the vehicle's
+forward axis. A single fitted plate, or a cluster within one metre, uses the
+direction its printed face points after the flexbody and node transforms. The
+shared meshes in the catalog carry their print on local −Y. A rear-facing plate
+gets rear artwork even when the front mount is empty. A front-facing plate
+keeps the native format. A cluster must face the same end, within 45 degrees
+of the longitudinal axis. Ambiguous placements and conflicting overrides
+leave the original parts in place and log a reason. Unknown meshes are skipped.
+
+## Coupled trailer plates
+
+2026-11-16: `beamxpTrailerPlates.lua` reads the live connections maintained by
+`core/vehicles.lua::onCouplerAttached/onCouplerDetached` after event dispatch.
+`core/trailerRespawn.lua::getConfigType` identifies trailers from config/model
+metadata. A trailer or trailer chain with one towing vehicle repeats that
+vehicle's selected BeamXP rear artwork and current registration. Multiple towing
+vehicles are ambiguous and leave the trailer on its own design.
+
+The hook maps the emitted `bhdc-rear-*` artwork onto the trailer's existing
+`52-11`, `30-15` or BeamXP rear texture formats using
+`core/skiaTemplate.lua::renderToVehicle`. It preserves template layout, backgrounds,
+normal maps and emboss without replacing parts, meshes or materials. Other format
+IDs remain unchanged. Changes to the towing vehicle's plate and vehicle reloads
+refresh the attached trailer; detachment, deletion of the towing vehicle, or
+selection of a native design restores the trailer's own plate. Saved configs and
+the trailer's own registration/design fields stay intact throughout.
+
+Library and vehicle exports include the hook. The library export fingerprint
+includes a runtime revision so updated Lua can reuse the cached artwork.
+Existing installed archives need re-exporting. Tests in
+`tests/test_trailer_plates.py` cover the Lua lifecycle with optional `lupa`.
+Its separate `scripts/beamxpTrailerPlates/modScript.lua` startup path also loads
+alongside older conversions that supply the original plate-loader startup file.
 
 Library and standalone vehicle exports carry identical runtime assets, material
 definitions and the existing default-design rear-format fallback. New library

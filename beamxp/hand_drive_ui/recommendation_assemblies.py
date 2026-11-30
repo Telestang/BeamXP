@@ -63,6 +63,7 @@ class AssemblyEvidence:
     remote_actuator_meshes: frozenset[str] = frozenset()
     mechanical_steering_meshes: frozenset[str] = frozenset()
     mechanical_steering_sources: dict[str, frozenset[str]] = field(default_factory=dict)
+    console_mounts_by_powertrain_part: dict[str, dict[str, bool]] = field(default_factory=dict)
 
     def configs(self, mesh):
         return frozenset(c for d in self.declarations_by_mesh.get(mesh, ()) for c in d.configs)
@@ -77,7 +78,7 @@ _DRIVER_ACTIONS = frozenset({
 })
 _PEDAL_FUNCS = frozenset({"brake", "throttle", "clutch"})
 _PASSIVE_FUNCS = frozenset({"", "dummy", "0"})
-_SECTIONS = ("nodes", "flexbodies", "props", "controller", "triggers2", "triggerEventLinks2", "hydros", "torsionHydros")
+_SECTIONS = ("nodes", "flexbodies", "props", "controller", "triggers2", "triggerEventLinks2", "hydros", "torsionHydros", "powertrain")
 _STRUCTURAL_KEYS = frozenset({
     "id", "group", "mesh", "[group]:", "idRef:", "idX:", "idY:", "func", "disable",
     "fileName", "rearSteeringOutputElectricsName", "inputAction", "triggerId:triggers2",
@@ -96,8 +97,9 @@ def _part_tables(context, part):
             tables[section] = ()
             continue
         text = core.part_named_array_for_context(context, part, section) or "[]"
+        keys = {"type", "name", "disable"} if section == "powertrain" else _STRUCTURAL_KEYS
         tables[section] = tuple(
-            {key: value for key, value in row.items() if key in _STRUCTURAL_KEYS}
+            {key: value for key, value in row.items() if key in keys}
             for row in core.iter_jbeam_table_rows(text)
         )
     return tables
@@ -168,6 +170,26 @@ def _instance_tables(tables, selected, instance, variables=None):
     return result
 
 
+def _shares_console_mount(context, visual, control, nodes):
+    if control.nodes <= visual.nodes:
+        return True
+    # 2026-11-29: The ETK-I lever references ungrouped bodyshell nodes. Its
+    # bezel binds to other nodes on that same shell. Confirm both the external
+    # support owner and local placement before borrowing the lever's role.
+    if (visual.section != "flexbodies" or not visual.nodes or visual.owned_nodes
+            or visual.placed or control.placed or visual.mesh in context.variant_dependent_meshes
+            or control.mesh in context.variant_dependent_meshes or any(nodes[n][1] for n in control.nodes)):
+        return False
+    owners = {nodes[n][0] for n in control.nodes}
+    shared_groups = {g for n in visual.nodes if nodes[n][0] in owners for g in nodes[n][1]}
+    if len(owners) != 1 or not set(visual.groups) <= shared_groups:
+        return False
+    source = context.preview_by_id.get(control.mesh, {}).get("bounds")
+    target = context.preview_by_id.get(visual.mesh, {}).get("bounds")
+    return source is not None and target is not None and len(source) == len(target) == 2 and all(
+        source[0][axis] <= target[1][axis] and target[0][axis] <= source[1][axis] for axis in range(3))
+
+
 def assembly_evidence(context, config_names=()):
     """Topology for actual selected part occurrences, cached on the context."""
     index = getattr(context, "part_body_index", {})
@@ -191,6 +213,7 @@ def assembly_evidence(context, config_names=()):
     declarations, parents, all_nodes = {}, {}, {}
     part_configs, meshes_by_part = defaultdict(set), defaultdict(set)
     panels, remote_parts, mechanical_roots = {}, set(), defaultdict(set)
+    console_mounts = {}
     for config in configs or ("",):
         if config:
             try:
@@ -242,13 +265,17 @@ def assembly_evidence(context, config_names=()):
                 node = row.get("id")
                 if isinstance(node, str) and node and not _contains_expression(row):
                     nodes[node] = (part, tuple(sorted(core.jbeam_group_names(row.get("group")))))
-        for node, (_owner, groups) in nodes.items():
+        # 2026-11-11: Index the final owner after all duplicate IDs have been
+        # resolved. Every part otherwise rescans the entire vehicle's nodes.
+        nodes_by_part = defaultdict(set)
+        for node, (owner, groups) in nodes.items():
+            nodes_by_part[owner].add(node)
             for group in groups:
                 group_nodes[group].add(node)
         all_nodes[config] = nodes
 
         for part, resolved in instance_rows:
-            own_nodes = {node for node, (owner, _groups) in nodes.items() if owner == part}
+            own_nodes = nodes_by_part[part]
             visuals = []
             for section in ("flexbodies", "props"):
                 for row_index, row in enumerate(resolved[section]):
@@ -270,6 +297,17 @@ def assembly_evidence(context, config_names=()):
                     declarations.setdefault(fact, set()).add(config)
                     meshes_by_part[part].add(mesh)
                     visuals.append(fact)
+            if visuals and any(device.get("type") and device.get("name") for device in resolved["powertrain"]):
+                # 2026-11-29: powertrain.lua/init reads the devices; meshs.lua/processProps
+                # and processFlexbodies place the selector and its housing on their own
+                # nodes. A gearbox part can also declare the casing on a separate mount.
+                mounts = console_mounts.setdefault(part, {})
+                controls = [d for d in visuals if d.section == "props" and len(d.nodes) == 3
+                            and not d.unresolved and not d.repeated_owner and prop_func_role({d.func}) == "centre"]
+                for d in visuals:
+                    supported = not d.unresolved and not d.repeated_owner and any(
+                        _shares_console_mount(context, d, control, nodes) for control in controls)
+                    mounts[d.mesh] = mounts.get(d.mesh, True) and supported
             # 2026-11-05: rearWheelSteering.lua/init chooses the output channel;
             # its updateGFXFeedForward drives an auxiliary axle, not the wheel.
             if any(row.get("fileName") == "steering/rearWheelSteering" for row in resolved["controller"]):
@@ -307,6 +345,7 @@ def assembly_evidence(context, config_names=()):
         tuple(replace(panel, configs=frozenset(scope)) for panel, scope in panels.items()), remote,
     )
     result.mechanical_steering_sources = _mechanical_sources(result, mechanical_roots)
+    result.console_mounts_by_powertrain_part = console_mounts
     result.mechanical_steering_meshes = frozenset(result.mechanical_steering_sources)
     context._recommendation_assembly_evidence = (key, result)
     return result

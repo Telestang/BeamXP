@@ -99,6 +99,33 @@ class GeneratedPartIdentityTests(unittest.TestCase):
         self.assertEqual(second, first)
 
 
+def test_follow_clone_plan_preserves_stock_or_scopes_changed_placement(monkeypatch):
+    from beamxp.trigger_follow import FollowOwner
+
+    trigger = [['id', 'idRef:', 'idX:', 'idY:', 'type', 'size'],
+               ['release', 'ref', 'x', 'y', 'sphere', .1]]
+    panel = json.dumps({'panel': {'slotType': 'panel', 'triggers2': trigger,
+                                 'flexbodies': [['mesh', '[group]:', 'nonFlexMaterials'], ['control', []]]}})[1:-1]
+    index = {'car': (part('car', 'main', 'Car', (('panel', 'panel'),)), 'car.jbeam'),
+             'panel': (panel, 'panel.jbeam')}
+    selected = {'parts': {'car', 'panel'}, 'main_part': 'car'}
+    context = context_with_parts(index, selected)
+    positions = {'ref': (1., 0., 0.), 'x': (2., 0., 0.), 'y': (1., 1., 0.)}
+    attached = FollowOwner({'mode': 'skip', 'transform': core.identity_matrix()})
+    monkeypatch.setattr(generation_impl, 'trigger_modes_for_part', lambda *a, **kw: {'release': attached})
+
+    def plan(config, modes=None):
+        return generation_impl._generated_clone_plan(context, selected, core.HAND_RHD, config,
+                                                     modes or {}, {}, set(), positions, conversion={})
+
+    assert plan('first') == {}
+    # 2026-11-21: A no-op Follow must not suppress a separate mesh correction.
+    assert 'panel' in plan('first', {'control': core.MODE_MIRROR})
+    attached.data['mode'] = 'translate'
+    attached.data['transform'][0][3] = -.4
+    assert plan('first')['panel'] != plan('second')['panel']
+
+
 class GeneratedRootSlotDefaultTests(unittest.TestCase):
     def test_slots_defaults_can_point_at_generated_children(self) -> None:
         array_text = (
@@ -1089,14 +1116,21 @@ class EquivalentPartsKeepSwapMeshOutputTests(unittest.TestCase):
             generated_pc = core.read_json_file(output_vehicle_dir / "trim_rhd.pc")
 
         relocated = core.relocated_part_name("mirror_L_basic", core.HAND_RHD, "mirror_R")
-        self.assertEqual(generated_pc["parts"]["mirror_R"], relocated)
-        self.assertEqual(generated_pc["parts"]["mirror_L"], "mirror_L_full_xp_rhd")
+        # 2026-11-21: Both mirror branches now belong to the root conversion;
+        # scoped child slots keep the relocated choice inside that family.
+        self.assertEqual(generated_pc["mainPartName"], "car_xp_rhd")
+        self.assertEqual(generated_pc["parts"]["mirror_R_xp_rhd"], relocated)
+        self.assertEqual(generated_pc["parts"]["mirror_L_xp_rhd"], "mirror_L_full_xp_rhd")
         relocated_body = generated_jbeam.split(f'"{relocated}"', 1)[1].split('"slotType"', 2)[1]
         self.assertIn('["mirror_R_xp_rhd"', relocated_body)
         self.assertNotIn('["mirror_L_xp_rhd"', relocated_body)
         # 2026-10-25: Both L variants use the same breakGroup. The relocated
         # basic mirror must not share it with the full L mirror fitted beside it.
         document = core.parse_beamng_json(generated_jbeam, label="relocated mirrors")
+        # 2026-11-21: Relocating the selected basic mirror must also leave a
+        # configured counterpart available in the original slot's picker.
+        optional_left = document['mirror_L_basic_xp_rhd']
+        self.assertEqual(optional_left['flexbodies'][1][0], 'mirror_L_xp_rhd')
         left_group = document["mirror_L_full_xp_rhd"]["beams"][1][2]["breakGroup"]
         right_group = document[relocated]["beams"][1][2]["breakGroup"]
         self.assertEqual(left_group, "banana")

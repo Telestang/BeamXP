@@ -3,6 +3,40 @@
 import pickle
 from collections import OrderedDict
 
+from beamxp.optional_preview_cache import FITMENT_VERSION, INVENTORY_VERSION
+
+
+def capture_placements(context):
+    """2026-11-19: Carry bounded source-only results between preview passes."""
+    return {
+        'source': getattr(context, '_preparation_source_key', None),
+        'assemblies': getattr(context, '_preview_source_assemblies', None),
+        'inventory': getattr(context, '_inactive_mesh_inventory', None),
+        'fitments': getattr(context, '_inactive_fitment_inventory', None),
+    }
+
+
+def adopt_placements(context, cached):
+    # 2026-11-19: No correction decisions cross this boundary. Source bytes
+    # must match exactly before rebasing caches keyed by interpreter-local IDs.
+    source = getattr(context, '_preparation_source_key', None)
+    if not cached or source is None or cached.get('source') != source:
+        return
+    for name, field, version in (('_inactive_mesh_inventory', 'inventory', INVENTORY_VERSION),
+                                 ('_inactive_fitment_inventory', 'fitments', FITMENT_VERSION)):
+        record = cached.get(field)
+        if record is not None and record[0][0] == version:
+            key, value = record
+            key = (version, id(context.part_body_index), len(context.part_body_index), id(context.objects), *key[4:])
+            setattr(context, name, (key, value))
+    if (incoming := cached.get('assemblies')) is not None:
+        current = getattr(context, '_preview_source_assemblies', None)
+        records = OrderedDict(current[1]) if current is not None and current[0] == incoming[0] else OrderedDict()
+        records.update(incoming[1])
+        while len(records) > 16:
+            records.popitem(last=False)
+        context._preview_source_assemblies = incoming[0], records
+
 
 class PreviewSourceAssembly:
     """A source snapshot and bounded, private results for its preview PCs."""

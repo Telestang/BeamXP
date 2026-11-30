@@ -30,10 +30,20 @@ def write_dae(path, mesh, name):
     asset = ET.SubElement(root, 'asset')
     ET.SubElement(asset, 'unit', name='meter', meter='1')
     ET.SubElement(asset, 'up_axis').text = 'Z_UP'
+    effects = ET.SubElement(root, 'library_effects')
     materials = ET.SubElement(root, 'library_materials')
     names = sorted(set(mesh.materials))
     for index, material in enumerate(names):
-        ET.SubElement(materials, 'material', id=f'material{index}', name=material)
+        # 2026-11-09: Native import during meshs.lua/process requestMeshCommit
+        # crashes on a material without instance_effect. Isolated Percheron
+        # import passes with this profile_COMMON/lambert declaration. Preserve
+        # the name so the authored game material still supplies its textures.
+        effect = ET.SubElement(effects, 'effect', id=f'effect{index}')
+        technique = ET.SubElement(ET.SubElement(effect, 'profile_COMMON'), 'technique', sid='common')
+        diffuse = ET.SubElement(ET.SubElement(technique, 'lambert'), 'diffuse')
+        ET.SubElement(diffuse, 'color').text = '0.8 0.8 0.8 1'
+        entry = ET.SubElement(materials, 'material', id=f'material{index}', name=material)
+        ET.SubElement(entry, 'instance_effect', url=f'#effect{index}')
     library = ET.SubElement(root, 'library_geometries')
     geometry = ET.SubElement(library, 'geometry', id='pipe-mesh', name=name)
     data = ET.SubElement(geometry, 'mesh')

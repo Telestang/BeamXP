@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from .config_persistence import configuration_locked
+from beamxp.instance_transforms import edit_settings, edit_target, is_target, row_settings
+
 from .shared import *
 
 
@@ -7,6 +10,8 @@ class PartEditingMixin:
     """Part-table interaction, inline editors, modes, offsets, visibility, and manual delta editing."""
 
     def _part_click(self, event: tk.Event) -> None:
+        if configuration_locked(self):
+            return None
         self._note_selection_modifier(event)
         self._close_tree_combo_editor()
         if not self._tree_body_click(self.part_tree, event):
@@ -15,6 +20,11 @@ class PartEditingMixin:
         column = self.part_tree.identify_column(event.x)
         if not item:
             return None
+        self._steering_ref_click_consumed = None
+        if getattr(self, "_steering_ref_picking", False):
+            self._steering_ref_click_consumed = item
+            self._pick_steering_ref_mesh(self._part_row_mesh_id(item))
+            return "break"
         if getattr(self, "_exhaust_picking", False):
             self._pick_exhaust_mesh(self._part_row_mesh_id(item))
             return "break"
@@ -27,7 +37,7 @@ class PartEditingMixin:
             return "break"
         object_id = self._part_row_mesh_id(item)
         name = self._tree_column_name(self.part_tree, column)
-        if name in {"visible", "solo", "mode", "textureCorrection", "source", "children", "offset", "offsetY", "offsetZ", "steering"}:
+        if name in {"visible", "solo", "mode", "textureCorrection", "source", "children", "offset", "offsetY", "offsetZ"}:
             self._select_row_for_edit("parts", item)
         child_override = self._part_child_override(item)
         if child_override and name in {"mode", "source", "children", "offset", "offsetY", "offsetZ"}:
@@ -40,7 +50,7 @@ class PartEditingMixin:
             self._toggle_part_bool(object_id, "viewerSolo")
             return "break"
         if name == "mode":
-            current = mode_label(str(self._get_part_setting(object_id, "mode", core.MODE_SKIP)))
+            current = mode_label(str(self._get_part_setting(edit_target(self, item), "mode", core.MODE_SKIP)))
             replace_label = mode_label(core.MODE_REPLACE_SOURCE)
             disabled = set()
             disabled_message = "Replace Source needs another part that fits this slot"
@@ -65,18 +75,18 @@ class PartEditingMixin:
             self._toggle_texture_correction(object_id, item)
             return "break"
         if name == "source":
-            mode = self._get_part_setting(object_id, "mode", core.MODE_SKIP)
+            mode = self._get_part_setting(edit_target(self, item), "mode", core.MODE_SKIP)
             if mode == core.MODE_MIRROR_STRUCTURAL:
                 source_id = self._choose_structural_source(object_id)
             elif mode == core.MODE_REPLACE_SOURCE:
                 candidates = self._replace_source_candidate_ids(object_id, item)
-                existing = str(self._get_part_setting(object_id, "mirrorSource", "") or "")
+                existing = str(self._get_part_setting(edit_target(self, item), "mirrorSource", "") or "")
                 if existing and existing in self.context.objects and existing != object_id and existing not in candidates:
                     candidates.append(existing)
                 if not candidates:
                     self.status_var.set("Replace Source needs another part that fits this slot")
                     return "break"
-                current = self._swap_source_label(object_id)
+                current = self._part_display_label(existing) if existing else ""
                 label_universe = [object_id, *candidates]
                 labels = self._part_option_label_map(label_universe)
                 value_by_label = {labels[candidate]: candidate for candidate in candidates}
@@ -87,7 +97,7 @@ class PartEditingMixin:
                     column,
                     list(value_by_label),
                     label_by_value.get(existing, current if current in value_by_label else next(iter(value_by_label))),
-                    lambda value: self._set_replace_source(object_id, value_by_label[value]),
+                    lambda value: self._set_replace_source(edit_target(self, item), value_by_label[value]),
                 )
                 return "break"
             else:
@@ -95,37 +105,44 @@ class PartEditingMixin:
                 return "break"
             if source_id:
                 if mode == core.MODE_MIRROR_STRUCTURAL:
-                    self._set_structural_pair(object_id, source_id)
+                    self._set_structural_pair(edit_target(self, item), source_id)
             return "break"
         if name == "children":
-            self._toggle_include_children(object_id)
+            self._toggle_include_children(edit_target(self, item))
             return "break"
         if name in {"offset", "offsetY", "offsetZ"}:
             axis = {"offset": "X", "offsetY": "Y", "offsetZ": "Z"}[name]
-            if self._get_part_setting(object_id, "mode", core.MODE_SKIP) not in OFFSET_MODES:
+            if self._get_part_setting(edit_target(self, item), "mode", core.MODE_SKIP) not in OFFSET_MODES:
                 self.status_var.set(f"Δ{axis} only applies to Move and Mirror")
                 return "break"
             self._edit_tree_entry(
                 self.part_tree,
                 item,
                 column,
-                offset_label(self._get_part_setting(object_id, "translateOffset" + (axis if axis != "X" else ""), None)),
+                offset_label(self._get_part_setting(edit_target(self, item), "translateOffset" + (axis if axis != "X" else ""), None)),
                 lambda value: self._set_part_offset(object_id, value) if axis == "X" else self._set_part_offset(object_id, value, axis),
             )
-            return "break"
-        if name == "steering":
-            self._set_single_steering_ref(object_id)
             return "break"
         # "active" is read-only, and #0/coords fall through to default row select.
         return None
 
     def _part_double_click(self, event: tk.Event) -> None:
+        if configuration_locked(self):
+            return "break"
         if not self._tree_body_click(self.part_tree, event):
             return None
         item = self.part_tree.identify_row(event.y)
         column = self.part_tree.identify_column(event.x)
         if not item:
             return
+        # 2026-11-10: The first click commits a pick; consume its double-click
+        # too so clicking an offset cell cannot immediately open an editor.
+        if getattr(self, "_steering_ref_click_consumed", None) == item:
+            self._steering_ref_click_consumed = None
+            return "break"
+        if getattr(self, "_steering_ref_picking", False):
+            self._pick_steering_ref_mesh(self._part_row_mesh_id(item))
+            return "break"
         if getattr(self, "_exhaust_picking", False):
             self._pick_exhaust_mesh(self._part_row_mesh_id(item))
             return "break"
@@ -140,17 +157,20 @@ class PartEditingMixin:
         if name == "mode":
             return "break"
         elif name in {"offset", "offsetY", "offsetZ"}:
+            # 2026-11-26: Consume the double-click as well as the first click.
+            # The filter's application-wide click handler can refocus the tree.
             axis = {"offset": "X", "offsetY": "Y", "offsetZ": "Z"}[name]
-            if self._get_part_setting(object_id, "mode", core.MODE_SKIP) not in OFFSET_MODES:
+            if self._get_part_setting(edit_target(self, item), "mode", core.MODE_SKIP) not in OFFSET_MODES:
                 self.status_var.set(f"Δ{axis} only applies to Move and Mirror")
-                return
+                return "break"
             self._edit_tree_entry(
                 self.part_tree,
                 item,
                 column,
-                offset_label(self._get_part_setting(object_id, "translateOffset" + (axis if axis != "X" else ""), None)),
+                offset_label(self._get_part_setting(edit_target(self, item), "translateOffset" + (axis if axis != "X" else ""), None)),
                 lambda value: self._set_part_offset(object_id, value) if axis == "X" else self._set_part_offset(object_id, value, axis),
             )
+            return "break"
 
     def _set_part_mode_from_label(self, object_id: str, label: str) -> None:
         mode = MODE_VALUES_BY_LABEL.get(label)
@@ -246,6 +266,8 @@ class PartEditingMixin:
         disabled_values: set[str] | None = None,
         disabled_message: str = "",
     ) -> None:
+        if configuration_locked(self):
+            return
         self._close_tree_combo_editor()
         if not tree.exists(item):
             return
@@ -282,7 +304,8 @@ class PartEditingMixin:
                 if disabled_message:
                     self.status_var.set(disabled_message)
                 return "break"
-            on_commit(value)
+            if not configuration_locked(self):
+                on_commit(value)
             return "break"
 
         def cancel(_event=None) -> str:
@@ -358,6 +381,7 @@ class PartEditingMixin:
         self.after_idle(post_dropdown)
 
     def _close_tree_combo_editor(self) -> None:
+        self._tree_entry_commit = None
         if self._tree_combo_focus_after_id is not None:
             try:
                 self.after_cancel(self._tree_combo_focus_after_id)
@@ -380,33 +404,46 @@ class PartEditingMixin:
         current: str,
         on_commit,
     ) -> None:
+        if configuration_locked(self):
+            return
+        self._close_tree_combo_editor()
         bbox = tree.bbox(item, column)
         if not bbox:
             return
         x, y, width, height = bbox
         entry = ttk.Entry(tree)
+        self._tree_combo_editor = entry
         entry.insert(0, current)
         entry.place(x=x, y=y, width=width, height=height)
-        entry.focus_set()
-        entry.selection_range(0, tk.END)
 
         committed = {"done": False}
 
-        def commit(_event=None) -> None:
-            if committed["done"]:
-                return
+        def commit(_event=None) -> str:
+            if committed["done"] or self._tree_combo_editor is not entry:
+                return "break"
             committed["done"] = True
             value = entry.get()
-            entry.destroy()
-            on_commit(value)
+            self._close_tree_combo_editor()
+            if not configuration_locked(self):
+                on_commit(value)
+            return "break"
 
+        self._tree_entry_commit = commit
         entry.bind("<Return>", commit)
+        entry.bind("<KP_Enter>", commit)
         entry.bind("<FocusOut>", commit)
         def cancel(_event=None) -> None:
             committed["done"] = True
-            entry.destroy()
+            self._close_tree_combo_editor()
 
         entry.bind("<Escape>", cancel)
+        # 2026-11-26: On Windows Tk defers focus on an unmapped Entry.
+        # Map the cell before returning from the click so queued keystrokes
+        # go to this editor, even when the selection also schedules a redraw.
+        entry.update_idletasks()
+        if self._tree_combo_editor is entry and entry.winfo_exists():
+            entry.focus_set()
+            entry.selection_range(0, tk.END)
 
     def _get_variant_setting(self, config_name: str, key: str, default: object) -> object:
         variants = self.conversion.get("variants", {})
@@ -425,6 +462,10 @@ class PartEditingMixin:
         self._update_detail()
 
     def _get_part_setting(self, object_id: str, key: str, default: object) -> object:
+        if is_target(object_id):
+            overrides = self.conversion.get("instanceTransforms", {}).get(object_id, {})
+            if key in overrides:
+                return overrides[key]
         object_id = self._part_row_mesh_id(object_id)
         # 2026-11-08: A preview read must not change scene/preparation keys.
         parts = self.conversion.get("parts", {})
@@ -489,7 +530,8 @@ class PartEditingMixin:
 
     def _texture_correction_editable(self, object_id: str, row_id: object = None) -> bool:
         settings = self.conversion.get("parts", {}).get(self._part_row_mesh_id(object_id), {})
-        mode = str(settings.get("mode", core.MODE_SKIP)) if isinstance(settings, dict) else core.MODE_SKIP
+        settings = row_settings(self.conversion, getattr(self, "part_instance_rows", {}).get(row_id, {}), settings or {})
+        mode = str(settings.get("mode", core.MODE_SKIP))
         override = self._part_child_override(row_id) if row_id is not None else None
         return self._texture_correction_display(mode, settings, override) != "N/A"
 
@@ -504,7 +546,7 @@ class PartEditingMixin:
         if self._defer_part_cell_rows(rows):
             return
         for row_id, mesh_id in rows:
-            settings = parts.get(mesh_id)
+            settings = row_settings(self.conversion, getattr(self, "part_instance_rows", {}).get(row_id, {}), parts.get(mesh_id, {}))
             mode = str(settings.get("mode", core.MODE_SKIP)) if isinstance(settings, dict) else core.MODE_SKIP
             self.part_tree.set(
                 row_id,
@@ -537,7 +579,7 @@ class PartEditingMixin:
             )
             return
         object_id = self._part_row_mesh_id(object_id)
-        settings = self._part_settings(object_id)
+        settings = self._part_settings(edit_target(self, row_id) if row_id else object_id)
         enabled = not bool(settings.get(core.PART_TEXTURE_CORRECTION_KEY))
         settings[core.PART_TEXTURE_CORRECTION_KEY] = enabled
         self._refresh_part_texture_correction_cells([object_id])
@@ -574,7 +616,6 @@ class PartEditingMixin:
         return snapshot.get("automatic_repairs", {}) if isinstance(snapshot, dict) else {}
 
     def _toggle_include_children(self, object_id: str) -> None:
-        object_id = self._part_row_mesh_id(object_id)
         settings = self._part_settings(object_id)
         if settings.get("mode") != core.MODE_REPLACE_SOURCE:
             self.status_var.set("Children only applies to Replace Source")
@@ -597,20 +638,15 @@ class PartEditingMixin:
         )
 
     def _set_single_steering_ref_value(self, object_id: str, selected: bool = True) -> bool:
-        """Make this mesh the one steering reference, clearing any other.
-
-        Split out of the row toggle so a caller that knows what it wants --
-        Recommend Transforms -- can say so, rather than flipping whatever is
-        there. Returns what the mesh ended up set to.
-        """
+        """2026-11-10: Assign one reference for the picker or recommendations."""
         if self.context is None:
             return False
         object_id = self._part_row_mesh_id(object_id)
-        parts = self.conversion.setdefault("parts", {})
-        for part_id in list(parts):
-            settings = parts.get(part_id)
-            if isinstance(settings, dict):
-                settings["steeringRef"] = False
+        previous = core.selected_steering_refs(self.conversion)
+        if previous == ([object_id] if selected else []):
+            return selected
+        for part_id in previous:
+            self.conversion["parts"][part_id]["steeringRef"] = False
         self._part_settings(object_id)["steeringRef"] = selected
         self._invalidate_variant_detection()
         return selected
@@ -619,18 +655,15 @@ class PartEditingMixin:
         if self.context is None:
             return
         object_id = self._part_row_mesh_id(object_id)
-        was_selected = bool(self._get_part_setting(object_id, "steeringRef", False))
-        self._set_single_steering_ref_value(object_id, not was_selected)
-        settings = self._part_settings(object_id)
+        # 2026-11-10: Change-and-pick assigns; picking the current mesh again
+        # must not clear the reference as the former table toggle did.
+        self._set_single_steering_ref_value(object_id)
         self._refresh_variants()
         self._schedule_variant_detection()
         self._refresh_parts()
         self._refresh_delta_label()
         self._update_detail()
-        if settings["steeringRef"]:
-            self.status_var.set(f"Steering reference set: {self._part_display_name(object_id)}")
-        else:
-            self.status_var.set("Steering reference cleared")
+        self.status_var.set(f"Steering reference set: {self._part_display_name(object_id)}")
 
     def _set_all_parts_visible(self, visible: bool) -> None:
         if self.context is None:
@@ -696,6 +729,8 @@ class PartEditingMixin:
         self.status_var.set(f"Cleared {len(cleared)} solo flag(s)")
 
     def _toggle_selected_parts_visibility_shortcut(self, event: tk.Event) -> str | None:
+        if configuration_locked(self):
+            return None
         focus = self.focus_get()
         if focus is not None and focus.winfo_class() in TYPING_WIDGET_CLASSES:
             return None
@@ -728,6 +763,8 @@ class PartEditingMixin:
     def _selected_part_shortcut_rows(self, event) -> list[tuple[str, str]]:
         # 2026-10-27: Plain-letter toggles respect typing, modifiers and the
         # actual selection; a stale focused row must not become an edit target.
+        if configuration_locked(self):
+            return []
         focus = self.focus_get()
         # 2026-10-27: Tk's win/tkWinPointer.c/TkWinGetModifierState uses
         # Mod1 (0x8) for Num Lock, while Windows Alt uses 0x20000.
@@ -743,14 +780,14 @@ class PartEditingMixin:
         rows = self._selected_part_shortcut_rows(event)
         if not rows:
             return None
-        targets = sorted({mesh for row, mesh in rows if self._texture_correction_editable(mesh, row)})
+        targets = sorted({edit_target(self, row) for row, mesh in rows if self._texture_correction_editable(mesh, row)})
         if not targets:
             self.status_var.set("Texture Fix applies only to editable meshes set to Mirror or Swap Mesh")
             return "break"
         for mesh in targets:
             settings = self._part_settings(mesh)
             settings[core.PART_TEXTURE_CORRECTION_KEY] = not bool(settings.get(core.PART_TEXTURE_CORRECTION_KEY))
-        self._refresh_part_texture_correction_cells(targets)
+        self._refresh_part_texture_correction_cells({self._part_row_mesh_id(target) for target in targets})
         self._update_detail()
         self.status_var.set(f"Toggled texture correction for {len(targets)} selected mesh(es)")
         return "break"
@@ -803,7 +840,7 @@ class PartEditingMixin:
                 target_rows = [item]
         seen: dict[str, str] = {}
         for row_id in target_rows:
-            seen.setdefault(self._part_row_mesh_id(row_id), row_id)
+            seen.setdefault(edit_target(self, row_id), row_id)
         targets = sorted(seen)
         return targets, [seen[object_id] for object_id in targets]
 
@@ -811,10 +848,16 @@ class PartEditingMixin:
         """Write one transform onto every listed mesh. No status, no refresh."""
         for object_id in targets:
             self._cancel_structural_prompt(object_id)
-            self._apply_single_part_mode(object_id, mode)
+            if is_target(object_id):
+                self._part_settings(object_id).update(mode=mode, mirrorSource=None, includeChildren=False)
+            else:
+                self._apply_single_part_mode(object_id, mode)
 
 
     def _part_settings(self, object_id: str) -> dict[str, object]:
+        if is_target(object_id):
+            mesh = self._part_row_mesh_id(object_id)
+            return edit_settings(self.conversion, object_id, self.conversion.get("parts", {}).get(mesh, {}))
         object_id = self._part_row_mesh_id(object_id)
         parts = self.conversion.setdefault("parts", {})
         settings = parts.setdefault(
@@ -967,6 +1010,14 @@ class PartEditingMixin:
         return self._part_display_label(source_id)
 
     def _set_replace_source(self, object_id: str, source_id: str) -> None:
+        if is_target(object_id):
+            if self._prop_origin_repair_blocks_pair(self._part_row_mesh_id(object_id), source_id):
+                return
+            settings = self._part_settings(object_id)
+            settings.update(mode=core.MODE_REPLACE_SOURCE, mirrorSource=source_id, includeChildren=True)
+            self._refresh_parts()
+            self._update_detail()
+            return
         object_id = self._part_row_mesh_id(object_id)
         source_id = self._part_row_mesh_id(source_id)
         if self._prop_origin_repair_blocks_pair(object_id, source_id):
@@ -1033,6 +1084,14 @@ class PartEditingMixin:
             source_settings["mirrorSource"] = None
 
     def _set_structural_pair(self, object_id: str, source_id: str) -> None:
+        if is_target(object_id):
+            if self._prop_origin_repair_blocks_pair(self._part_row_mesh_id(object_id), source_id):
+                return
+            settings = self._part_settings(object_id)
+            settings.update(mode=core.MODE_MIRROR_STRUCTURAL, mirrorSource=source_id, includeChildren=False)
+            self._refresh_parts()
+            self._update_detail()
+            return
         object_id = self._part_row_mesh_id(object_id)
         source_id = self._part_row_mesh_id(source_id)
         if self._prop_origin_repair_blocks_pair(object_id, source_id):
@@ -1059,6 +1118,19 @@ class PartEditingMixin:
         )
 
     def _set_part_mode(self, object_id: str, mode: str, *, row_id: str | None = None) -> None:
+        if is_target(object_id):
+            mesh = self._part_row_mesh_id(object_id)
+            if self._prop_origin_repair_blocks_mode(mesh, mode):
+                return
+            if mode == core.MODE_MIRROR_STRUCTURAL:
+                source = self._choose_structural_source(mesh)
+                if source:
+                    self._set_structural_pair(object_id, source)
+            elif mode == core.MODE_REPLACE_SOURCE:
+                sources = self._replace_source_candidate_ids(mesh, row_id)
+                if sources:
+                    self._set_replace_source(object_id, sources[0])
+            return
         object_id = self._part_row_mesh_id(object_id)
         if self._prop_origin_repair_blocks_mode(object_id, mode):
             return
@@ -1126,6 +1198,11 @@ class PartEditingMixin:
         as they can in the tables.
         """
         if self.context is None:
+            return
+        if getattr(self, "_steering_ref_picking", False):
+            scene = getattr(self.viewer, "scene", None)
+            mapped = getattr(scene, "pick_to_row", {}).get(str(object_id), str(object_id or ""))
+            self._pick_steering_ref_mesh(self._part_row_mesh_id(mapped))
             return
         if getattr(self, "_exhaust_picking", False):
             scene = getattr(self.viewer, "scene", None)
@@ -1202,7 +1279,9 @@ class PartEditingMixin:
             self.status_var.set("Clicked preview mesh is not available in the Mesh Transforms table")
 
     def _manual_delta_toggled(self, *, refresh: bool = True) -> None:
-        state = "normal" if self.manual_delta_enabled.get() else "disabled"
+        if refresh and configuration_locked(self):
+            return
+        state = "normal" if self.manual_delta_enabled.get() and not configuration_locked(self) else "disabled"
         self.manual_delta_entry.configure(state=state)
         delta = self.conversion.setdefault("delta", {})
         if isinstance(delta, dict):
@@ -1211,6 +1290,8 @@ class PartEditingMixin:
             self._commit_delta_from_ui()
 
     def _commit_delta_from_ui(self) -> None:
+        if configuration_locked(self):
+            return
         delta = self.conversion.setdefault("delta", {})
         if isinstance(delta, dict):
             delta["manual"] = bool(self.manual_delta_enabled.get())

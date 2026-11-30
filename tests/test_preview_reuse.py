@@ -100,19 +100,23 @@ def test_ready_corrections_assemble_only_the_final_layout(ready, monkeypatch):
     assert result.prepared_texture_result["pending"] is False
 
 
-def test_changed_correction_inputs_assemble_raw_scene_without_stale_ready_maps(ready, monkeypatch):
+def test_changed_correction_inputs_retain_completed_geometry_and_maps_but_stay_pending(ready, monkeypatch):
     context, source, _path = ready
     source.texture_sources = (replace(source.texture_sources[0], glyph_nodes=("dash", "knob")),)
-    corrected = Mock(side_effect=AssertionError("stale corrections applied"))
+    retained = {'corrected_geometry_meshes': ['dash']}
+    corrected = Mock(return_value=retained)
     monkeypatch.setattr("beamxp.corrected_preview_scene.corrected_payload", corrected)
     assembler = Mock()
     assembler.build.return_value = SimpleNamespace()
     result = preview_reuse.build_preview_scene(
         context, source.texture_payload, source.texture_sources, source.texture_uv_scope, assembler=assembler,
     )
-    assembler.build.assert_called_once_with(source.texture_payload, None)
+    assembler.build.assert_called_once_with(retained, None)
     assert not hasattr(result, "prepared_texture_result")
-    corrected.assert_not_called()
+    assert result.retained_texture_materials == preview_reuse._READY.result['render_materials']
+    assert result.corrected_geometry_meshes == ['dash']
+    assert result.texture_payload is source.texture_payload
+    corrected.assert_called_once()
 
 
 def test_pending_work_identity_excludes_placement_but_retains_texture_inputs(ready):
@@ -294,6 +298,22 @@ def test_correction_edit_keeps_current_materials_until_replacement_is_ready(read
     assert result["pending"] is False
 
 
+def test_disabling_last_correction_restores_source_geometry_with_source_maps(ready, monkeypatch):
+    from beamxp import hand_drive_core as core
+
+    context, scene, path = ready
+    scene.texture_sources = (replace(scene.texture_sources[0], glyph_nodes=()),)
+    scene.corrected_geometry_meshes = ['dash']
+    clean = SimpleNamespace(corrected_geometry_meshes=[])
+    apply = Mock(return_value=(clean, ()))
+    monkeypatch.setattr('beamxp.corrected_preview_scene.apply_corrections', apply)
+    monkeypatch.setattr(core, 'texture_correction_asset_archives', lambda _: [path])
+    result = corrected_preview.prepare_textured_scene(context, scene, Event())
+    apply.assert_called_once_with(scene, (), [])
+    assert result['scene'] is clean
+    assert result['pending'] is False
+
+
 def test_changing_one_dae_reuses_the_other_correction_bundle(ready, monkeypatch):
     from beamxp import hand_drive_core as core
 
@@ -347,3 +367,99 @@ def test_only_changed_corrected_material_is_recomposed(tmp_path, monkeypatch):
     assert before[0]["key"] != after[0]["key"]
     assert before[1]["key"] == after[1]["key"]
     json.dumps(after)
+
+    preview_materials._CORRECTED_COMPOSITES.clear()
+    compose.reset_mock()
+    for descriptor in descriptors:
+        descriptor['recipe'].update(paints=[[0, 1, 0, 1]] * 3, emission_scale=.5)
+    returned = preview_materials.corrected_materials(descriptors, [bundle], cache)
+    compose.assert_not_called()
+    assert [m['key'] for m in returned] == [m['key'] for m in after]
+    assert all(m['layers']['emission_scale'] == .5 and m['layers']['paints'][0] == [0, 1, 0, 1] for m in returned)
+
+
+def test_cross_config_source_rasters_follow_resolved_materials_and_mount_contents(tmp_path, monkeypatch):
+    from beamxp.core import constants
+    from beamxp.preview_material_cache import SourceMaterialCache
+    from mesh_segmentation_transform import beamxp_transform_sym_mesh_POC as assets
+
+    monkeypatch.setattr(constants, 'USER_DATA_DIR', tmp_path)
+    path = tmp_path / 'car.zip'
+    def write_source(shade):
+        with zipfile.ZipFile(path, 'w') as handle:
+            handle.writestr('car.dae', '<COLLADA/>')
+            handle.writestr('main.materials.json', json.dumps({
+                'dash': {'Stages': [{'baseColorFactor': [shade, .5, .5, 1]}]},
+                'body': {'Stages': [{'instanceDiffuse': True}]},
+            }))
+    write_source(.5)
+    cache = DecodedTextureCache(tmp_path / 'pixels')
+    compose = Mock(wraps=preview_materials.compose_material)
+    monkeypatch.setattr(preview_materials, 'compose_material', compose)
+    monkeypatch.setattr(assets, '_material_alias_groups_for_part', lambda loaded, part: ((part.key,),))
+    scan = Mock(side_effect=lambda: assets.scan_vehicle_archive(path, include_surface_materials=True,
+                                                                workspace=tmp_path / 'index'))
+    def visit(config, color):
+        bank = SourceMaterialCache([corrected_preview.archive_identity(path)])
+        workspace = tmp_path / config
+        archive = bank.archive(workspace, scan)
+        assert archive.workspace == workspace and not archive.unresolved_texture_references
+        archive.unresolved_texture_references.add(config)
+        parts = [SimpleNamespace(key=n, node_id=n, node_name=n) for n in ('dash', 'body')]
+        source = TextureSource(str(path), config + '.dae', ('dash', 'body'))
+        materials = preview_materials.prepare_materials(
+            archive, object(), parts, source, cache, lambda: None, source_cache=bank,
+            appearance={'converted': {'paints': [color] * 3}})
+        bank.save()
+        assert all(m['dae_member'] == source.dae_member and m['layers']['paints'][0] == tuple(color) for m in materials)
+        return [m['key'] for m in materials]
+
+    red, blue = [1, 0, 0, 1], [0, 0, 1, 1]
+    dash, body = visit('lumiere', red)
+    assert compose.call_count == 2
+    reused, repainted = visit('pure', blue)
+    assert compose.call_count == 3 and reused == dash and repainted != body
+    scan.assert_called_once()
+
+    cache.clear_memory()
+    (cache.directory / (dash + '.npz')).unlink()
+    assert visit('pure', blue) == [dash, repainted]
+    assert compose.call_count == 4
+    write_source(.8)
+    assert visit('pure', blue)[0] != dash
+    assert scan.call_count == 2 and compose.call_count == 6
+
+
+def test_shared_bundle_restores_evicted_or_damaged_maps_and_revalidates_geometry(tmp_path, monkeypatch):
+    import hashlib
+
+    bank = tmp_path / 'bundle'
+    bank.mkdir()
+    cache = DecodedTextureCache(tmp_path / 'pixels')
+    monkeypatch.setattr(corrected_preview, 'decoded_texture_cache', lambda: cache)
+    pixels = np.full((2, 3, 4), 200, np.uint8)
+    key = cache.store_pixels(pixels)
+    np.savez(bank / f'{key}.npz', rgba=pixels)
+    geometry = bank / 'panel.dae'
+    geometry.write_bytes(b'original')
+    (bank / 'manifest.json').write_text(json.dumps({
+        'version': corrected_preview.PREVIEW_VERSION, 'materials': [], 'maps': [{'key': key}],
+        'geometry': [{'path': geometry.name, 'sha256': hashlib.sha256(geometry.read_bytes()).hexdigest()}]}))
+    loaded = Mock(wraps=corrected_preview._load_bundle)
+    monkeypatch.setattr(corrected_preview, '_load_bundle', loaded)
+    first = corrected_preview._validated_bundle(bank)
+    assert corrected_preview._validated_bundle(bank) is first
+
+    target = cache.directory / f'{key}.npz'
+    for damage in ('missing', 'corrupt'):
+        cache.clear_memory()
+        if damage == 'missing':
+            target.unlink()
+        else:
+            target.write_bytes(b'damaged map')
+        assert corrected_preview._validated_bundle(bank) is first
+        np.testing.assert_array_equal(cache.cached_pixels(key), pixels)
+    loaded.assert_called_once()
+    geometry.write_bytes(b'damaged geometry')
+    with pytest.raises(ValueError, match='damaged corrected geometry'):
+        corrected_preview._validated_bundle(bank)

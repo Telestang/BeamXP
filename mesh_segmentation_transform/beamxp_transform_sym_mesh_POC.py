@@ -15,9 +15,9 @@ import tkinter as tk
 import traceback
 import zipfile
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field, replace
-from itertools import pairwise
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from tkinter import filedialog, messagebox, ttk
 from xml.etree import ElementTree as ET
@@ -381,6 +381,7 @@ class IslandCandidate:
     measurement: SymmetryMeasurement
     host_faces: tuple[int, ...] = ()
     adoptions: tuple[ChildAdoption, ...] = ()
+    qualification: str = "perimeter"
 
 
 @dataclass(slots=True)
@@ -421,6 +422,8 @@ class SymmetrySweepResult:
     processing_seconds: float
     topology_seconds: float
     sweep_seconds: float
+    # 2026-11-18: Export-local parentage; never stored in a per-mesh raw sweep.
+    mesh_adoption: dict | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1022,23 +1025,16 @@ def scan_vehicle_archive(
 
 def extract_archive_member(archive: VehicleArchive, member: str) -> Path:
     """Extract one indexed member into the archive's temporary workspace."""
+    from beamxp.core.archive_extraction import extract_member
+
     normalised = _normalise_archive_member(member)
     actual = archive.member_by_lower.get(normalised.lower())
     if actual is None:
         raise FileNotFoundError(f"ZIP member not found: {member}")
     target = archive.workspace.joinpath(*PurePosixPath(actual).parts)
     target.resolve().relative_to(archive.workspace.resolve())
-    if target.is_file() and target.stat().st_size == archive.member_sizes.get(actual, -1):
-        return target
-    target.parent.mkdir(parents=True, exist_ok=True)
     source_zip = archive.member_source_zips.get(actual, archive.path)
-    with (
-        zipfile.ZipFile(source_zip, "r") as source,
-        source.open(actual, "r") as handle,
-        target.open("wb") as output,
-    ):
-        shutil.copyfileobj(handle, output, length=1024 * 1024)
-    return target
+    return extract_member(source_zip, actual, target, archive.workspace)
 
 
 # DDS first, then the order this has always used: a cooked texture wins over
@@ -1054,6 +1050,8 @@ _TEXTURE_EXTENSIONS = (".dds", ".png", ".tga", ".jpg", ".jpeg", ".bmp")
 # .png` would be inventing a rule BeamNG does not have, at 3x the candidates.
 
 
+# 2026-11-10: These immutable candidates depend only on the two input strings.
+@lru_cache(maxsize=4096)
 def _texture_reference_candidates(reference: str, materials_member: str) -> tuple[str, ...]:
     """Every archive member a BeamNG texture reference could mean.
 
@@ -1223,6 +1221,8 @@ def _normalise_material_alias(value: str) -> str:
     return value
 
 
+# 2026-11-10: Every mesh/layer reuses these pure alias expansions.
+@lru_cache(maxsize=8192)
 def _material_alias_lookup_keys(value: str) -> tuple[str, ...]:
     """Return exact and BeamNG skin-variant lookup keys for one material alias."""
     normalised = _normalise_material_alias(value)
@@ -2208,12 +2208,12 @@ def measure_perimeter_symmetry(
 ) -> SymmetryMeasurement:
     """Measure perimeter symmetry and optionally correct a shallow Y-axis tilt.
 
-    The ordinary deterministic test is unchanged:
+    The perimeter test uses the following geometry:
 
     1. Resample each complete closed perimeter at a fixed physical spacing.
     2. Use the samples for the centroid and PCA perimeter-plane normal.
     3. Cross that normal with global Z to obtain the initial mirror-plane normal,
-       with the existing near-horizontal fallback search.
+       testing XY hull axes and the angular search for near-horizontal regions.
     4. Split each loop at exact mirror-plane crossings, traverse opposite halves
        in opposite directions, and calculate the full-3D sibling RMS residual.
 
@@ -2257,13 +2257,14 @@ def measure_perimeter_symmetry(
         squared_residuals: np.ndarray,
         sibling_pairs: int,
         crossing_total: int,
+        plane_centre: np.ndarray,
     ) -> SymmetryMeasurement:
         post_variance = float(np.mean(squared_residuals))
         rms_error = float(math.sqrt(post_variance))
         max_error = float(math.sqrt(float(squared_residuals.max(initial=0.0))))
         normal_tuple = tuple(float(value) for value in mirror_normal)
         return SymmetryMeasurement(
-            centroid=tuple(float(value) for value in centroid),
+            centroid=tuple(float(value) for value in plane_centre),
             plane_normal=normal_tuple,
             post_reflection_variance=post_variance,
             rms_error=rms_error,
@@ -2283,6 +2284,7 @@ def measure_perimeter_symmetry(
 
     def evaluate_mirror_normal(
         proposed_normal: np.ndarray,
+        plane_centre: np.ndarray = centroid,
     ) -> SymmetryMeasurement:
         """Evaluate one mirror plane through the fixed perimeter centroid."""
         mirror_normal = np.asarray(proposed_normal, dtype=float)
@@ -2290,7 +2292,7 @@ def measure_perimeter_symmetry(
 
         if normal_length <= 1e-12:
             return _failed_symmetry_measurement(
-                centroid,
+                plane_centre,
                 np.array([1.0, 0.0, 0.0], dtype=float),
                 len(whole_samples),
                 0,
@@ -2304,14 +2306,14 @@ def measure_perimeter_symmetry(
         for polyline in polylines:
             crossings = mirror_plane_crossings(
                 polyline,
-                centroid,
+                plane_centre,
                 mirror_normal,
                 sample_spacing,
             )
 
             if crossings is None:
                 return _failed_symmetry_measurement(
-                    centroid,
+                    plane_centre,
                     mirror_normal,
                     len(whole_samples),
                     crossing_total,
@@ -2320,7 +2322,7 @@ def measure_perimeter_symmetry(
             crossing_total += len(crossings)
             if len(crossings) != 2:
                 return _failed_symmetry_measurement(
-                    centroid,
+                    plane_centre,
                     mirror_normal,
                     len(whole_samples),
                     crossing_total,
@@ -2344,7 +2346,7 @@ def measure_perimeter_symmetry(
             reverse_points = sample_closed_polyline(polyline, reverse_distances)
 
             reflected = forward_points - 2.0 * (
-                (forward_points - centroid) @ mirror_normal
+                (forward_points - plane_centre) @ mirror_normal
             )[:, None] * mirror_normal[None, :]
 
             differences = reflected - reverse_points
@@ -2355,7 +2357,7 @@ def measure_perimeter_symmetry(
 
         if not squared_residual_chunks:
             return _failed_symmetry_measurement(
-                centroid,
+                plane_centre,
                 mirror_normal,
                 len(whole_samples),
                 crossing_total,
@@ -2366,6 +2368,7 @@ def measure_perimeter_symmetry(
             np.concatenate(squared_residual_chunks),
             sibling_pairs,
             crossing_total,
+            plane_centre,
         )
 
     def result_is_better(
@@ -2392,14 +2395,38 @@ def measure_perimeter_symmetry(
     analytical_normal = np.cross(surface_normal, z_axis)
     analytical_length = float(np.linalg.norm(analytical_normal))
     search_trigger = math.sin(math.radians(5.0))
+    hull_fit = None
 
     if analytical_length > search_trigger:
         initial_result = evaluate_mirror_normal(
             analytical_normal / analytical_length
         )
     else:
-        # Near-horizontal fallback: search all distinct vertical mirror planes.
         initial_result: SymmetryMeasurement | None = None
+        # 2026-11-29: For nearly horizontal panels the fitted surface has no
+        # stable horizontal direction. Try the hull's continuous yaw proposals
+        # against every original 3D loop before paying for the angular search.
+        from mesh_segmentation_transform.hull_symmetry import vertical_hull_normals
+
+        boundary_vertices = vertices[np.unique(np.concatenate(loops))]
+        # 2026-11-29: An exactly symmetric loop fixes its arc-length centroid.
+        # Weight edge midpoints directly to avoid shifting an off-grid plane
+        # towards whichever vertex happened to start the resampling.
+        perimeter_centre = sum(p.lengths @ ((p.points + np.roll(p.points, -1, axis=0)) * .5)
+                               for p in polylines) / sum(p.total_length for p in polylines)
+        for normal in vertical_hull_normals(boundary_vertices, direct_rms_tolerance):
+            result = evaluate_mirror_normal(np.asarray(normal), perimeter_centre)
+            if result.rms_error > direct_rms_tolerance:
+                continue
+            if hull_fit is None or result.post_reflection_variance < hull_fit.post_reflection_variance - 1e-18:
+                hull_fit = result
+            # 2026-11-29: Only skip the original search when another fit
+            # cannot improve its variance beyond result_is_better's precision.
+            if result.post_reflection_variance <= 1e-18:
+                initial_result = result
+                break
+
+    if initial_result is None:
         best_horizontal_angle = 0.0
         best_horizontal_normal = np.array([1.0, 0.0, 0.0], dtype=float)
 
@@ -2458,6 +2485,11 @@ def measure_perimeter_symmetry(
         tilt_applied: bool,
         tilt_degrees: float,
     ) -> SymmetryMeasurement:
+        if hull_fit is not None:
+            difference = hull_fit.post_reflection_variance - result.post_reflection_variance
+            if (not passed or difference < -1e-18 or
+                    (abs(difference) <= 1e-18 and abs(hull_fit.plane_normal[0]) > abs(result.plane_normal[0]))):
+                return replace(hull_fit, passed=True)
         return SymmetryMeasurement(
             centroid=result.centroid,
             plane_normal=result.plane_normal,
@@ -3058,45 +3090,13 @@ def measure_rigid_copy_clearance(
     tri_high = triangles.max(axis=1)
     cell_candidates = {}
 
+    # 2026-11-12: Batch cells with identical triangle candidates; retain the
+    # same exact distance kernel, sample grids, tie order and clearance gates.
+    from mesh_segmentation_transform.surface_clearance import signed_clearances
+
     def signed(points: np.ndarray) -> np.ndarray:
-        # 2026-10-30: Keep batches inside actual spatial cells. Fixed-size
-        # slices across sorted cells joined distant patches and pulled almost
-        # the entire LC500 interior into each exact distance calculation.
-        # Cache the conservative cell bounds for both original/reflected grids;
-        # all samples, triangle distances and signed-clearance gates stay exact.
-        cells = np.floor(points / band).astype(np.int64)
-        order = np.lexsort((cells[:, 2], cells[:, 1], cells[:, 0]))
-        ordered = points[order]
-        ordered_cells = cells[order]
-        boundaries = np.r_[0, np.flatnonzero(np.any(np.diff(ordered_cells, axis=0), axis=1)) + 1, len(points)]
-        values = np.full(len(points), np.nan, dtype=float)
-        for start, stop in pairwise(boundaries):
-            block = ordered[start:stop]
-            key = tuple(ordered_cells[start])
-            candidates = cell_candidates.get(key)
-            if candidates is None:
-                low = np.asarray(key) * band - band
-                high = (np.asarray(key) + 1) * band + band
-                candidates = np.flatnonzero(np.all((tri_high >= low) & (tri_low <= high), axis=1))
-                cell_candidates[key] = candidates
-            if len(candidates) == 0:
-                continue
-            candidates = candidates[np.all(
-                (tri_high[candidates] >= block.min(axis=0) - band)
-                & (tri_low[candidates] <= block.max(axis=0) + band), axis=1)]
-            if len(candidates) == 0:
-                continue
-            nearest = np.zeros(len(block), dtype=np.int64)
-            # 2026-10-30: Sparse local surfaces permit larger vector batches
-            # within the same bounded point/triangle memory budget.
-            chunk = max(256, min(8192, 65536 // len(candidates)))
-            distance = _nearest_triangle_distances(block, triangles[candidates], chunk=chunk, nearest=nearest)
-            nearest = candidates[nearest]
-            side = np.einsum("ij,ij->i", block - triangles[nearest, 0], tri_normals[nearest])
-            values[order[start:stop]] = np.where(
-                distance <= band, np.where(side < 0.0, -distance, distance), np.nan
-            )
-        return values
+        return signed_clearances(points, triangles, tri_normals, tri_low, tri_high, band,
+                                 cell_candidates, _nearest_triangle_distances)
 
     original = signed(samples)
     copy = signed(reflected)
@@ -3135,6 +3135,13 @@ def _measurement_survives_self_reflection(
     )
     if not math.isfinite(rms) or rms > direct_rms_tolerance:
         return None
+    return _measurement_with_clearance(
+        topology, faces, replace(measurement, self_reflection_rms_error=rms, self_reflection_max_error=maximum),
+        surroundings, clipping_tolerance,
+    )
+
+
+def _measurement_with_clearance(topology, faces, measurement, surroundings, clipping_tolerance):
     original_clearance = rigid_copy_clearance = math.inf
     if surroundings is not None and math.isfinite(clipping_tolerance):
         memo = getattr(surroundings, "clearances", None)
@@ -3151,8 +3158,6 @@ def _measurement_survives_self_reflection(
             return None
     return replace(
         measurement,
-        self_reflection_rms_error=rms,
-        self_reflection_max_error=maximum,
         original_clearance=original_clearance,
         rigid_copy_clearance=rigid_copy_clearance,
     )
@@ -3169,9 +3174,12 @@ def _classify_region(
     max_pseudo_aspect_ratio: float,
     max_depth_ratio: float,
     edge_lookup: dict[tuple[int, int], tuple[tuple[int, ...], float | None]],
+    closed_winding: float | None = None,
 ) -> ActiveRegion:
     boundary = _region_boundary(topology, faces, active, threshold, edge_lookup)
-    area = float(topology.face_areas[list(faces)].sum())
+    indices = np.asarray(faces, dtype=np.intp)
+    areas = topology.face_areas[indices]
+    area = float(areas.sum())
     pseudo_aspect_ratio = pseudo_aspect_ratio_from_area_perimeter(
         area,
         boundary.perimeter,
@@ -3187,7 +3195,11 @@ def _classify_region(
         role, eligible = "open/rejected", False
     elif boundary.cut_edges:
         role, eligible = "cut boundary", False
-    elif is_main and bool(set(faces) & fallback_carrier_faces):
+    elif closed_winding is not None and (
+        closed_winding * np.dot(topology.face_normals[indices, 1], areas) <= 1e-12 * area
+    ):
+        role, eligible = "mirrored side of closed shell", False
+    elif closed_winding is None and is_main and bool(set(faces) & fallback_carrier_faces):
         role, eligible = "main carrier", False
     elif pseudo_aspect_ratio > max_pseudo_aspect_ratio:
         role, eligible = "thin/rejected", False
@@ -3540,6 +3552,7 @@ def _resolve_late_host_adoptions(
     candidates: list[IslandCandidate],
     premerge_id_by_key: dict[tuple[int, int], int],
     islands: tuple[tuple[int, ...], ...] = (),
+    closed_islands: Collection[int] = (),
 ) -> tuple[list[IslandCandidate], dict[tuple[int, int], tuple[int, int]]]:
     """Merge early roots into later-discovered supported hosts.
 
@@ -3568,7 +3581,9 @@ def _resolve_late_host_adoptions(
 
     for child in candidates:
         remainder = island_faces.get(child.island_index, frozenset()) - set(child.faces)
-        if remainder & claimed:
+        # 2026-11-29: Once a closed shell is split, the back belongs to the
+        # mirrored carrier. Reassembling that shell under another host undoes the cut.
+        if remainder & claimed or (remainder and child.island_index in closed_islands):
             continue
         remainder_for[child.key] = remainder
         best: tuple[tuple[float, float, float, float, float], IslandCandidate, ChildAdoption] | None = None
@@ -3838,6 +3853,103 @@ def _fallback_carrier_faces(
     return set()
 
 
+def _closed_shell_region(topology, faces, island_index, winding, max_aspect, plane_normal):
+    # 2026-11-29: Look along the shell's symmetry line nearest +Y for its
+    # attachment footprint, so a yawed housing keeps its neighbouring controls.
+    indices = np.asarray(faces)
+    forward = np.array([-plane_normal[1], plane_normal[0], 0.])
+    facing = indices[winding * (topology.face_normals[indices] @ forward) > 1e-12]
+    rim = _candidate_union_boundary(topology, facing)
+    aspect = pseudo_aspect_ratio_from_area_perimeter(float(topology.face_areas[facing].sum()), rim.perimeter)
+    if not rim.closed or aspect > max_aspect:
+        rim = replace(rim, edges=(), loops=(), perimeter=0., closed=False)
+    return ActiveRegion(0, island_index, faces, float(topology.face_areas[list(faces)].sum()),
+                        aspect, measure_region_depth_ratio(topology, faces, rim.loops), rim, "closed shell", True)
+
+
+def _closed_plane_match(vertices, tree, centre, normal, tolerance):
+    axis = np.asarray(normal)
+    distances_to_plane = (vertices - centre) @ axis
+    offset = (distances_to_plane.min() + distances_to_plane.max()) * .5
+    centre = centre + offset * axis
+    reflected = vertices - 2 * (distances_to_plane - offset)[:, None] * axis
+    distances, matches = tree.query(reflected)
+    if distances.max() > tolerance:
+        return None
+    if len(np.unique(matches)) != len(vertices):
+        from scipy.sparse.csgraph import maximum_bipartite_matching
+        from scipy.spatial import cKDTree
+
+        nearby = cKDTree(reflected).sparse_distance_matrix(tree, tolerance, output_type="coo_matrix")
+        matches = maximum_bipartite_matching(nearby.tocsr(), perm_type="column")
+        if np.any(matches < 0):
+            return None
+        distances = np.linalg.norm(reflected - vertices[matches], axis=1)
+    variance = float(np.mean(distances**2))
+    rms, maximum = math.sqrt(variance), float(distances.max())
+    return SymmetryMeasurement(
+        centroid=tuple(centre), plane_normal=normal, post_reflection_variance=variance,
+        rms_error=rms, max_error=maximum, initial_plane_normal=normal,
+        initial_post_reflection_variance=variance, initial_rms_error=rms, initial_max_error=maximum,
+        mirror_plane_y_tilt_degrees=0., rigid_y_rotation_correction_degrees=0., tilt_search_applied=False,
+        whole_loop_sample_count=0, sibling_pair_count=0, mirror_crossings=0, passed=True,
+        self_reflection_rms_error=rms, self_reflection_max_error=maximum,
+    )
+
+
+def _plausible_vertex_planes(vertices, tree, normals, tolerance):
+    if len(normals) < 8 or len(vertices) < 32:
+        yield from normals
+        return
+    centre = vertices.mean(axis=0)
+    centred = vertices - centre
+    nearest_axis = np.argmin(np.linalg.norm(centred[:, :2], axis=1))
+    probes = vertices[np.unique(np.r_[vertices.argmin(axis=0), vertices.argmax(axis=0), nearest_axis])]
+    # 2026-11-29: Round outlines can have hundreds of yaw hypotheses. A
+    # bijection within tolerance also maps the vertex mean within tolerance
+    # of itself. Reflecting a few extrema about the parallel plane through
+    # that mean therefore gives a safe rejection bound of twice the tolerance.
+    bound = 2 * tolerance + 16 * np.finfo(float).eps * np.max(np.abs(vertices))
+    for start in range(0, len(normals), 128):
+        batch = normals[start:start + 128]
+        axes = np.asarray(batch)
+        offsets = (probes - centre) @ axes.T
+        reflected = probes[:, None, :] - 2 * offsets[:, :, None] * axes
+        distances, _ = tree.query(reflected)
+        for index in np.flatnonzero(distances.max(axis=0) <= bound):
+            yield batch[index]
+
+
+def _closed_vertex_symmetry(vertices, tolerance):
+    from scipy.spatial import cKDTree
+
+    from mesh_segmentation_transform.hull_symmetry import vertical_hull_normals
+
+    centre = (vertices.min(axis=0) + vertices.max(axis=0)) * .5
+    tree = cKDTree(vertices)
+    # 2026-11-29: Vehicle X is the normal of the highest-ranked plane (trace
+    # parallel to Y). An aligned shell therefore needs no hull construction.
+    aligned = _closed_plane_match(vertices, tree, centre, (1., 0., 0.), tolerance)
+    if aligned is not None:
+        return aligned
+    normals = vertical_hull_normals(vertices, tolerance)
+    for normal in _plausible_vertex_planes(vertices, tree, normals, tolerance):
+        if normal[1] != 0.:
+            measurement = _closed_plane_match(vertices, tree, centre, normal, tolerance)
+            if measurement is not None:
+                return measurement
+    return None
+
+
+def _closed_shell_winding(topology, faces):
+    # 2026-11-29: Signed volume identifies outward normals even for an
+    # entirely reverse-wound shell. Use a local origin for small distant parts.
+    indices = np.asarray(faces)
+    a, b, c = topology.vertices[topology.triangles[indices]].transpose(1, 0, 2)
+    volume6 = np.einsum("ij,ij->", a - a[0], np.cross(b - a, c - a))
+    return float(np.sign(volume6))
+
+
 def analyse_symmetry_sweep(
     loaded: LoadedDae,
     part: DaePart,
@@ -3901,6 +4013,21 @@ def analyse_symmetry_sweep(
             )
         )
     island_geometry = tuple(island_geometry_list)
+    whole_shells = {}
+    closed_windings = {}
+    for i, faces in enumerate(islands):
+        edges = island_edge_groups[i]
+        if not all(len(adjacent) == 2 for _, adjacent, _ in edges):
+            continue
+        island_index = i + 1
+        closed_windings[island_index] = _closed_shell_winding(topology, faces)
+        measurement = _closed_vertex_symmetry(island_geometry[i].points, direct_symmetry_tolerance_metres)
+        if measurement is not None:
+            measurement = _measurement_with_clearance(topology, faces, measurement, surroundings, clipping_tolerance)
+        if measurement is not None:
+            region = _closed_shell_region(topology, faces, island_index, closed_windings[island_index],
+                                          max_pseudo_aspect_ratio, measurement.plane_normal)
+            whole_shells[island_index] = (region, measurement)
 
     active_by_island = [set(faces) for faces in islands]
     island_candidate_counts = [0 for _ in islands]
@@ -3915,11 +4042,14 @@ def analyse_symmetry_sweep(
 
         while any(active_by_island):
             recursion_passes += 1
-            candidate_regions: list[ActiveRegion] = []
+            candidate_regions = []
             for island_offset, active in enumerate(active_by_island):
                 if not active:
                     continue
                 island_index = island_offset + 1
+                if island_index in whole_shells:
+                    candidate_regions.append(whole_shells[island_index][0])
+                    continue
                 components = _segment_active_faces(
                     active,
                     threshold,
@@ -3945,6 +4075,7 @@ def analyse_symmetry_sweep(
                         max_pseudo_aspect_ratio,
                         max_depth_ratio,
                         edge_lookups[island_offset],
+                        closed_windings.get(island_index),
                     )
                     if (
                         region.eligible
@@ -3968,30 +4099,21 @@ def analyse_symmetry_sweep(
                     continue
                 tested_signatures[island_offset].add(region.faces)
                 tested_count += 1
-                measurement = measure_perimeter_symmetry(
-                    topology.vertices,
-                    region.boundary.loops,
-                    sample_spacing_metres,
-                    symmetry_tolerance_metres,
-                    direct_symmetry_tolerance_metres,
-                )
-                if not measurement.passed:
-                    continue
-                # Before anything is claimed: the accepted plane has to map the
-                # region's own surface onto itself, or G*L will not put it back
-                # in the mirrored carrier's recess. A region rejected here must
-                # not consume child islands on its way out.
-                validated = _measurement_survives_self_reflection(
-                    topology,
-                    region.faces,
-                    measurement,
-                    direct_symmetry_tolerance_metres,
-                    surroundings,
-                    clipping_tolerance,
-                )
-                if validated is None:
-                    continue
-                measurement = validated
+                if region.role == "closed shell":
+                    measurement = whole_shells[region.island_index][1]
+                else:
+                    measurement = measure_perimeter_symmetry(
+                        topology.vertices, region.boundary.loops, sample_spacing_metres,
+                        symmetry_tolerance_metres, direct_symmetry_tolerance_metres,
+                    )
+                    if not measurement.passed:
+                        continue
+                    measurement = _measurement_survives_self_reflection(
+                        topology, region.faces, measurement, direct_symmetry_tolerance_metres,
+                        surroundings, clipping_tolerance,
+                    )
+                    if measurement is None:
+                        continue
 
                 island_candidate_counts[island_offset] += 1
                 key = (region.island_index, island_candidate_counts[island_offset])
@@ -4027,6 +4149,7 @@ def analyse_symmetry_sweep(
                         measurement=measurement,
                         host_faces=region.faces,
                         adoptions=adoptions,
+                        qualification="closed_vertices" if region.role == "closed shell" else "perimeter",
                     )
                 )
                 accepted_this_level.append(key)
@@ -4065,6 +4188,7 @@ def analyse_symmetry_sweep(
                         max_pseudo_aspect_ratio,
                         max_depth_ratio,
                         edge_lookups[island_offset],
+                        closed_windings.get(island_index),
                     )
                 )
         active_regions.sort(key=lambda region: (-region.area, region.island_index, region.faces[0]))
@@ -4109,6 +4233,7 @@ def analyse_symmetry_sweep(
         accepted_candidates,
         premerge_id_by_key,
         islands,
+        closed_windings.keys(),
     )
     accepted_candidates.sort(
         key=lambda candidate: (
@@ -4147,6 +4272,7 @@ def analyse_symmetry_sweep(
             measurement=candidate.measurement,
             host_faces=candidate.host_faces,
             adoptions=candidate.adoptions,
+            qualification=candidate.qualification,
         )
         for candidate in accepted_candidates
     ]
@@ -4821,6 +4947,12 @@ def _prepare_preview_scene(root: ET.Element, namespace: str, used_ids: set[str])
 
 
 def _copy_or_convert_blender_texture(texture_path: Path, output_dae: Path) -> tuple[Path, str]:
+    from mesh_segmentation_transform.preview_image_cache import copy_preview_image
+
+    return copy_preview_image(texture_path, output_dae, _copy_or_convert_blender_texture_uncached)
+
+
+def _copy_or_convert_blender_texture_uncached(texture_path: Path, output_dae: Path) -> tuple[Path, str]:
     """Place a Blender-readable base-colour image beside the preview DAE.
 
     DDS is converted to PNG when Pillow is available. This is deliberately an
@@ -5946,8 +6078,8 @@ def _candidate_json(candidate: AcceptedCandidate) -> dict[str, object]:
         "adopted_child_count": len(candidate.adoptions),
         "area_square_metres": candidate.area,
         "perimeter_metres": candidate.perimeter,
-        "pseudo_aspect_ratio": candidate.pseudo_aspect_ratio,
-        "perimeter_plane_depth_ratio": candidate.depth_ratio,
+        "pseudo_aspect_ratio": candidate.pseudo_aspect_ratio if math.isfinite(candidate.pseudo_aspect_ratio) else None,
+        "perimeter_plane_depth_ratio": candidate.depth_ratio if math.isfinite(candidate.depth_ratio) else None,
         "boundary_edge_count": len(candidate.boundary_edges),
         "boundary_loop_count": len(candidate.boundary_loops),
         "symmetry": {
@@ -6032,13 +6164,14 @@ def write_report(
             "perimeter_sample_spacing_millimetres": result.sample_spacing_metres * 1000.0,
         },
         "method": {
-            "segmentation": "at each global threshold, active adjacent triangles join when their dihedral angle is below the threshold",
+            "segmentation": "closed islands test one-to-one vertex symmetry in vertical planes, prioritising the XY trace nearest vehicle Y; other islands and failed shells join active adjacent triangles below each crease threshold",
+            "closed_shell_split": "the area-weighted outward normal selects the positive vehicle-Y side for rigid correction; the opposing side stays on the mirrored carrier",
             "recursion": "passing host faces and confidently adopted whole child islands are removed globally, then the same threshold is segmented again until no further host passes",
             "main_island": "largest surface-area island; explicit fallback carrier regions are not tested",
             "shape_filter": "before symmetry testing, the candidate's area and closed-boundary perimeter are mapped to the equivalent rectangle aspect ratio; candidates above the configured maximum pseudo aspect ratio are rejected as thin bands",
             "depth_filter": "a plane is fitted to the closed perimeter by arc-length weighted PCA; the region's extent along that plane normal is divided by the side of its equivalent in-plane square, and candidates above the configured maximum are rejected as protrusions rather than fasciae, because a protrusion with a symmetric perimeter (a stalk leaving a circular collar) would otherwise be rotated end for end into its mirrored position",
-            "symmetry_scope": "closed perimeter samples only; interior triangles, normals, materials and UVs are ignored",
-            "plane": "first pass resamples complete closed perimeters at a fixed physical spacing; PCA gives the best-fit perimeter-plane normal; crossing it with global Z gives the deterministic vertical mirror-plane normal through the sample centroid",
+            "symmetry_scope": "complete closed shells use reflected vertex pairs; segmented regions fit a closed perimeter and check the reflected surface",
+            "plane": "a fitted perimeter normal crossed with vehicle Z gives the vertical reflection plane; near-horizontal regions also test XY hull axes against their full 3D loops and compare approximate fits with the angular search",
             "comparison": "second pass inserts exact mirror-plane crossings, walks opposite half-perimeters in opposite directions, resamples sibling positions at equal travelled arc distance, reflects one half and averages the full 3-D squared sibling residuals",
             "acceptance": "candidate pseudo aspect ratio and perimeter-plane depth ratio must not exceed their configured maxima, initial post-reflection RMS must not exceed the outer tolerance, and final RMS must not exceed the stricter direct threshold; candidates initially below the direct threshold use the deterministic plane unchanged",
             "self_reflection_check": "a host's accepted plane must also reflect its own surface back onto itself within the direct threshold, measured as the distance from each reflected vertex to the region's nearest triangle; the rigid transform G*L only returns a host to the mirrored carrier because L(S)=S, and a symmetric outline does not imply a symmetric surface. Applied to host faces only: an adopted child is carried to its reflected place within the host, whose recess moves with it, so the child is not asked to satisfy the host's plane",
@@ -6828,4 +6961,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    _ensure_repo_root_on_sys_path()
     main()

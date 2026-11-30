@@ -40,7 +40,10 @@ from beamxp.core.models import VehicleContext
 # 2026-10-23: 19 includes random mesh alternatives in cached part ownership,
 # so existing projects export both Percheron tray/blanking-panel meshes.
 # 2026-10-30: 20 restores SJSON comma-optional nodes in all position indexes.
-CONTEXT_CACHE_VERSION = 20
+# 2026-11-16: 21 includes section node transforms in resolved nodes and meshes.
+# 2026-11-18: 22 includes mesh nodes with an omitted identity transform (GPS).
+# 2026-11-18: 23 retains nested component tables in expression scopes.
+CONTEXT_CACHE_VERSION = 23
 HAND_DETECTION_CACHE_VERSION = 1
 # Bump when the mesh numbering or the flexbody/prop role split changes shape or
 # meaning, so an existing project stops reusing what the old rule produced.
@@ -259,7 +262,7 @@ def mesh_numbering_cache_path(context: VehicleContext) -> Path | None:
 
 
 def mesh_numbering_cache_key(plan_fingerprint: str) -> str:
-    return hashlib.sha1(str(plan_fingerprint).encode("utf-8")).hexdigest()
+    return hashlib.sha1(f"rows-v3:{plan_fingerprint}".encode("utf-8")).hexdigest()
 
 
 def load_cached_mesh_numbering(

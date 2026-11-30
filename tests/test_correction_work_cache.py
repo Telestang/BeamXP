@@ -18,6 +18,19 @@ from mesh_segmentation_transform import correction_work_cache as caching
 from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
 
 
+def test_finished_reference_tracks_exact_source_pixels_scope_and_encoding(monkeypatch):
+    import ispc_texcomp
+
+    config = rhd.DEFAULT_RHD_CONFIG
+    reference = caching.encoded_reference("preparation", "pixels", ("texture", "part", "layer"), config)
+    assert caching.encoded_reference("changed-source", "pixels", ("texture", "part", "layer"), config) != reference
+    assert caching.encoded_reference("preparation", "changed-pixels", ("texture", "part", "layer"), config) != reference
+    assert caching.encoded_reference("preparation", "pixels", ("texture", "other-part", "layer"), config) != reference
+    assert caching.encoded_reference("preparation", "pixels", ("texture", "part", "other-layer"), config) != reference
+    monkeypatch.setattr(ispc_texcomp, "__version__", "different-encoder")
+    assert caching.encoded_reference("preparation", "pixels", ("texture", "part", "layer"), config) != reference
+
+
 def test_atomic_records_preserve_arrays_and_failed_replace_keeps_previous(tmp_path, monkeypatch):
     cache = WorkCache(tmp_path)
     value = {("scope", 2): (np.arange(8, dtype=np.int32), {3, 4})}
@@ -57,6 +70,29 @@ def test_sweep_survives_reload_but_geometry_and_parameters_invalidate(tmp_path, 
     assert compute.call_count == 3
 
 
+def test_sweep_session_reuses_source_hash_but_next_export_observes_edits(tmp_path, monkeypatch):
+    monkeypatch.setattr(caching, "work_cache", lambda _: WorkCache(tmp_path))
+    parts = [rhd.DaePart(name, name, name, name, (), ()) for name in ("dash", "console")]
+    loaded = SimpleNamespace(tree=ET.ElementTree(ET.Element("COLLADA")), unit_scale=1.)
+    digest = Mock(wraps=caching.xml_cache_digest)
+    compute = Mock(return_value={"candidates": np.arange(2)})
+    monkeypatch.setattr(caching, "xml_cache_digest", digest)
+    monkeypatch.setattr(rhd, "analyse_symmetry_sweep", compute)
+    config = replace(rhd.DEFAULT_RHD_CONFIG, write_debug_overlays=False)
+    for _ in range(2):
+        session = caching.SweepCache(loaded)
+        for part in parts:
+            rhd.sweep_part(loaded, part, config, session)
+    assert digest.call_count == 2
+    assert compute.call_count == 2
+    loaded.tree.getroot().append(ET.Element("changed-surroundings"))
+    session = caching.SweepCache(loaded)
+    for part in parts:
+        rhd.sweep_part(loaded, part, config, session)
+    assert digest.call_count == 3
+    assert compute.call_count == 4
+
+
 def test_preview_pixels_build_without_recorrection_and_keep_encoding_policy(tmp_path, monkeypatch):
     monkeypatch.setattr(caching, "work_cache", lambda _: WorkCache(tmp_path / "cache"))
     monkeypatch.setattr(caching, "group_key", lambda *_: "b" * 64)
@@ -69,16 +105,19 @@ def test_preview_pixels_build_without_recorrection_and_keep_encoding_policy(tmp_
     task = SimpleNamespace(member="colour.png", part_scope=(), material_layer_scope=("materials.json", "dash"),
                            part_group_index=0)
     result = rhd.RhdTextureResult("colour.png", (16, 16), 1, 2, 0, 1., 0., 0., 1, 1,
-                                  report={"layer_kind": "colour", "in_place_flips": [{"x": 2}]})
+                                  report={"layer_kind": "colour", "in_place_flips": [{"x": 2}], "layer_bindings": [
+                                      {"materials_member": "materials.json", "material_key": "dash", "dae_material": "PRND"}]})
+    bindings = (("materials.json", "dash", "prnd"),)
 
     def compute(_tasks, _output, context):
-        context["pixel_sink"](task.member, (), (task.material_layer_scope,), corrected)
+        context["pixel_sink"](task.member, (), bindings, corrected)
         return [rhd.TextureCorrectionTaskOutcome(copy.deepcopy(result), [], None)]
 
     config = replace(rhd.DEFAULT_RHD_CONFIG, write_debug_overlays=False, write_preview_png=False)
     sink = Mock()
     context = {"archive": object(), "config": config, "pixel_sink": sink}
     caching.run_group((task,), tmp_path / "preview", context, compute)
+    assert sink.call_args.args[2] == bindings
     np.testing.assert_array_equal(sink.call_args.args[-1], corrected)
     encoded = []
 
@@ -89,6 +128,10 @@ def test_preview_pixels_build_without_recorrection_and_keep_encoding_policy(tmp_
 
     monkeypatch.setattr(rhd, "_timed_write_dds", encoder)
     forbidden = Mock(side_effect=AssertionError("recomputed correction"))
+    sink.reset_mock()
+    caching.run_group((task,), tmp_path / "warm-preview", context, forbidden)
+    assert sink.call_args.args[2] == bindings
+    np.testing.assert_array_equal(sink.call_args.args[-1], corrected)
     built = caching.run_group((task,), tmp_path / "build",
                                {**context, "pixel_sink": None, "config": replace(config, bc7_profile="fast")}, forbidden)
     forbidden.assert_not_called()

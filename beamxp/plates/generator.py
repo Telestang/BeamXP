@@ -23,12 +23,15 @@ import string
 import sys
 import zipfile
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from beamxp import transform_helpers
 from beamxp.core.portable_paths import map_paths, portable_path, resolved_path
 from beamxp.core.sjson import encode_beamng_json
+from beamxp.plates.bundled_fonts import UK_FONT_FILE, bundled_font_files
+from beamxp.plates.wordmark import wordmark_layout
 
 PLATE_SIZE_EU = "EU"
 PLATE_SIZE_US = "US"
@@ -84,7 +87,8 @@ _EU_BLUE = "#003399"
 _ATLAS_WIDTH = 1024
 _ATLAS_PAD = 6
 _CAP_TARGET = 100  # target capital letter height in atlas pixels
-_ASSET_VERSION = 14  # 2026-10-31: Rescale Skia strength to 0–8.
+_ASSET_VERSION = 15  # 2026-11-16: Refresh cached plate mods to include coupled-trailer rear plates.
+_PLATE_RUNTIME_VERSION = 2  # 2026-11-25: Repackage the Lua independently of font atlases and artwork.
 EMBOSS_MAX_UI = 2.0  # upper bound of the emboss slider in the UI
 _EMBOSS_BLUR_RADIUS = 1.2
 _EMBOSS_NORMAL_HEIGHT = 10.0
@@ -165,6 +169,10 @@ def normalized_plate_config(raw: object) -> dict[str, object]:
             merged[key].update(value)
         elif key in merged:
             merged[key] = value
+    # 2026-11-26: Omitting the disabled imprint preserves existing plate design
+    # IDs and library export fingerprints, including after switching it off.
+    if raw.get("dealerWordmark") is True:
+        merged["dealerWordmark"] = True
     if merged.get("size") not in PLATE_SIZES:
         merged["size"] = PLATE_SIZE_EU
     # The US-only bgImage predates the shared front/rear background images;
@@ -291,6 +299,8 @@ def _plate_config_asset_fingerprints(cfg: dict[str, object]) -> list[dict[str, o
 
 
 def _plate_export_fingerprint(records: list[dict[str, object]]) -> dict[str, object]:
+    from beamxp.core.mod_privacy import PACKAGING_VERSION
+
     normalized: list[dict[str, object]] = []
     for record in records:
         cfg = normalized_plate_config(record.get("config"))
@@ -303,6 +313,8 @@ def _plate_export_fingerprint(records: list[dict[str, object]]) -> dict[str, obj
         })
     payload = {
         "version": _ASSET_VERSION,
+        "packagingVersion": PACKAGING_VERSION,
+        "runtimeVersion": _PLATE_RUNTIME_VERSION,
         "records": sorted(normalized, key=lambda item: (item["id"].casefold(), item["name"].casefold())),
     }
     digest = hashlib.sha1(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
@@ -687,17 +699,13 @@ def ensure_user_fonts_dir() -> Path:
 
 def user_font_files() -> list[Path]:
     folder = ensure_user_fonts_dir()
+    available = {path.name.casefold(): path for path in bundled_font_files()}
     try:
-        return sorted(
-            (
-                path
-                for path in folder.iterdir()
-                if path.is_file() and path.suffix.lower() in FONT_EXTENSIONS
-            ),
-            key=lambda path: path.name.casefold(),
-        )
+        available.update({path.name.casefold(): path for path in folder.iterdir()
+                          if path.is_file() and path.suffix.lower() in FONT_EXTENSIONS})
     except OSError:
-        return []
+        pass
+    return sorted(available.values(), key=lambda path: path.name.casefold())
 
 
 # --------------------------------------------------------------------------
@@ -901,9 +909,15 @@ def resolve_font_path(font_cfg: object) -> Path:
         if not name or Path(name).name != name:
             raise PlateError("Choose a font from the BeamXP fonts folder.")
         path = ensure_user_fonts_dir() / name
-        if not path.is_file():
+        if path.is_file():
+            return path
+        if name.casefold() != UK_FONT_FILE.casefold():
             raise PlateError(f"Plate font file not found in BeamXP fonts folder: {name}")
-        return path
+        fonts = bundled_font_files()
+        if fonts:
+            return fonts[0]
+        # 2026-11-25: A public checkout can reopen a UK design using the
+        # system font. Keep its saved name so installing the TTF restores it.
     if source == "custom":
         path = Path(custom)
         if not custom or not path.is_file():
@@ -1183,38 +1197,39 @@ def _border_geometry(cfg: dict[str, object], size: tuple[int, int]) -> tuple[tup
     return (left, top, right, bottom), thickness, radius
 
 
-def _border_alpha(cfg: dict[str, object], size: tuple[int, int]):
+@lru_cache(maxsize=12)
+def _decoration_masks(size, geometry, wordmark_center):
     from PIL import Image, ImageDraw
 
-    geometry = _border_geometry(cfg, size)
-    if geometry is None:
-        return None
-    box, thickness, radius = geometry
-    alpha = Image.new("L", size, 0)
-    draw = ImageDraw.Draw(alpha)
-    draw.rounded_rectangle(
-        box,
-        radius=radius,
-        outline=255,
-        width=thickness,
-    )
-    return alpha
+    border = None
+    stroke = None
+    if geometry is not None:
+        box, thickness, radius = geometry
+        border = Image.new("L", size, 0)
+        ImageDraw.Draw(border).rounded_rectangle(box, radius=radius, outline=255, width=thickness)
+        bottom = int(box[3]) + 1
+        stroke = (bottom - thickness, bottom)
+    if wordmark_center is None:
+        return border, None, None
+    mark, position, gap = wordmark_layout(size, wordmark_center, stroke)
+    if border is not None:
+        border.paste(0, gap)
+    return border, mark, position
+
+
+def _plate_decoration(cfg, size):
+    center = None
+    if cfg.get("dealerWordmark"):
+        center = round((size[0] + _active_side_band_width(cfg, size)) / 2)
+    return _decoration_masks(size, _border_geometry(cfg, size), center)
 
 
 def _decorate_plate_background(cfg: dict[str, object], plate):
-    from PIL import ImageDraw
-
-    size = plate.size
-    geometry = _border_geometry(cfg, size)
-    if geometry is not None:
-        box, thickness, radius = geometry
-        draw = ImageDraw.Draw(plate)
-        draw.rounded_rectangle(
-            box,
-            radius=radius,
-            outline=str(_border_cfg(cfg).get("color") or "#101010"),
-            width=thickness,
-        )
+    border, mark, position = _plate_decoration(cfg, plate.size)
+    if border is not None:
+        plate.paste(str(_border_cfg(cfg).get("color") or "#101010"), (0, 0), border)
+    if mark is not None:
+        plate.paste(_registration_color(cfg), position, mark)
     plate.putalpha(255)
     return plate
 
@@ -1222,7 +1237,7 @@ def _decorate_plate_background(cfg: dict[str, object], plate):
 def _render_border_mode_images(cfg: dict[str, object], size: tuple[int, int], emboss_strength: float):
     from PIL import Image
 
-    alpha = _border_alpha(cfg, size)
+    alpha, _, _ = _plate_decoration(cfg, size)
     if alpha is None:
         return None
     border = Image.new("RGBA", size, (255, 255, 255, 0))
@@ -1362,6 +1377,12 @@ def _jp_style(cfg_jp: dict[str, object]) -> tuple[str, str]:
     return JP_STYLES.get(str(cfg_jp.get("style") or "private"), JP_STYLES["private"])
 
 
+def _registration_color(cfg):
+    if cfg.get("size") == PLATE_SIZE_JP:
+        return _jp_style(cfg["jp"])[1]
+    return str(active_section(cfg).get("textColor") or "#101010")
+
+
 def _render_jp_background(cfg_jp: dict[str, object], size: tuple[int, int], plate_font_path: Path, base=None):
     """JP plate background with the region/classification/kana fields baked in.
 
@@ -1444,7 +1465,6 @@ def _family_text_params(cfg: dict[str, object], fmt: str, metrics: _FontMetrics,
             + max(-0.4, min(0.4, float(eu.get("textX") or 0.0)))
             + (_EU_BAND_FRACTION / 2 if str(eu.get("sideBand")) != BAND_NONE else 0.0)
         )
-        color = str(eu.get("textColor") or "#101010")
         if not wide:
             # A wide EU registration on a 2:1 plate wraps onto two lines.
             scale = (height * 0.31) / metrics.cap_height
@@ -1472,7 +1492,7 @@ def _family_text_params(cfg: dict[str, object], fmt: str, metrics: _FontMetrics,
                 "x": round(tx, 4),
                 "y": round(_text_y_fraction(metrics, height, scale, 0.5), 4),
                 "scale": round(scale, 4),
-                "color": color,
+                "color": _registration_color(cfg),
                 "limit": limit,
                 "lines": [
                     {**line, "y": top_y, "limit": list(top_range), "pos": _line_pos(tx, top_y, scale), "xAdv": _LINE_XADV},
@@ -1487,18 +1507,15 @@ def _family_text_params(cfg: dict[str, object], fmt: str, metrics: _FontMetrics,
         scale = (height * (0.52 if wide else 0.30)) / metrics.cap_height * user_scale
         tx = 0.5 + max(-0.4, min(0.4, float(us.get("textX") or 0.0)))
         cy = 0.5 + max(-0.4, min(0.4, float(us.get("textY") or 0.0)))
-        color = str(us.get("textColor") or "#101010")
     else:
-        jp = cfg["jp"]
         scale = (height * (0.50 if wide else 0.38)) / metrics.cap_height
         tx = 0.58
         cy = 0.62
-        _bg, color = _jp_style(jp)
     return {
         "x": round(tx, 4),
         "y": round(_text_y_fraction(metrics, height, scale, cy), 4),
         "scale": round(scale, 4),
-        "color": color,
+        "color": _registration_color(cfg),
         "limit": limit,
     }
 
@@ -2713,10 +2730,17 @@ def normalized_plate_part_choice(value: object) -> str:
     return text
 
 
+def registration_override(conversion, config_name):
+    variants = conversion.get("variants")
+    settings = variants.get(config_name) if isinstance(variants, dict) else None
+    variant_text = str(settings.get("registration") or "").strip() if isinstance(settings, dict) else ""
+    return variant_text or str(conversion.get("defaultRegistration") or "").strip()
+
+
 def variant_has_plate_changes(conversion: dict[str, object], config_name: str, context=None) -> bool:
     variants = conversion.get("variants", {})
     settings = variants.get(config_name) if isinstance(variants, dict) else None
-    if isinstance(settings, dict) and str(settings.get("registration") or "").strip():
+    if registration_override(conversion, config_name):
         return True
     if effective_plate_binding(conversion, config_name)["mode"] == PLATE_MODE_NATIVE:
         return True
@@ -3271,7 +3295,7 @@ def _write_rear_clone_daes(
     for (source_zip, dae_path), clones in sorted(grouped.items(), key=lambda item: (str(item[0][0]).lower(), item[0][1].lower())):
         shared = all(clone.shared for clone in clones)
         target_dir = (output_root / _SHARED_REAR_DIR) if shared else output_vehicle_dir
-        tree = core.parse_dae(source_zip, dae_path)
+        tree = core.parse_dae(source_zip, dae_path, portable_images=True)
         root = tree.getroot()
         library_geometries = root.find("c:library_geometries", transform_helpers.NS)
         library_visual_scenes = root.find("c:library_visual_scenes", transform_helpers.NS)
@@ -3728,8 +3752,7 @@ def apply_to_build(
     output_vehicle_dir: Path,
     output_plans: list[dict[str, object]],
 ) -> dict[str, object]:
-    """Generate plate assets for the built configs and update the written .pc
-    files with a per-config random registration and the generated design."""
+    """Apply each config's plate design and resolved registration to its .pc."""
     from beamxp import hand_drive_core as core
 
     summary: dict[str, object] = {
@@ -3754,7 +3777,7 @@ def apply_to_build(
         front_choice = normalized_plate_part_choice(settings.get("frontPlate")) if isinstance(settings, dict) else PLATE_PART_AUTO
         rear_choice = normalized_plate_part_choice(settings.get("rearPlate")) if isinstance(settings, dict) else PLATE_PART_AUTO
         native = effective_plate_binding(conversion, config_name)["mode"] == PLATE_MODE_NATIVE
-        registration = str(settings.get("registration") or "").strip() if isinstance(settings, dict) else ""
+        registration = registration_override(conversion, config_name)
         if cfg is None and not native and not registration and front_choice == PLATE_PART_AUTO and rear_choice == PLATE_PART_AUTO:
             continue
         if cfg is None:
@@ -3834,8 +3857,7 @@ def apply_to_build(
                     )
 
         pc["parts"] = parts
-        settings = variants.get(config_name) if isinstance(variants, dict) else None
-        registration = str(settings.get("registration") or "").strip() if isinstance(settings, dict) else ""
+        registration = registration_override(conversion, config_name)
         if registration:
             pc["licenseName"] = registration
         elif cfg is not None:
@@ -3922,7 +3944,9 @@ def _write_plate_runtime(output_root: Path) -> None:
     assets = Path(__file__).with_name("runtime")
     destinations = {
         "beamxpPlateLoader.lua": "lua/ge/extensions/beamxpPlateLoader.lua",
+        "beamxpTrailerPlates.lua": "lua/ge/extensions/beamxpTrailerPlates.lua",
         "modScript.lua": "scripts/beamxpPlateLoader/modScript.lua",
+        "trailerModScript.lua": "scripts/beamxpTrailerPlates/modScript.lua",
         "mesh_catalog.json": "vehicles/common/licenseplates/beamxp_runtime/mesh_catalog.json",
     }
     for source, relative in destinations.items():
@@ -3993,7 +4017,7 @@ def export_plate_sets(records: list[dict[str, object]], target_zip: Path) -> dic
     )
     target_zip.parent.mkdir(parents=True, exist_ok=True)
     _write_plate_runtime(output_root)
-    core.make_zip(output_root, target_zip)
+    core.make_zip(output_root, target_zip, asset_archives=core.beamng_game_common_zips())
     fingerprint = _plate_export_fingerprint(records)
     _plate_export_fingerprint_path(target_zip).write_text(
         json.dumps(fingerprint, indent=2, ensure_ascii=False),

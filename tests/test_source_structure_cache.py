@@ -96,3 +96,44 @@ def test_visual_projection_isolated_and_does_not_decode_the_full_graph(monkeypat
     actual[0].clear()
     actual[1].append("modified")
     assert source_visual_rows_for_config(core, context, "config")[1] == expected
+
+
+def test_recent_config_graphs_survive_switching_and_remain_bounded(monkeypatch):
+    from beamxp.source_structure_cache import source_graph_for_selection
+
+    context, selected = context_for({"frame": {"slotType": "main", "nodes": [
+        ["id", "posX", "posY", "posZ"], ["a", 1, 0, 0]]}})
+    reader = Mock(wraps=jbeam_structures._read_graph)
+    monkeypatch.setattr(jbeam_structures, "_read_graph", reader)
+    for x in (1, 2, 1, 2):
+        source_graph_for_selection(core, context, selected, {"a": (x, 0, 0)})
+    assert reader.call_count == 2
+    for x in range(10):
+        source_graph_for_selection(core, context, selected, {"a": (x, 0, 0)})
+    assert len(context._source_structure_graphs) == 4
+
+
+def test_prepared_graph_is_shared_with_fresh_context_and_recovers_from_corruption(tmp_path, monkeypatch):
+    documents = {"frame": {"slotType": "main", "nodes": [
+        ["id", "posX", "posY", "posZ"], ["a", 1, 0, 0]],
+        "flexbodies": [["mesh", "[group]:"], ["panel", ["frame"]]]}}
+
+    def fresh():
+        context, _ = context_for(documents)
+        context.project_dir = tmp_path
+        context._share_source_graphs = True
+        return context
+
+    reader = Mock(wraps=jbeam_structures._read_graph)
+    monkeypatch.setattr(jbeam_structures, "_read_graph", reader)
+    expected = source_graph_for_config(core, fresh(), "config")[1]
+    assert reader.call_count == 1
+    shared = fresh()
+    assert source_graph_for_config(core, shared, "config")[1] == expected
+    assert reader.call_count == 1
+    visual, _errors = source_visual_rows_for_config(core, shared, "config")[1]
+    visual[0].effective["mesh"] = "not source"
+    assert source_graph_for_config(core, shared, "config")[1] == expected
+    next((tmp_path / "prepared" / "source_graphs").glob("*.pickle")).write_bytes(b"partial")
+    assert source_graph_for_config(core, fresh(), "config")[1] == expected
+    assert reader.call_count == 2

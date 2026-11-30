@@ -30,12 +30,16 @@ Screenshots/Flag_of_the_United_Kingdom.svg
 
 # Generated project/build output
 handedness_conversion_projects/
+/project/prepared/
 /vivace_vivace_ardente_JDM/
 build/
 dist/
 release/*
 !release/*.zip
+/release/beamxp_automotive_perryngton.zip
 *.spec.bak
+# 2026-11-25: The local app asset in beamxp/plates/fonts ships in binary distributions only.
+UKNumberPlate.ttf
 mesh_segmentation_transform/segmentation_outputs/
 mesh_segmentation_transform/annotated_texture/
 beamng_file_tree.py

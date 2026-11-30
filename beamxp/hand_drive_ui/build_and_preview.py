@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import CancelledError
 
+from beamxp.build_progress import stage_label
+
+from .conversion_preparation import PREPARATION_PROGRESS_SHARE
 from .shared import *
 
 # Steps across the determinate bar. Finer than the bar is ever wide, so the
@@ -45,21 +49,6 @@ class BuildAndPreviewMixin:
             self.settings["lastModsFolder"] = path
             self._save_app_settings_from_ui()
 
-    def _browse_blender(self) -> None:
-        initial = existing_initial_dir(
-            self.settings.get("lastBlenderFolder") or self.blender_var.get(),
-            Path(r"C:\Program Files"),
-        )
-        path = self._ask_open_filename(
-            title="Select blender.exe",
-            initialdir=initial,
-            filetypes=(("Executable", "*.exe"), ("All files", "*.*")),
-        )
-        if path:
-            self.blender_var.set(path)
-            self.settings["lastBlenderFolder"] = str(Path(path).parent)
-            self._save_app_settings_from_ui()
-
     def _save_app_settings_from_ui(self) -> None:
         mods_folder = self.mods_folder_var.get().strip()
         blender_exe = self.blender_var.get().strip()
@@ -81,6 +70,10 @@ class BuildAndPreviewMixin:
             return
         try:
             self._commit_delta_from_ui()
+            if save := getattr(self, "_flush_config_autosave", None):
+                save(manual=True)
+                self._save_app_settings_from_ui()
+                return
             from .file_tasks import submit
 
             context = self.context
@@ -175,6 +168,7 @@ class BuildAndPreviewMixin:
             self.conversion = conversion
             self._sync_delta_to_ui()
             self._sync_plate_to_ui()
+            self._sync_texture_quality_to_ui()
             self._sync_fix_jbeam_structures_to_ui()
             self._invalidate_variant_detection()
             self._refresh_all(reset_view=True)
@@ -246,6 +240,8 @@ class BuildAndPreviewMixin:
                 self.preview_output_combo.configure(state="disabled")
             else:
                 self.preview_output_combo.configure(state="readonly")
+        if not busy and (resume := getattr(self, '_resume_texture_preparation', None)):
+            resume()
 
     # ------------------------------------------------------------------
     # The busy progress bar
@@ -392,7 +388,13 @@ class BuildAndPreviewMixin:
         self._start_inventory_scan()
         return True
 
-    def _start_build(self, *, install: bool) -> None:
+    def _start_build(self, *, install: bool, test: bool = False) -> None:
+        from .foreground_jobs import ForegroundJob, begin
+
+        job = getattr(self, "_foreground_job", None)
+        if isinstance(job, ForegroundJob) and job.cancellable and job.current(self):
+            self._cancel_build()
+            return
         if self.context is None:
             self._show_error("No source", "Open a vehicle zip first.")
             return
@@ -405,46 +407,105 @@ class BuildAndPreviewMixin:
             return
         self._commit_delta_from_ui()
         self._save_app_settings_from_ui()
+        if save := getattr(self, "_save_config_before_build", None):
+            save()
         # 2026-11-07: Capture Tk values and the exact revision before launching.
         # Build never reads mutable UI state or Tk variables from its worker.
         context = self.context
         conversion = json.loads(json.dumps(self.conversion, default=str))
         mods_folder = Path(self.mods_folder_var.get()) if install else None
+        test_request = None
+        if test:
+            label = self.preview_output_var.get().strip()
+            test_request = (self._game_vehicles_folder(), self.preview_output_to_output.get(label))
         prepare = getattr(self, "_adopt_conversion_preparation", None)
         preparation = prepare(context, conversion) if prepare is not None else None
-        from .foreground_jobs import begin
-
-        job = begin(self, context)
+        job = begin(self, context, cancellable=True, preparation=preparation)
         self._set_busy(True, determinate=True, preserve_preparation=True)
-        self.status_var.set("Completing prepared corrections...")
+        self.status_var.set(stage_label(1, "Completing prepared corrections..." if preparation is not None
+                                       else "Preparing build plan..."))
         worker = threading.Thread(target=self._build_worker,
-                                  args=(context, conversion, install, mods_folder, preparation, job), daemon=True)
+                                  args=(context, conversion, install, mods_folder, preparation, job, test_request), daemon=True)
+        self._build_threads = [thread for thread in getattr(self, "_build_threads", ()) if thread.is_alive()]
+        self._build_threads.append(worker)
         worker.start()
 
-    def _build_worker(self, context, conversion, install, mods_folder, preparation, job) -> None:
+    def _refresh_build_button(self):
+        from .foreground_jobs import ForegroundJob
+
+        job = getattr(self, "_foreground_job", None)
+        active = isinstance(job, ForegroundJob) and job.cancellable and job.current(self)
+        if active:
+            stopping = job.cancelled.is_set()
+            self.install_button.configure(text="Cancelling…" if stopping else "Cancel",
+                                          state="disabled" if stopping or job.committing else "normal")
+        else:
+            self.install_button.configure(text="Build + Install")
+
+    def _cancel_build(self):
+        job = getattr(self, "_foreground_job", None)
+        if job is None or not job.cancel():
+            return
+        if leases := getattr(self, "_conversion_preparation_leases", None):
+            leases.cancel(job.preparation)
+        self._foreground_preparation_key = None
+        self.status_var.set("Cancelling build…")
+        self._refresh_build_button()
+
+    def _build_worker(self, context, conversion, install, mods_folder, preparation, job, test_request=None) -> None:
         try:
+            job.check()
+            prepared = None
             if preparation is not None:
-                preparation.result()
+                prepared = job.wait_preparation(preparation)
+            job.check()
+
+            def commit_install():
+                job.commit_install()
+                job.publish(self.worker_queue, "build_committing", None)
+
             result = core.build_batch(
                 context,
                 conversion,
                 write_zip=True,
                 install=install,
                 mods_folder=mods_folder,
-                progress=lambda message: job.publish(self.worker_queue, "status", message),
-                progress_events=lambda event: job.publish(self.worker_queue, "build_progress", event),
+                progress_events=lambda event: job.publish(self.worker_queue, "build_progress", {
+                    **event, "progress_start": PREPARATION_PROGRESS_SHARE if preparation is not None else 0.0,
+                }),
+                jbeam_prepared=preparation is not None,
+                prepared_build=prepared.get("buildPreparation") if isinstance(prepared, dict) else None,
+                save_project_config=False,
+                cancel_check=job.check,
+                commit_install=commit_install,
             )
-            job.publish(self.worker_queue, "build_success", result)
+            if test_request is None:
+                job.publish(self.worker_queue, "build_success", result)
+            else:
+                from beamxp import test_drive
+
+                game_vehicles, selected = test_request
+                output = selected or next(iter(result.generated_configs), None)
+                job.publish(self.worker_queue, "status", "Installed. Preparing Gridmap test…")
+                try:
+                    test_drive.launch(context, result, game_vehicles, output)
+                except Exception as exc:
+                    job.publish(self.worker_queue, "build_test_finished", (result, output, str(exc)))
+                else:
+                    job.publish(self.worker_queue, "build_test_finished", (result, output, None))
+        except CancelledError:
+            # 2026-11-14: Preparation owns child-process cleanup. Keep the
+            # foreground busy until it has acknowledged cancellation.
+            if preparation is not None:
+                while not preparation.done():
+                    time.sleep(.05)
+            job.publish(self.worker_queue, "build_cancelled", None)
         except Exception as exc:
             job.publish(self.worker_queue, "error", exc)
 
     def _start_blender_preview(self) -> None:
         if self.context is None:
             self._show_error("No source", "Open a vehicle zip first.")
-            return
-        blender = self._resolve_blender()
-        if blender is None:
-            self._show_error("Blender not found", "Set the Blender executable path first.")
             return
         config_label = self.preview_output_var.get().strip()
         output_name = self.preview_output_to_output.get(config_label)
@@ -454,8 +515,13 @@ class BuildAndPreviewMixin:
                 "Select a buildable config in the Config dropdown.",
             )
             return
+        blender = self._resolve_blender()
+        if blender is None:
+            return
         self._commit_delta_from_ui()
         self._save_app_settings_from_ui()
+        if save := getattr(self, "_save_config_before_build", None):
+            save()
         context = self.context
         conversion = json.loads(json.dumps(self.conversion, default=str))
         prepare = getattr(self, "_adopt_conversion_preparation", None)
@@ -473,14 +539,9 @@ class BuildAndPreviewMixin:
         worker.start()
 
     def _resolve_blender(self) -> Path | None:
-        configured = self.blender_var.get().strip()
-        if configured and Path(configured).exists():
-            return Path(configured)
-        for candidate in BLENDER_CANDIDATES:
-            if candidate.exists():
-                self.blender_var.set(str(candidate))
-                return candidate
-        return None
+        from .blender_setup import resolve_blender
+
+        return resolve_blender(self)
 
     def _mesh_scene_config(self) -> str | None:
         # The dropdown's highlighted-but-unconfirmed entry wins while the
@@ -532,6 +593,12 @@ class BuildAndPreviewMixin:
             )
 
     def _schedule_mesh_scene(self, *, immediate: bool = False) -> None:
+        # 2026-11-15: A cancelled scene must not restart the previous vehicle
+        # while its replacement is loading. Progressive new-vehicle analysis
+        # can still show its scene once that context has been published.
+        if (getattr(self, 'model_load_busy', False) is True
+                and getattr(self, '_vehicle_analysis_seq', None) is None):
+            return
         if schedule := getattr(self, "_schedule_conversion_preparation", None):
             schedule()
         if self.context is None or not self.viewer_supports_scene:
@@ -543,6 +610,31 @@ class BuildAndPreviewMixin:
         snapshot = self._mesh_scene_snapshot()
         if snapshot is None:
             return
+        if BuildAndPreviewMixin._try_plate_preview_update(self, snapshot):
+            return
+        if invalidate := getattr(self, '_invalidate_jbeam_preview', None):
+            invalidate()
+        pose_applied = BuildAndPreviewMixin._try_preview_pose_update(self, snapshot)
+        if pose_applied:
+            from beamxp.preview_pose import needs_preparation
+
+            if not needs_preparation(core, self.conversion, self.viewer.scene):
+                # 2026-11-19: Nothing else consumes this placement. Finish the
+                # edit without dispatching a payload, scene or texture rebuild.
+                if cancelled := getattr(self, '_mesh_scene_cancel', None):
+                    cancelled.set()
+                if scheduled := getattr(self, 'mesh_scene_after', None):
+                    self.after_cancel(scheduled)
+                self.mesh_scene_after = None
+                self.mesh_scene_seq += 1
+                self.mesh_scene_running = self.mesh_scene_pending = False
+                self.mesh_scene_hash = snapshot
+                self._preview_update_key = id(self.context), snapshot
+                self._preview_geometry_pending = False
+                self.viewer.scene.texture_payload.pop('physical_preparation_pending', None)
+                if schedule_jbeam := getattr(self, '_schedule_jbeam_preview', None):
+                    schedule_jbeam()
+                return
         if snapshot == self.mesh_scene_hash:
             if self.mesh_scene_running and (begin := getattr(self, "_begin_preview_update", None)):
                 begin(snapshot)
@@ -556,8 +648,6 @@ class BuildAndPreviewMixin:
             return
         if begin := getattr(self, "_begin_preview_update", None):
             begin(snapshot)
-        if not self._ensure_trigger_data():
-            return
         if self.mesh_scene_running:
             if cancelled := getattr(self, "_mesh_scene_cancel", None):
                 cancelled.set()
@@ -570,14 +660,76 @@ class BuildAndPreviewMixin:
         else:
             self.mesh_scene_after = self.after_idle(self._start_mesh_scene)
 
+    def _try_plate_preview_update(self, snapshot):
+        from copy import copy
+
+        from beamxp.plates.settings import layout_snapshot
+
+        base = self.mesh_scene_hash
+        self._pending_plate_edit = None
+        if base == snapshot or getattr(self, 'worker_running', False) or layout_snapshot(base) != layout_snapshot(snapshot):
+            return False
+        update = getattr(self, '_preview_update_key', None)
+        if not update or update[0] != id(self.context):
+            return False
+        current = getattr(self.viewer, 'scene', None)
+        key = getattr(self, '_texture_preparation_key', None)
+        replacing = key is not None and key == getattr(self, '_plate_edit_key', None)
+        if self.mesh_scene_running or (key and not replacing and getattr(self, 'texture_preparation_result', None) is None):
+            # 2026-11-25: The active scene still owns valid geometry and vehicle
+            # corrections. Finish them once, then render the latest plate choice.
+            self._pending_plate_edit = base, snapshot
+            return True
+        displayed = getattr(current, 'preview_snapshot', None)
+        if (not getattr(current, 'texture_payload', {}).get('plate_source') or getattr(current, 'source_preview', False)
+                or layout_snapshot(displayed) != layout_snapshot(snapshot)):
+            return False
+        scene = copy(current)
+        scene.__dict__.pop('prepared_texture_result', None)
+        scene.plate_edit = current, snapshot
+        scene.preview_snapshot = snapshot
+        scene.pending_texture_meshes = frozenset()
+        scene.texture_geometry_edit_key = scene.texture_work_identity = None
+        self.mesh_scene_hash = snapshot
+        self._preview_update_key = id(self.context), snapshot
+        self._schedule_texture_preparation(scene)
+        self._plate_edit_key = self._texture_preparation_key
+        return True
+
+    def _try_preview_pose_update(self, snapshot):
+        from beamxp.preview_pose import transform_scene
+        from beamxp.preview_pose_draft import draft_scene
+
+        viewer = getattr(self, 'viewer', None)
+        current = getattr(viewer, 'scene', None)
+        update = getattr(viewer, 'update_scene_pose', None)
+        if current is None or update is None:
+            return False
+        identity = getattr(current, 'preview_identity', None)
+        if identity is not None and identity[0] != id(self.context):
+            return False
+        scene = transform_scene(core, self.context, current, snapshot)
+        if scene is None:
+            scene = draft_scene(core, self.context, current, snapshot)
+        if scene is None:
+            return False
+        # 2026-11-19: Pending correction is presentation state, not a reason
+        # to delay positioning. The second pass still validates the full recipe.
+        applied = update(scene)
+        if (applied and getattr(scene, 'pose_raw_meshes', ())
+                and (status := getattr(viewer, 'set_correction_status', None))):
+            status('Transform shown; resolving geometry and texture corrections…')
+        return applied
+
     def _start_mesh_scene(self) -> None:
         self.mesh_scene_after = None
+        if (getattr(self, 'model_load_busy', False) is True
+                and getattr(self, '_vehicle_analysis_seq', None) is None):
+            return
         if self.context is None or not self.viewer_supports_scene or self.viewer is None:
             return
         # 2026-09-14: An idle callback may outlive a detection invalidation.
         if not self.variant_detection_complete:
-            return
-        if not self._ensure_trigger_data():
             return
         snapshot = self._mesh_scene_snapshot()
         config = self._mesh_scene_config()
@@ -601,31 +753,33 @@ class BuildAndPreviewMixin:
             core.set_variant_build_mode(settings, core.BUILD_CONVERTED)
         inactive = inactive_preview_selected(self)
         action = "updating" if getattr(self.viewer, "scene", None) is not None else "building"
-        self.viewer.set_message(f"{action} preview: {'Inactive' if inactive else config}...")
+        pose_visible = (getattr(getattr(self.viewer, 'scene', None), 'preview_snapshot', None) == snapshot
+                        and bool(getattr(self.viewer.scene, 'immediate_pose_meshes', ())
+                                 or getattr(self.viewer.scene, 'immediate_pose_triggers', ())))
+        if not pose_visible:
+            self.viewer.set_message(f"{action} preview: {INACTIVE_LABEL if inactive else config}...")
         self.mesh_scene_running = True
         extra_meshes = tuple(self._selected_extra_preview_ids())
-        # 2026-09-15: The readiness gate above guarantees attribution was
-        # prepared by the worker; this only overlays current manual choices.
-        trigger_actions = self._trigger_actions()
+        # 2026-11-24: The source mesh pass draws no triggers. Let it and its
+        # textures start while the table resolves choices for the final boxes.
+        wait_options = {}
+        if self._ensure_trigger_data():
+            trigger_actions = self._trigger_actions()
+        else:
+            from concurrent.futures import Future
+            pending = Future()
+            self._preview_trigger_actions = snapshot, pending
+            wait_options['trigger_actions_ready'] = pending
+            trigger_actions = {}
         from threading import Event
         self._mesh_scene_cancel = Event()
-        if getattr(self, "_scene_assembler_context", None) is not context:
-            from beamxp.preview_scene_cache import SceneAssemblyCache
-
-            self._scene_assembler = SceneAssemblyCache()
-            self._scene_assembler_context = context
-        future = self.part_resolver.submit(
-            self._mesh_scene_worker,
-            context,
-            conversion_copy,
-            config,
-            extra_meshes,
-            trigger_actions,
-            None,
-            self._mesh_scene_cancel,
-            inactive,
-            self._scene_assembler,
-        )
+        from beamxp.preview_process import service
+        future = service(self).submit(context, {
+            'kind': 'scene', 'conversion': conversion_copy, 'config': config,
+            'extra_meshes': extra_meshes, 'trigger_actions': trigger_actions, 'inactive': inactive,
+            'pose_visible': pose_visible,
+        }, self._mesh_scene_cancel, **wait_options, on_preview=lambda scene: self.worker_queue.put(
+            ('mesh_scene_partial', (seq, snapshot, scene))))
         future.add_done_callback(
             lambda completed, current_seq=seq, current_snapshot=snapshot: self.worker_queue.put(
                 ("mesh_scene_done", (current_seq, current_snapshot, completed))
@@ -643,18 +797,28 @@ class BuildAndPreviewMixin:
         cancelled=None,
         inactive: bool = False,
         assembler=None,
+        provisional=None,
+        source_only=False,
+        visual_inputs=None,
+        resolved_payload=None,
     ):
         def check():
             if cancelled is not None and cancelled.is_set():
-                from concurrent.futures import CancelledError
                 raise CancelledError()
         check()
         if progress:
             progress(.02)
-        if inactive:
+        if resolved_payload is not None:
+            payload = resolved_payload
+        elif inactive:
             from beamxp.inactive_parts import preview_payload
-            payload = preview_payload(core, context, conversion, config_name, context.project_dir / "blender_preview", check)
+            payload = preview_payload(core, context, conversion, config_name, context.project_dir / "blender_preview", check,
+                                      source_only=source_only,
+                                      **({'provisional': provisional} if provisional is not None else {}))
         else:
+            options = {'provisional': provisional} if provisional is not None else {}
+            if source_only:
+                options['source_only'] = True
             payload = core.full_vehicle_preview_payload(
                 context,
                 conversion,
@@ -663,6 +827,7 @@ class BuildAndPreviewMixin:
                 extra_meshes=extra_meshes,
                 trigger_actions=trigger_actions,
                 cancel_check=check,
+                **options,
             )
         check()
         cache_dir = context.project_dir / "blender_preview" / "dae_cache" / "mesh_cache"
@@ -674,10 +839,63 @@ class BuildAndPreviewMixin:
         modes = {str(instance["mesh"]): str(instance.get("mode") or "skip")
                  for instance in payload.get("instances", []) if instance.get("view") != "stock"}
         corrections = core.active_texture_correction_mesh_ids(conversion, object_modes=modes)
+        if conversion.get("instanceTransforms"):
+            from beamxp.instance_transforms import preview_key
+            corrections = set()
+            by_instance = {}
+            for row in payload.get("instances", ()):
+                if row.get("view") == "stock":
+                    continue
+                mesh = row["mesh"]
+                choice = conversion["instanceTransforms"].get(preview_key(row), {})
+                enabled = choice.get("textureCorrection", conversion.get("parts", {}).get(mesh, {}).get("textureCorrection"))
+                enabled = bool(enabled and core.texture_correction_applies(row.get("mode")))
+                by_instance[row.get("instance_ref") or mesh] = enabled
+                if enabled:
+                    corrections.add(mesh)
+            payload["instance_texture_fixes"] = by_instance
+        # 2026-11-15: Shared-atlas pixel jobs may contain unchecked neighbours;
+        # the renderer must retain each configured mesh's Texture Fix choice.
+        payload['texture_correction_meshes'] = sorted(corrections)
+        # 2026-11-24: A reflected atlas neighbour can acquire stitched UVs
+        # even when its own Texture Fix is off. Keep those meshes pending.
+        has_fixes = any(part.get(core.PART_TEXTURE_CORRECTION_KEY)
+                        for part in conversion.get('parts', {}).values() if isinstance(part, dict))
+        source_pending = frozenset(row['mesh'] for row in payload.get('instances', ())
+                                   if (has_fixes or corrections) and row.get('view') != 'stock'
+                                   and row.get('mode') in core.TEXTURE_CORRECTION_MODES)
+        if source_only:
+            # 2026-11-19: Publish source meshes before correction-job planning,
+            # cached surgery lookup or detail bounds. Never bind corrected maps
+            # to this temporary source UV layout, even when a bundle is cached.
+            from beamxp.mesh_preview import build_scene
+            payload['texture_correction_pending'] = True
+            scene = assembler.build(payload, cache_dir) if assembler is not None else build_scene(payload, cache_dir)
+            scene.texture_payload = payload
+            scene.texture_sources = sources_from_payload(payload, corrections)
+            scene.texture_uv_scope = core.display_texture_flip_scope(context)
+            scene.pose_instances = payload.get('instances', ())
+            scene.preview_config_name = config_name
+            scene.preview_identity = (id(context), config_name, ())
+            scene.source_preview = True
+            from beamxp.preview_reuse import source_signature
+            scene.source_material_identity = source_signature(scene)
+            scene.source_material_pending = source_pending
+            check()
+            return scene
+        if not inactive and resolved_payload is None:
+            from beamxp.build_correction_preview import attach_jobs
+            attach_jobs(core, context, conversion, payload, check, provisional=provisional,
+                        **({'visual_inputs': visual_inputs} if visual_inputs is not None else {}))
+        from .managed_occupants import without_seat_entry_boxes
+
+        payload = without_seat_entry_boxes(payload)
         scene = build_preview_scene(
             context, payload, sources_from_payload(payload, corrections), core.display_texture_flip_scope(context),
             assembler=assembler, cache_dir=cache_dir,
         )
+        if not getattr(scene, 'corrected_geometry_meshes', ()) and not hasattr(scene, 'retained_texture_materials'):
+            scene.source_material_pending = source_pending
         check()
         # 2026-10-27: Config selection used to resolve every box synchronously
         # on Tk before it could paint the progress bar. Reuse this worker.
@@ -697,40 +915,103 @@ class BuildAndPreviewMixin:
             progress(.15)
         return scene
 
+    def _handle_mesh_scene_partial(self, payload):
+        seq, snapshot, scene = payload
+        current = self._mesh_scene_snapshot()
+        if (seq != self.mesh_scene_seq or (snapshot != current and getattr(self, '_pending_plate_edit', None) != (snapshot, current))
+                or not self.mesh_scene_running or self.viewer is None or not self.viewer_supports_scene
+                or (getattr(self, 'model_load_busy', False) is True
+                    and getattr(self, '_vehicle_analysis_seq', None) is None)
+                or getattr(self, '_closing', False) is True):
+            return
+        if hasattr(scene, 'texture_payload'):
+            scene.preview_snapshot = snapshot
+        texture_layout = getattr(scene, 'texture_layout_preview', False)
+        if show := getattr(self, '_show_texture_transition', None):
+            show(scene, partial=not texture_layout)
+        else:
+            self.viewer.show_scene(scene, reset_view=False, apply_filters=False, apply_materials=False)
+        # 2026-11-19: Fit a newly selected vehicle on first paint only. The
+        # completed pass must preserve any camera movement made while waiting.
+        reset = getattr(self, 'mesh_scene_reset_pending', False)
+        self.mesh_scene_reset_pending = False
+        self._refresh_viewer(reset=reset)
+        if texture_layout:
+            self._texture_layout_seq = seq
+            self._schedule_texture_preparation(scene)
+            return
+        if getattr(scene, 'source_material_identity', None) is not None:
+            self._schedule_texture_preparation(scene)
+            return
+        self.viewer.set_correction_status(
+            'Meshes shown; resolving geometry and texture corrections…' if getattr(scene, 'source_preview', False)
+            else 'Preview updated; checking JBeam and pipe corrections…')
+
     def _handle_mesh_scene_done(self, payload: object) -> None:
         with timed_ui("_handle_mesh_scene_done"):
             seq, completed_snapshot, completed = payload
+            # 2026-11-15: A vehicle switch can start a new worker before the
+            # old one finishes cancelling. Its reply cannot clear the new job.
+            if seq != self.mesh_scene_seq:
+                return
             self.mesh_scene_running = False
+            current = self._mesh_scene_snapshot()
             should_apply = (
-                seq == self.mesh_scene_seq
-                and completed_snapshot == self._mesh_scene_snapshot()
+                (completed_snapshot == current or getattr(self, '_pending_plate_edit', None) == (completed_snapshot, current))
                 and self.viewer is not None
                 and self.viewer_supports_scene
             )
             try:
                 scene = completed.result()
             except Exception as exc:
-                if should_apply and self.viewer is not None:
+                if not should_apply or (isinstance(exc, CancelledError) and self.mesh_scene_pending):
+                    self._discard_mesh_scene_build()
+                    return
+                # 2026-11-29: Retrying an unchanged failing scene on completion
+                # continually replaces its source preview and hides the error.
+                # Clear the dispatch hash so a subsequent user request can retry.
+                self.mesh_scene_hash = None
+                visible = getattr(self.viewer, 'scene', None)
+                if (getattr(visible, 'preview_snapshot', None) == completed_snapshot
+                        and getattr(self, '_texture_layout_seq', None) == seq):
+                    self.status_var.set(f"JBeam preview preparation failed: {exc}")
+                else:
+                    if cancel := getattr(self, '_cancel_texture_preparation', None):
+                        cancel()
                     self.viewer.set_message(f"preview failed: {exc}")
-                self._discard_mesh_scene_build()
+                    if status := getattr(self.viewer, 'set_correction_status', None):
+                        status(f"Preview failed: {exc}")
+                self.mesh_scene_pending = completed_snapshot != current
+                self._schedule_pending_mesh_scene()
                 return
             if not should_apply:
                 self._discard_mesh_scene_build()
                 return
             assert self.viewer is not None
+            if hasattr(scene, 'texture_payload'):
+                scene.preview_snapshot = completed_snapshot
+            validated = getattr(scene, 'texture_layout_preview', False)
+            if validated:
+                scene.texture_layout_preview = False
+                scene.texture_payload.pop('physical_preparation_pending', None)
+                scene.texture_payload.update(scene.validated_exhaust)
+            key = getattr(self, '_texture_preparation_key', None)
+            already_shown = validated and key is not None and key[:3] == (
+                id(self.context), scene.texture_sources, id(scene))
             reset_view = self.mesh_scene_reset_pending
             if hasattr(scene, "preview_entries"):
                 self.box_preview_by_id.clear()
                 self.box_preview_by_id.update(scene.preview_entries)
                 self._box_preview_config = scene.preview_config_name
                 self._box_preview_key = getattr(scene, "preview_identity", None)
-            ready = getattr(scene, "prepared_texture_result", None)
-            if ready is None and (grey := getattr(self.viewer, "set_texture_correction_pending", None)):
-                grey(None)
-            # 2026-11-08: An uncached scene stays grey; binding old materials
-            # here only uploads maps that the final correction may replace.
-            self.viewer.show_scene(scene, reset_view=False, apply_filters=False,
-                                   apply_materials=False)
+            if not already_shown:
+                if show := getattr(self, '_show_texture_transition', None):
+                    show(scene)
+                else:
+                    self.viewer.show_scene(scene, reset_view=False, apply_filters=False, apply_materials=False)
+            elif result := getattr(self, 'texture_preparation_result', None):
+                from .texture_preparation import correction_status
+                self.viewer.set_correction_status(correction_status(result))
             # 2026-11-04: Changing layout switches vertex buffers immediately;
             # the selected repaired prop's detail position must follow it.
             stock_var = getattr(self.viewer, "stock_var", None)
@@ -747,11 +1028,15 @@ class BuildAndPreviewMixin:
             # cells. A full parts-table rebuild here blocks Tk for large cars.
             self._refresh_preview_dependent_part_cells()
             self._refresh_viewer(reset=reset_view)
+            if schedule_jbeam := getattr(self, '_schedule_jbeam_preview', None):
+                schedule_jbeam()
             if origin_meshes:
                 self._refresh_detail()
-            if schedule := getattr(self, "_schedule_texture_preparation", None):
+            if not already_shown and (schedule := getattr(self, "_schedule_texture_preparation", None)):
                 schedule(scene)
             self._schedule_pending_mesh_scene()
+            if getattr(self, '_pending_plate_edit', None) and getattr(self, 'texture_preparation_result', None):
+                self._schedule_mesh_scene(immediate=True)
 
     def _discard_mesh_scene_build(self) -> None:
         """Forget a build that never reached the screen, and try again.
@@ -805,14 +1090,21 @@ class BuildAndPreviewMixin:
             if config_name is None:
                 raise RuntimeError(f"Unknown generated config {output_name!r}")
             if self._preview_needs_generated_output(context, conversion, config_name, output_name):
+                prepared = None
                 if preparation is not None:
-                    preparation.result()
+                    prepared = preparation.result()
                 result = core.build_batch(
                     context,
                     conversion,
                     write_zip=False,
                     install=False,
                     mods_folder=None,
+                    jbeam_prepared=preparation is not None,
+                    prepared_build=prepared.get("buildPreparation") if isinstance(prepared, dict) else None,
+                    save_project_config=False,
+                    progress_events=lambda event: job.publish(self.worker_queue, "build_progress", {
+                        **event, "progress_start": PREPARATION_PROGRESS_SHARE if preparation is not None else 0.0,
+                    }),
                 )
                 if output_name not in result.generated_configs:
                     raise RuntimeError(f"Output {output_name!r} was not generated by the current settings")

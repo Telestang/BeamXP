@@ -82,6 +82,9 @@ if __package__ in (None, ""):
 
 from beamxp.core.texture_image import open_texture_image
 from beamxp.core.texture_cache import open_cached_texture_image
+from mesh_segmentation_transform.uv_topology import cache_triangle_groups, shared_uv_topology
+from mesh_segmentation_transform.surface_clearance import clearance_query_workers
+from mesh_segmentation_transform.pixel_polygons import prepare_pixel_polygons
 
 from mesh_segmentation_transform.annotate_texture_regions import (  # noqa: E402
     DEFAULT_CONFIG,
@@ -112,7 +115,8 @@ from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (  # noqa:
     local_name,
     parse_geometry,
     qname,
-    export_transformed_part_dae,
+    # 2026-11-12: DAE workers use this public export hook, including test overrides.
+    export_transformed_part_dae,  # noqa: F401
     resolve_archive_texture_member,
     safe_name,
     scan_vehicle_archive,  # noqa: F401  (re-exported for the CLI)
@@ -136,6 +140,7 @@ from mesh_segmentation_transform.extract_uv_island_paths import (  # noqa: E402
     discontinuous_edge_extents,
     merge_overlapping_mask_crops,
     overlapping_mask_crop_groups,
+    prepare_discontinuous_edges,
 )
 from mesh_segmentation_transform.glyph_lab_detection import (  # noqa: E402
     DEFAULT_GLYPH_LAB_CONFIG,
@@ -529,6 +534,9 @@ class RhdTextureConfig:
     # 2026-11-02: Active props supply (mesh, centre, axis, radius, scene rows).
     # Append for positional capture compatibility; empty keeps fascia-only work.
     steering_columns: tuple = ()
+    # 2026-11-18: Ordinary mirrored props may follow a qualified separate host;
+    # structural swaps remain forced mirrors.
+    adoptable_prop_meshes: tuple[str, ...] = ()
 
     def __setstate__(self, state) -> None:
         # 2026-10-26: Captures made before evidence caching lack its flag.
@@ -1148,6 +1156,10 @@ def _intersect(a: np.ndarray, b: np.ndarray, axis: int, limit: float) -> np.ndar
 
 def clip_to_unit_tile(polygon: np.ndarray) -> np.ndarray:
     """Sutherland-Hodgman clip of a UV polygon to the unit tile."""
+    # 2026-11-13: An in-tile polygon survives all four passes unchanged.
+    # Keep the original floating dtype conversion and independent output.
+    if len(polygon) and np.all(polygon >= 0.0) and np.all(polygon <= 1.0):
+        return np.array(polygon, dtype=float, copy=True)
     for axis, limit, keep_greater in (
         (0, 0.0, True), (0, 1.0, False), (1, 0.0, True), (1, 1.0, False)
     ):
@@ -1169,10 +1181,33 @@ def clip_to_unit_tile(polygon: np.ndarray) -> np.ndarray:
     return polygon
 
 
+def _uv_pixel_polygons(triangle: np.ndarray, width: int, height: int) -> Iterable[np.ndarray]:
+    """2026-11-13: Preserve tile order, clipping, rounding and area filtering."""
+    min_u, min_v = triangle.min(axis=0)
+    max_u, max_v = triangle.max(axis=0)
+    for shift_u in range(math.floor(min_u), math.floor(max_u) + 1):
+        for shift_v in range(math.floor(min_v), math.floor(max_v) + 1):
+            clipped = clip_to_unit_tile(triangle - (shift_u, shift_v))
+            if len(clipped) < 3:
+                continue
+            points = np.empty((len(clipped), 2), dtype=np.int32)
+            points[:, 0] = np.clip(
+                np.round(clipped[:, 0] * (width - 1)), 0, width - 1
+            )
+            points[:, 1] = np.clip(
+                np.round((1.0 - clipped[:, 1]) * (height - 1)), 0, height - 1
+            )
+            if cv2.contourArea(points) <= 0.01:
+                continue
+            yield points
+
+
 def rasterise_uv_triangles(
     triangles: list[np.ndarray],
     width: int,
     height: int,
+    *,
+    polygons: tuple[tuple[np.ndarray, ...], ...] | None = None,
 ) -> np.ndarray:
     """Fill UV triangles into a boolean mask, resolving wrapped coordinates.
 
@@ -1186,24 +1221,11 @@ def rasterise_uv_triangles(
     return nothing -- 88.9% of attempts measured on a scintilla dashboard.
     """
     occupied = np.zeros((height, width), dtype=np.uint8)
-    for triangle in triangles:
-        min_u, min_v = triangle.min(axis=0)
-        max_u, max_v = triangle.max(axis=0)
-        for shift_u in range(math.floor(min_u), math.floor(max_u) + 1):
-            for shift_v in range(math.floor(min_v), math.floor(max_v) + 1):
-                clipped = clip_to_unit_tile(triangle - (shift_u, shift_v))
-                if len(clipped) < 3:
-                    continue
-                points = np.empty((len(clipped), 2), dtype=np.int32)
-                points[:, 0] = np.clip(
-                    np.round(clipped[:, 0] * (width - 1)), 0, width - 1
-                )
-                points[:, 1] = np.clip(
-                    np.round((1.0 - clipped[:, 1]) * (height - 1)), 0, height - 1
-                )
-                if cv2.contourArea(points) <= 0.01:
-                    continue
-                cv2.fillPoly(occupied, [points], 255, lineType=cv2.LINE_8)
+    if polygons is None:
+        polygons = prepare_pixel_polygons(triangles, width, height, _uv_pixel_polygons)
+    for index, triangle in enumerate(triangles):
+        for points in polygons[index]:
+            cv2.fillPoly(occupied, [points], 255, lineType=cv2.LINE_8)
     return occupied > 0
 
 
@@ -1220,34 +1242,15 @@ def rasterise_uv_triangles_crop(
     :func:`rasterise_uv_triangles`; only the destination origin changes.
     """
     height, width = mirror_mask.shape[:2]
-    polygons: list[np.ndarray] = []
-    min_x, min_y = width, height
-    max_x = max_y = -1
-    for triangle in triangles:
-        min_u, min_v = triangle.min(axis=0)
-        max_u, max_v = triangle.max(axis=0)
-        for shift_u in range(math.floor(min_u), math.floor(max_u) + 1):
-            for shift_v in range(math.floor(min_v), math.floor(max_v) + 1):
-                clipped = clip_to_unit_tile(triangle - (shift_u, shift_v))
-                if len(clipped) < 3:
-                    continue
-                points = np.empty((len(clipped), 2), dtype=np.int32)
-                points[:, 0] = np.clip(
-                    np.round(clipped[:, 0] * (width - 1)), 0, width - 1
-                )
-                points[:, 1] = np.clip(
-                    np.round((1.0 - clipped[:, 1]) * (height - 1)), 0, height - 1
-                )
-                if cv2.contourArea(points) <= 0.01:
-                    continue
-                polygons.append(points)
-                min_x = min(min_x, int(points[:, 0].min()))
-                min_y = min(min_y, int(points[:, 1].min()))
-                max_x = max(max_x, int(points[:, 0].max()))
-                max_y = max(max_y, int(points[:, 1].max()))
-
+    # 2026-11-14: Reuse the same batched pixel conversion as full masks;
+    # only the destination canvas is cropped. Wrapped UVs keep the tile walk.
+    polygons = [points for group in prepare_pixel_polygons(triangles, width, height, _uv_pixel_polygons)
+                for points in group]
     if not polygons:
         return None
+    all_points = np.concatenate(polygons)
+    min_x, min_y = map(int, all_points.min(axis=0))
+    max_x, max_y = map(int, all_points.max(axis=0))
 
     geometry = np.zeros((max_y - min_y + 1, max_x - min_x + 1), dtype=np.uint8)
     shifted = [points - np.asarray((min_x, min_y), dtype=np.int32) for points in polygons]
@@ -2127,11 +2130,14 @@ def scoped_parts_using_material(
     return texture_bindings_for_parts(archive, loaded, parts).get(texture_member, [])
 
 
+@clearance_query_workers()
 def sweep_part(
     loaded: LoadedDae,
     part: DaePart,
     config: RhdTextureConfig,
     cache: dict[str, object] | None = None,
+    *,
+    source_digest: str | None = None,
 ) -> object:
     """Symmetry sweep for one part, memoised by part key.
 
@@ -2142,16 +2148,22 @@ def sweep_part(
     """
     if cache is not None and part.key in cache:
         return cache[part.key]
-    from mesh_segmentation_transform.correction_work_cache import sweep_record
+    from mesh_segmentation_transform.correction_work_cache import (
+        SweepCache,
+        sweep_record,
+    )
+
+    if isinstance(cache, SweepCache) and config.enable_correction_work_cache:
+        source_digest = cache.source_digest()
 
     references = tuple((centre, axis, radius, active) for mesh, centre, axis, radius, active in config.steering_columns
                        if mesh in (part.key, part.node_id, part.node_name))
     if references:
         from mesh_segmentation_transform.steering_columns import augment_sweep
 
-        persistent, identity, result = sweep_record(loaded, part, config)
+        persistent, identity, result = sweep_record(loaded, part, config, source_digest)
         if result is None:
-            base = sweep_part(loaded, part, replace(config, steering_columns=()))
+            base = sweep_part(loaded, part, replace(config, steering_columns=()), source_digest=source_digest)
             result = augment_sweep(loaded, base, references, config)
             if persistent is not None:
                 persistent.store(identity, result)
@@ -2159,7 +2171,7 @@ def sweep_part(
             cache[part.key] = result
         return result
 
-    persistent, identity, result = sweep_record(loaded, part, config)
+    persistent, identity, result = sweep_record(loaded, part, config, source_digest)
     if result is not None:
         if cache is not None:
             cache[part.key] = result
@@ -2356,6 +2368,8 @@ def rasterise_axis_map(
     axes: np.ndarray,
     width: int,
     height: int,
+    *,
+    polygons: tuple[tuple[np.ndarray, ...], ...] | None = None,
 ) -> np.ndarray:
     """Paint each mirrored triangle's chosen axis into a per-texel map.
 
@@ -2364,26 +2378,18 @@ def rasterise_axis_map(
     exact where several triangles overlap one glyph.
     """
     axis_map = np.zeros((height, width), dtype=np.uint8)
-    for triangle, axis in zip(triangles, axes):
+    count = min(len(triangles), len(axes))
+    if polygons is None:
+        selected = [(triangle, axis) for triangle, axis in zip(triangles, axes) if axis != AXIS_UNKNOWN]
+        polygons = prepare_pixel_polygons([row[0] for row in selected], width, height, _uv_pixel_polygons)
+        axes = [row[1] for row in selected]
+        count = len(selected)
+    for index in range(count):
+        axis = axes[index]
         if axis == AXIS_UNKNOWN:
             continue
-        min_u, min_v = triangle.min(axis=0)
-        max_u, max_v = triangle.max(axis=0)
-        for shift_u in range(math.floor(min_u), math.floor(max_u) + 1):
-            for shift_v in range(math.floor(min_v), math.floor(max_v) + 1):
-                clipped = clip_to_unit_tile(triangle - (shift_u, shift_v))
-                if len(clipped) < 3:
-                    continue
-                points = np.empty((len(clipped), 2), dtype=np.int32)
-                points[:, 0] = np.clip(
-                    np.round(clipped[:, 0] * (width - 1)), 0, width - 1
-                )
-                points[:, 1] = np.clip(
-                    np.round((1.0 - clipped[:, 1]) * (height - 1)), 0, height - 1
-                )
-                if cv2.contourArea(points) <= 0.01:
-                    continue
-                cv2.fillPoly(axis_map, [points], int(axis), lineType=cv2.LINE_8)
+        for points in polygons[index]:
+            cv2.fillPoly(axis_map, [points], int(axis), lineType=cv2.LINE_8)
     return axis_map
 
 
@@ -2550,14 +2556,35 @@ def skew_triangle_frames(
     frames: list[
         tuple[tuple[float, float, float, float], np.ndarray, np.ndarray]
     ] = []
-    for triangle, surface in zip(triangles, surfaces):
-        image_x, image_y, _normal, usable = _surface_pixel_frame(
-            np.asarray([triangle], dtype=float),
-            np.asarray([surface], dtype=float),
-            width,
-            height,
-        )
-        if not bool(usable[0]):
+    count = min(len(triangles), len(surfaces))
+    if not count:
+        return ()
+    # 2026-11-14: The derivative calculation already accepts a triangle batch;
+    # keep the wrapped clipping and frame order while avoiding per-face calls.
+    uv = np.asarray(triangles[:count], dtype=float)
+    image_x, image_y, _normal, usable = _surface_pixel_frame(
+        uv,
+        np.asarray(surfaces[:count], dtype=float),
+        width,
+        height,
+    )
+    # 2026-11-14: Strictly in-tile faces need neither clipping nor a tile
+    # walk. Float32 bounds retain _triangle_pixel_points' rounding, including
+    # subpixel triangles; faces on a tile boundary still take the full path.
+    inside = np.all((uv >= 0.0) & (uv < 1.0), axis=(1, 2))
+    points = np.empty(uv.shape, dtype=np.float32)
+    points[:, :, 0] = uv[:, :, 0] * max(width - 1, 1)
+    points[:, :, 1] = (1.0 - uv[:, :, 1]) * max(height - 1, 1)
+    lower, upper = points.min(axis=1), points.max(axis=1)
+    for index, triangle in enumerate(triangles[:count]):
+        if not bool(usable[index]):
+            continue
+        if inside[index]:
+            # 2026-11-14: Keep scalar +1 promotion identical to the wrapped
+            # path, including on NumPy versions with different scalar rules.
+            tri_box = (float(lower[index, 0]), float(lower[index, 1]),
+                       float(upper[index, 0] + 1.0), float(upper[index, 1] + 1.0))
+            frames.append((tri_box, image_x[index].copy(), image_y[index].copy()))
             continue
         min_u, min_v = triangle.min(axis=0)
         max_u, max_v = triangle.max(axis=0)
@@ -2574,7 +2601,7 @@ def skew_triangle_frames(
                     float(points[:, 0].max() + 1.0),
                     float(points[:, 1].max() + 1.0),
                 )
-                frames.append((tri_box, image_x[0].copy(), image_y[0].copy()))
+                frames.append((tri_box, image_x[index].copy(), image_y[index].copy()))
     return tuple(frames)
 
 
@@ -2654,6 +2681,7 @@ class DomainMasks:
         tuple[tuple[float, float, float, float], np.ndarray, np.ndarray], ...
     ] | None = None
     skew_frame_size: tuple[int, int] | None = None
+    overlapping_charts: dict[int, tuple[UvIslandCrop, ...]] | None = None
 
 
 def domain_uv_islands(
@@ -2719,10 +2747,15 @@ def domain_island_labels(
     """
     if masks.island_labels is None or masks.island_stats is None:
         islands = domain_uv_islands(masks, padding_px)
-        merged = merge_overlapping_mask_crops(
-            tuple((crop.bounds[0], crop.bounds[1], crop.mask) for crop in islands),
-            ISLAND_SHARED_REGION_OVERLAP,
-        )
+        crops = tuple((crop.bounds[0], crop.bounds[1], crop.mask) for crop in islands)
+        groups = overlapping_mask_crop_groups(crops, ISLAND_SHARED_REGION_OVERLAP)
+        merged = merge_overlapping_mask_crops(crops, groups=groups)
+        # 2026-11-24: A symmetric union can exchange the labels of switches
+        # that each sample a different chart inside that union.
+        masks.overlapping_charts = {
+            label: tuple(islands[i] for i in indices)
+            for label, indices in enumerate(groups, start=1) if len(indices) > 1
+        }
         labels = np.zeros(masks.mirror.shape[:2], dtype=np.int32)
         stats = np.zeros((len(merged) + 1, 5), dtype=np.int32)
         for index, (x, y, mask) in enumerate(merged, start=1):
@@ -2749,6 +2782,51 @@ def domain_island_labels(
     return masks.island_label_count, masks.island_labels, masks.island_stats
 
 
+def chart_preserved_by_flip(chart: UvIslandCrop, flip: IslandFlip, min_similarity: float) -> bool:
+    """2026-11-24: Check the proposed reflection about the atlas line for this individual UV chart."""
+    cx, cy, _, _ = chart.bounds
+    if flip.rotated_corners is not None and flip.rotated_axis is not None:
+        corners = tuple((px - cx, py - cy) for px, py in flip.rotated_corners)
+        share = rotated_exchangeable_share(chart.mask, corners, flip.rotated_axis, within=chart.mask)
+        # 2026-11-24: Reflection preserves area, so the union has 2 - share times the chart area.
+        return share / (2 - share) >= min_similarity
+
+    x, y, w, h = flip.bounds
+    if flip.axis == "horizontal":
+        mask, partner_sum = chart.mask, 2 * (x - cx) + w - 1
+    else:
+        mask, partner_sum = chart.mask.T, 2 * (y - cy) + h - 1
+    # 2026-11-24: Only these local columns have a reflected partner inside the crop.
+    start = max(0, partner_sum - (mask.shape[1] - 1))
+    stop = min(mask.shape[1], partner_sum + 1)
+    if stop <= start:
+        return False
+    window = mask[:, start:stop]
+    shared = np.count_nonzero(window & window[:, ::-1])
+    union = 2 * np.count_nonzero(mask) - shared
+    return shared >= min_similarity * union
+
+
+def chart_preserving_flips(
+    flips: list[IslandFlip], masks: DomainMasks, config: RhdTextureConfig,
+    flipped_islands: np.ndarray | None = None,
+) -> list[IslandFlip]:
+    """2026-11-24: Let glyphs on displaced subcharts fall through to in-place correction."""
+    if not masks.overlapping_charts:
+        return flips
+    threshold = min(max(float(config.min_island_symmetry), 0.0), 1.0)
+    approved = []
+    for flip in flips:
+        charts = masks.overlapping_charts.get(flip.label, ())
+        if all(chart_preserved_by_flip(chart, flip, threshold) for chart in charts):
+            approved.append(flip)
+        elif flipped_islands is not None:
+            x, y, w, h = flip.bounds
+            window = flipped_islands[y:y + h, x:x + w]
+            window[masks.island_labels[y:y + h, x:x + w] == flip.label] = False
+    return approved
+
+
 def domain_skew_frames(
     masks: DomainMasks,
     size: tuple[int, int],
@@ -2765,6 +2843,7 @@ def domain_skew_frames(
     return masks.skew_frames
 
 
+@cache_triangle_groups
 def uv_island_triangle_groups(
     triangles: tuple[np.ndarray, ...],
     surfaces: tuple[np.ndarray, ...] = (),
@@ -2998,7 +3077,12 @@ def _build_domain_masks_uninstrumented(
 
     log(f"  rasterising {len(mirrored_triangles):,} mirrored and "
         f"{len(rigid_triangles):,} rigid UV triangles")
-    mirror = rasterise_uv_triangles(mirrored_triangles, width, height)
+    # 2026-11-13: Mirror coverage and axes draw the same pixel polygons.
+    # Retain only this build's coordinates; each canvas keeps its paint order.
+    polygons = None
+    if mirrored_surfaces:
+        polygons = prepare_pixel_polygons(mirrored_triangles, width, height, _uv_pixel_polygons)
+    mirror = rasterise_uv_triangles(mirrored_triangles, width, height, polygons=polygons)
     rigid_mask = rasterise_uv_triangles(rigid_triangles, width, height)
     conflict = mirror & rigid_mask
     mirror &= ~conflict
@@ -3013,7 +3097,7 @@ def _build_domain_masks_uninstrumented(
             width,
             height,
         )
-        axis_map = rasterise_axis_map(mirrored_triangles, axes, width, height)
+        axis_map = rasterise_axis_map(mirrored_triangles, axes, width, height, polygons=polygons)
         painted = axis_map[mirror]
         horizontal = int((painted == AXIS_HORIZONTAL).sum())
         vertical = int((painted == AXIS_VERTICAL).sum())
@@ -3071,15 +3155,16 @@ def domains_can_share_a_correction(a: DomainMasks, b: DomainMasks) -> bool:
     """
     if (a.mirror & b.rigid).any() or (b.mirror & a.rigid).any():
         return False
-    overlap = float((a.mirror & b.mirror).sum())
+    overlap = float(np.count_nonzero(a.mirror & b.mirror))
     if not overlap:
         return True
-    union = float((a.mirror | b.mirror).sum())
+    union = float(np.count_nonzero(a.mirror | b.mirror))
     return overlap / max(union, 1.0) >= SHARED_DOMAIN_MIN_OVERLAP
 
 
 def group_shareable_jobs(
     jobs: list[tuple[TextureCorrectionJob, DomainMasks]],
+    compatibility_cache: dict | None = None,
 ) -> list[list[tuple[TextureCorrectionJob, DomainMasks]]]:
     """Partition this texture's jobs into the fewest files they can share.
 
@@ -3093,13 +3178,25 @@ def group_shareable_jobs(
     sharing is not transitive: two domains either side of a third can each be
     disjoint from it and collide with each other.
     """
+    def compatible(a, b):
+        if compatibility_cache is None:
+            return domains_can_share_a_correction(a, b)
+        # 2026-11-10: Sibling layers reuse the same immutable domain masks.
+        # Retain their objects so a freed object's id cannot alias a later pair.
+        if id(a) > id(b):
+            a, b = b, a
+        key = id(a), id(b)
+        if key not in compatibility_cache:
+            compatibility_cache[key] = (a, b, domains_can_share_a_correction(a, b))
+        return compatibility_cache[key][2]
+
     groups: list[list[tuple[TextureCorrectionJob, DomainMasks]]] = []
     for job, masks in jobs:
         for group in groups:
             if group[0][0].evidence_scope != job.evidence_scope:
                 continue
             if all(
-                domains_can_share_a_correction(masks, other) for _job, other in group
+                compatible(masks, other) for _job, other in group
             ):
                 group.append((job, masks))
                 break
@@ -3621,6 +3718,7 @@ def planned_simple_uv_flips(
     flips = simple_uv_domain_flips(
         masks.mirror, config, masks.axis_map, components, source_corners,
     )
+    flips = chart_preserving_flips(flips, masks, config)
     masks.simple_uv_flips = tuple(flips)
     masks.simple_uv_flips_key = key
     return list(flips)
@@ -7086,6 +7184,8 @@ def material_mesh_seam_extents(
     symbols: set[str] | tuple[str, ...],
     size: tuple[int, int],
     geometry_ids: frozenset[str] | None = None,
+    *,
+    detection_session: ProductionDetectionSession | None = None,
 ) -> np.ndarray | None:
     """Every edge this material's mesh does not carry through, by chart size.
 
@@ -7109,8 +7209,17 @@ def material_mesh_seam_extents(
     seams: np.ndarray | None = None
     for symbol in sorted(symbols):
         try:
+            prepared = None
+            if detection_session is not None:
+                # 2026-11-13: Retain the actual XML root in the key so object
+                # ids cannot be recycled. This source is fixed per export.
+                prepared = detection_session.mesh_seam_geometry(
+                    (root, symbol, geometry_ids),
+                    lambda symbol=symbol: prepare_discontinuous_edges(root, symbol, geometry_ids=geometry_ids),
+                )
             extents, _stats = discontinuous_edge_extents(
                 root, symbol, (width, height), geometry_ids=geometry_ids,
+                prepared=prepared,
             )
         except ValueError:
             continue
@@ -8045,7 +8154,7 @@ def _ordinary_layer_evidence_for_opacity_fallback(
 
 
 def write_corrected_texture(texture_path, rgba, changed_texels, output_directory, stem,
-                            layer_kind, config, log):
+                            layer_kind, config, log, *, encoded_reference=None):
     """2026-10-29: One encoding path for fresh and cached production pixels."""
     from mesh_segmentation_transform.correction_work_cache import encode_dds
 
@@ -8071,6 +8180,7 @@ def write_corrected_texture(texture_path, rgba, changed_texels, output_directory
             source=texture_path if config.reuse_unchanged_dds_blocks else None,
             changed=changed_texels,
             encode=_timed_write_dds,
+            reference=encoded_reference,
         )
         reused = int(info.get("reusedBlocks") or 0)
         log(f"  wrote {dds_path.name}  {str(info['codec']).upper()} "
@@ -8399,7 +8509,7 @@ def build_rhd_texture(
             nonlocal evidence_cacheable
             try:
                 return material_mesh_seam_extents(
-                    loaded, symbols, (width, height)
+                    loaded, symbols, (width, height), detection_session=detection_session,
                 )
             except Exception as exc:                   # pragma: no cover
                 evidence_cacheable = False
@@ -9229,6 +9339,21 @@ def build_rhd_texture(
         mirrored_rotations = kept_rotations
         mirrored_masks = kept_masks
 
+    # 2026-11-22: Hidden atlas paint can look like a glyph when neighbouring UV
+    # charts coalesce (Percheron's CB). Reject it before sharing evidence or
+    # deciding whether ordinary detection suppresses the opacity fallback.
+    if (prepared_evidence is None and not authoritative_mask_regions
+            and authoritative_masks and mirrored_regions):
+        from mesh_segmentation_transform.glyph_visibility import visible_region_indices
+
+        kept = visible_region_indices(archive, candidates, texture_member,
+                                      mirrored_regions, mirrored_masks, (width, height), config)
+        if len(kept) != len(mirrored_regions):
+            log(f"  ignored {len(mirrored_regions) - len(kept)} mostly transparent glyph candidate(s)")
+            mirrored_regions = [mirrored_regions[i] for i in kept]
+            mirrored_rotations = [mirrored_rotations[i] for i in kept]
+            mirrored_masks = [mirrored_masks[i] for i in kept]
+
     shared_layer_sources: tuple[str, ...] = ()
     shared_layer_regions_added = 0
     if shared_layer_regions is not None:
@@ -9299,12 +9424,14 @@ def build_rhd_texture(
         flipped_islands = np.zeros_like(mirror_mask)
         labels = components[1]
         for flip in flips:
-            flipped_islands |= labels == flip.label
+            x, y, w, h = flip.bounds
+            flipped_islands[y:y + h, x:x + w] |= labels[y:y + h, x:x + w] == flip.label
     else:
         with timed("plan island flips"):
             flips, flipped_islands = plan_island_flips(
                 mirror_mask, mirrored_regions, config, masks.axis_map, components,
             )
+            flips = chart_preserving_flips(flips, masks, config, flipped_islands)
     label_image = components[1] if flips else None
     # The plan is recorded as it is applied, so every other map of the material
     # can be turned over by exactly the same steps in exactly the same order.
@@ -9615,6 +9742,7 @@ def build_rhd_texture(
         seconds=timing["seconds"],
     )
 
+    material_aliases, material_report = texture_material_report(archive, candidates, symbols)
     stem = _texture_stem(texture_member)
     if part_group_index > 1:
         stem = f"{stem}_{part_group_index}"
@@ -9651,7 +9779,7 @@ def build_rhd_texture(
     elif pixel_sink is not None:
         # 2026-10-26: The live viewer consumes the production pass's pixels
         # before DDS encoding. Detection, plans, masks and flips are identical.
-        pixel_sink(texture_member, tuple(part_scope or ()), material_layer_scope, rgba)
+        pixel_sink(texture_member, tuple(part_scope or ()), pixel_layer_bindings(material_report, material_layer_scope), rgba)
         png_path = dds_path = None
         info = {"codec": "preview", "levels": 1, "bytes": 0}
     else:
@@ -9746,61 +9874,13 @@ def build_rhd_texture(
         )
         log(f"  wrote {overlay_path.name}")
 
-    material_aliases = material_aliases_for_candidates(candidates, symbols)
-    switch_base_aliases = tuple(
-        dict.fromkeys(
-            binding.dae_material
-            for _part, binding in candidates
-            if _normalise_material_alias(binding.dae_material)
-            in getattr(archive, "material_switch_targets", {})
-        )
-    )
-    source_materials = _source_material_reports_for_aliases(
-        archive,
-        material_aliases,
-    )
-    layer_bindings = [
-        {
-            "dae_material": binding.dae_material,
-            "material_key": binding.material_key,
-            "materials_member": binding.materials_member,
-            "stage_key": getattr(binding, "stage_key", "baseColorMap"),
-            "kind": getattr(binding, "kind", "colour"),
-        }
-        for _part, binding in candidates
-    ]
-    layer_bindings = list(
-        {
-            (
-                entry["dae_material"],
-                entry["material_key"],
-                entry["materials_member"],
-                entry["stage_key"],
-            ): entry
-            for entry in layer_bindings
-        }.values()
-    )
     texture_report: dict[str, object] = {
         "texture": texture_member,
         "layer_kind": layer_kind,
         "stage_keys": list(layer_stage_keys),
-        "layer_bindings": layer_bindings,
+        **material_report,
         "size": [width, height],
         "source_texture_path": str(texture_path),
-        "selected_parts": [
-            {
-                "key": part.key,
-                "label": part.label,
-                "node_id": part.node_id,
-                "node_name": part.node_name,
-                "geometry_ids": [instance.geometry_id for instance in part.instances],
-                "dae_material": binding.dae_material,
-                "material_key": binding.material_key,
-            }
-            for part, binding in candidates
-        ],
-        "material_aliases": list(material_aliases),
-        "switch_base_aliases": list(switch_base_aliases),
         # A concrete materials-JSON definition can split a shared scalar map
         # into several files while its colour map has only one. Keep their
         # common part scope in both reports so the manifest reunites the maps.
@@ -9836,8 +9916,6 @@ def build_rhd_texture(
             if material_scope or material_layer_scope
             else {}
         ),
-        "source_materials": source_materials,
-        "collada_symbols": sorted(symbols),
         "parts_analysed": analysed,
         "mirror_coverage": round(float(mirror_mask.mean()), 6),
         "rigid_coverage": round(float(rigid_mask.mean()), 6),
@@ -10592,6 +10670,68 @@ def _json_safe(value: object) -> object:
     return value
 
 
+def pixel_layer_bindings(report, fallback=()):
+    # 2026-11-29: Two DAE slots can use the same off-state material and texture
+    # while their UVs require different edits to that texture.
+    bindings = report.get("layer_bindings", ())
+    if bindings:
+        return tuple(sorted({(b["materials_member"], b["material_key"], _normalise_material_alias(b["dae_material"]))
+                             for b in bindings}))
+    return tuple(sorted(tuple(layer) for layer in report.get("material_layer_scope", fallback)))
+
+
+def texture_material_report(archive, candidates, symbols):
+    material_aliases = material_aliases_for_candidates(candidates, symbols)
+    switch_base_aliases = tuple(
+        dict.fromkeys(
+            binding.dae_material
+            for _part, binding in candidates
+            if _normalise_material_alias(binding.dae_material)
+            in getattr(archive, "material_switch_targets", {})
+        )
+    )
+    source_materials = _source_material_reports_for_aliases(
+        archive,
+        material_aliases,
+    )
+    layer_bindings = [
+        {
+            "dae_material": binding.dae_material,
+            "material_key": binding.material_key,
+            "materials_member": binding.materials_member,
+            "stage_key": getattr(binding, "stage_key", "baseColorMap"),
+            "kind": getattr(binding, "kind", "colour"),
+        }
+        for _part, binding in candidates
+    ]
+    layer_bindings = list(
+        {
+            (
+                entry["dae_material"],
+                entry["material_key"],
+                entry["materials_member"],
+                entry["stage_key"],
+            ): entry
+            for entry in layer_bindings
+        }.values()
+    )
+    return material_aliases, {
+        "layer_bindings": layer_bindings,
+        "source_materials": source_materials,
+        "collada_symbols": sorted(symbols),
+        "selected_parts": [
+            {
+                **_part_report(part),
+                "dae_material": binding.dae_material,
+                "material_key": binding.material_key,
+            }
+            for part, binding in candidates
+        ],
+        "material_aliases": list(material_aliases),
+        "switch_base_aliases": list(switch_base_aliases),
+    }
+
+
 def _part_report(part: DaePart) -> dict[str, object]:
     return {
         "key": part.key,
@@ -10743,6 +10883,8 @@ def _texture_worker_init(
     config: RhdTextureConfig,
     mser_config: MserConfig,
     relief_mser_config: MserConfig,
+    workspace_root: str | None = None,
+    *, loaded=None,
 ) -> None:
     """Give this process its own DAE and its own extraction workspace.
 
@@ -10753,9 +10895,10 @@ def _texture_worker_init(
     outright.  Re-extracting is cheap beside a job, and the page cache absorbs
     most of it.
     """
-    workspace = Path(tempfile.mkdtemp(prefix="beamxp_rhd_worker_"))
+    # 2026-11-10: The caller owns this directory even after forced worker exit.
+    workspace = Path(tempfile.mkdtemp(prefix="worker_", dir=workspace_root))
     _TEXTURE_WORKER["archive"] = replace(archive, workspace=workspace)
-    _TEXTURE_WORKER["loaded"] = load_dae(Path(dae_path))
+    _TEXTURE_WORKER["loaded"] = loaded if loaded is not None else load_dae(Path(dae_path))
     _TEXTURE_WORKER["config"] = config
     _TEXTURE_WORKER["mser_config"] = mser_config
     _TEXTURE_WORKER["relief_mser_config"] = relief_mser_config
@@ -10868,6 +11011,7 @@ def _run_texture_correction_task_group(tasks, output_directory, context):
     return run_group(tasks, output_directory, context, _compute_texture_correction_task_group)
 
 
+@shared_uv_topology()
 def _compute_texture_correction_task_group(
     tasks: tuple[TextureCorrectionTask, ...],
     output_directory: Path,
@@ -10961,9 +11105,14 @@ def _note_group_done(group_index, task_groups, report, future) -> None:
         report(group_index)
 
 
+class _TextureGroupPixels(list):
+    """2026-11-10: Small outcomes plus paths to privately staged pixel arrays."""
+
+
 def _run_texture_correction_task_group_in_worker(
     tasks: tuple[TextureCorrectionTask, ...],
     output_directory: Path,
+    pixel_directory: str | None = None,
 ) -> list[TextureCorrectionTaskOutcome]:
     """Pool entry point for a same-material/same-part layer group.
 
@@ -10971,11 +11120,22 @@ def _run_texture_correction_task_group_in_worker(
     task would mean snapshotting a running total once per layer and absorbing
     the same seconds several times over.
     """
-    outcomes = _run_texture_correction_task_group(
-        tasks, output_directory, _TEXTURE_WORKER
-    )
+    TIMINGS.clear()
+    context = _TEXTURE_WORKER
+    pixels = []
+    if pixel_directory is not None:
+        def capture(member, scope, layers, rgba):
+            with tempfile.NamedTemporaryFile(dir=pixel_directory, suffix=".npy", delete=False) as stream:
+                np.save(stream, rgba, allow_pickle=False)
+                pixels.append((member, scope, layers, stream.name))
+
+        context = {**context, "pixel_sink": capture}
+    outcomes = _run_texture_correction_task_group(tasks, output_directory, context)
     if outcomes:
         outcomes[0].timings = TIMINGS.snapshot()
+    if pixel_directory is not None:
+        outcomes = _TextureGroupPixels(outcomes)
+        outcomes.pixels = pixels
     return outcomes
 
 
@@ -11050,7 +11210,11 @@ def export_parts_preview(
     if not parts:
         raise ValueError("No parts selected for preview export.")
     relief_mser_config = relief_mser_config or DEFAULT_RELIEF_DETECTION_CONFIG
-    if pixel_sink is not None:
+    from beamxp.texture_workers import parallel_preparation_available, texture_executor
+
+    # 2026-11-10: A daemon without an app-owned pool remains serial. Pixel
+    # consumers can now use workers through temporary arrays, like Build.
+    if not parallel_preparation_available():
         config = replace(config, texture_job_workers=1)
 
     phase_started = time.perf_counter()
@@ -11066,11 +11230,24 @@ def export_parts_preview(
     TIMINGS.clear()
     export_started = time.perf_counter()
     texture_parts = texture_part_scope if texture_part_scope is not None else parts
+    # 2026-11-14: Shared-atlas discovery probes neighbours that may never join
+    # this correction. Dumptruck's unused graffiti maps must not fail an
+    # interior-only job. Collect required-file failures afresh on a shallow
+    # archive view; keep the caller's diagnostics and shared source data intact.
+    binding_archive = copy.copy(archive)
+    binding_archive.unresolved_texture_references = set()
     with timed("resolve bindings"):
-        bindings_by_texture = texture_bindings_for_parts(archive, loaded, texture_parts)
+        bindings_by_texture = texture_bindings_for_parts(binding_archive, loaded, texture_parts)
     bindings_by_texture = drop_uv_flipped_bindings(
         bindings_by_texture, uv_flipped_materials
     )
+    from mesh_segmentation_transform import racing_texture_export as racing
+    from beamxp.core.racing_texture_sources import stock_name
+
+    reviewed = {}
+    cookbook_for = racing.cookbooks(archive, extract_archive_member, log)
+    if any(stock_name(member) for member in bindings_by_texture):
+        bindings_by_texture, reviewed = racing.partition(bindings_by_texture, cookbook_for)
     if texture_member_scope is not None:
         scoped_members = {member.lower() for member in texture_member_scope}
         bindings_by_texture = {
@@ -11078,7 +11255,9 @@ def export_parts_preview(
             for member, entries in bindings_by_texture.items()
             if member.lower() in scoped_members
         }
-    if not bindings_by_texture:
+        reviewed = {member: entries for member, entries in reviewed.items() if member.lower() in scoped_members}
+    resolved_count = len(bindings_by_texture.keys() | reviewed.keys())
+    if not resolved_count:
         labels = ", ".join(part.label for part in parts)
         raise ValueError(f"No material texture resolved for {labels}")
     timing = record_phase(
@@ -11086,20 +11265,32 @@ def export_parts_preview(
         "resolve_materials",
         phase_started,
         selected_parts=len(parts),
-        texture_jobs=len(bindings_by_texture),
+        texture_jobs=resolved_count,
     )
     emit_progress(
         progress,
         "end",
         "resolve_materials",
-        f"Resolved {len(bindings_by_texture)} texture job(s)",
+        f"Resolved {resolved_count} texture job(s)",
         selected_parts=len(parts),
-        texture_jobs=len(bindings_by_texture),
+        texture_jobs=resolved_count,
         seconds=timing["seconds"],
     )
 
-    sweep_cache: dict[str, object] = {}
-    mask_cache: dict[tuple, DomainMasks] = {}
+    from mesh_segmentation_transform.correction_work_cache import SweepCache
+
+    # 2026-11-10: Source geometry stays read-only during this export. A fresh
+    # session per call still detects edits between preview/build requests.
+    sweep_cache: dict[str, object] = SweepCache(loaded)
+    protected, visible = racing.mesh_domains(loaded, reviewed, cookbook_for)
+    racing_outputs = racing.output_bindings(loaded, reviewed, visible, cookbook_for)
+    if reviewed:
+        log(f"Selected meshes use {len(racing_outputs)} corrected racing map(s) from SHA-256-verified DDS inputs")
+    ordinary_parts = {part.key for entries in bindings_by_texture.values() for part, _ in entries}
+    recipe_whole_mirrors = set(protected) - ordinary_parts
+    for part in texture_parts:
+        if part.key in recipe_whole_mirrors:
+            sweep_cache[part.key] = racing.mirror_whole(loaded, part, config)
     # Every stage map remains a first-class texture job.  Corrections which
     # share one material and part/UV layout are submitted to the same worker as
     # a group: the worker detects every layer first, then plans each from their
@@ -11111,29 +11302,25 @@ def export_parts_preview(
     # 2026-09-20: final masks and sharing groups depend on glyph-qualified
     # surgery. Gather evidence once over the original faces before either.
     from mesh_segmentation_transform.surgery_glyphs import (
-        evidence_key,
+        evidence_for_scope,
         prepare_surgery_glyphs,
     )
-
-    for part_index, part in enumerate(parts, 1):
-        emit_progress(
-            progress, "begin", "sweep_parts",
-            f"Analysing mesh symmetry for {part.label}",
-            current=part_index - 1, total=len(parts),
-        )
-        sweep_part(loaded, part, config, sweep_cache)
-        emit_progress(
-            progress, "end", "sweep_parts",
-            f"Analysed mesh symmetry for {part_index}/{len(parts)} parts",
-            current=part_index, total=len(parts),
-        )
-    prepared_glyphs = prepare_surgery_glyphs(
-        bindings_by_texture,
-        {"archive": archive, "loaded": loaded, "config": config,
+    glyph_context = {"archive": archive, "loaded": loaded, "config": config,
          "mser_config": mser_config, "relief_mser_config": relief_mser_config,
-         "session": detection_session},
-        output_directory, sweep_cache, log, progress,
+         "session": detection_session, "force_mirrored_part_keys": force_mirrored_part_keys,
+         "recipe_material_symbols": protected}
+    prepared_glyphs = prepare_surgery_glyphs(
+        bindings_by_texture, glyph_context,
+        output_directory, sweep_cache, log, progress, sweep_parts=parts,
     )
+    if protected:
+        marked_or_unknown = {key for (key, _symbols, _gauges), uses_marks in visible.items() if uses_marks is not False}
+        blank = glyph_context.setdefault("glyph_free_parts", set())
+        blank.update(set(protected) - ordinary_parts)
+        blank.difference_update(marked_or_unknown)
+    force_mirrored_part_keys = set(force_mirrored_part_keys or ()) - {
+        key for key, sweep in sweep_cache.items() if sweep.mesh_adoption is not None
+    }
     # 2026-09-07: glyph_lab owns its integer-mask context; this warm-up is
     # for the legacy floating-point shaders that detector actually consumes.
     if config.detector != "glyph_lab" and (
@@ -11150,13 +11337,11 @@ def export_parts_preview(
     results: list[RhdTextureResult] = []
     detection_attempted_members: set[str] = set()
     detection_skips: list[dict[str, str]] = []
-    # A material map we could not find a file for is a texture we cannot read,
-    # so it belongs here with the ones that failed to decode. Collecting the
-    # bindings above is what populates this; before it was reported, the layer
-    # was simply skipped and the mesh shipped on the uncorrected atlas.
+    # 2026-11-14: Missing maps on the requested texture parts remain failures,
+    # including companion layers; unrelated discovery lookups are diagnostic.
     texture_failures: list[dict[str, str]] = [
         {"texture": reference, "reason": "no file found for this texture reference"}
-        for reference in sorted(getattr(archive, "unresolved_texture_references", ()) or ())
+        for reference in sorted(binding_archive.unresolved_texture_references)
     ]
     for failure in texture_failures:
         log(f"  ! unresolved texture reference: {failure['texture']}")
@@ -11165,6 +11350,10 @@ def export_parts_preview(
     # planning but belong above that texture's corrections, which no longer
     # follow immediately, so each texture holds its own lines until its tasks
     # come back and the two are replayed together.
+    from mesh_segmentation_transform.mask_workers import prepare_domains
+
+    domains = prepare_domains(bindings_by_texture, archive, loaded, config,
+                              sweep_cache, force_mirrored_part_keys, progress, evidence=prepared_glyphs)
     planned: list[tuple[str, list[str], list[TextureCorrectionTask]]] = []
     outer_log = log
     for texture_index, (member, entries) in enumerate(bindings_by_texture.items(), start=1):
@@ -11173,148 +11362,20 @@ def export_parts_preview(
         log = held.append
         tasks: list[TextureCorrectionTask] = []
         planned.append((member, held, tasks))
-        jobs = correction_jobs_for_texture(loaded, entries)
-        if not jobs:
-            log(f"\n{texture_name}")
+        jobs, merged, skips, mask_lines, mask_error, mask_seconds = domains[member]
+        log(f"\n{texture_name}")
+        if not jobs and mask_error is None:
             log("  ! failed: no COLLADA symbol resolved")
             continue
-        log(f"\n{texture_name}")
         try:
-            with open_texture_image(extract_archive_member(archive, member)) as image:
-                size = image.size
-            # A UV layout belongs to one mesh's use of one material, so that
-            # is the unit a domain is measured over.  Measuring above it is
-            # what broke the LC500 twice: pooling its two interiors let the
-            # facelift's rigid domain erase the base interior's whole screen
-            # atlas, and pooling materials put the HVAC strip's 8.9% island
-            # inside lc500_centralscreen's full-atlas quad, so the strip was
-            # mirrored about the atlas rather than about itself.
-            #
-            # Measuring per mesh does not mean writing per mesh, though, and
-            # for a while it did: scintilla's interior atlas went to five
-            # corrected copies and ardente's to twenty-three.  Meshes that
-            # never meet on the image can be corrected together without either
-            # of them noticing, so the domains are measured apart and then
-            # grouped by whether they actually collide.  etk800's dash holds
-            # 34.1% of its interior atlas and its door panels 7.2% elsewhere;
-            # correcting them together plans the same 525 flips the separate
-            # corrections did, in half the files.
-            phase_started = time.perf_counter()
-            emit_progress(
-                progress,
-                "begin",
-                "build_domain_masks",
-                f"Building UV masks for {texture_name}",
-                texture=member,
-                texture_index=texture_index,
-                texture_total=len(bindings_by_texture),
-                selected_parts=len(jobs),
-            )
-            # Measured one mesh at a time; grouped afterwards.
-            measured: list[tuple[TextureCorrectionJob, DomainMasks]] = []
-            for job in jobs:
-                mask_key = (frozenset(job.symbols), size, job.part.key)
-                masks = mask_cache.get(mask_key)
-                if masks is None:
-                    masks = build_domain_masks(
-                        loaded, [job.part], set(job.symbols), size,
-                        config, sweep_cache, log, force_mirrored_part_keys,
-                    )
-                    mask_cache[mask_key] = masks
-                if not bool(masks.mirror.any()):
-                    log(f"  {job.label}: nothing mirrored; keeping the original")
-                    detection_skips.append(
-                        {
-                            "texture": member,
-                            "reason": f"no mirrored UV domain for {job.label}",
-                        }
-                    )
-                    continue
-                measured.append((job, masks))
-
-            merged: list[
-                tuple[str, tuple[str, str], list[DaePart], DomainMasks]
-            ] = []
-            for group in group_shareable_jobs(measured):
-                material = group[0][0].material
-                material_layer_scope = (
-                    group[0][0].materials_member,
-                    group[0][0].material_key,
-                )
-                # Never ``parts``: that is this function's own parameter, and
-                # the DAE export below iterates it to convert every selected
-                # mesh. Shadowing it left scintilla exporting one mesh instead
-                # of fifteen, so the retarget never saw the dashboard and its
-                # corrected material was minted, bound by nothing and pruned.
-                group_parts = [job.part for job, _masks in group]
-                first = group[0][1]
-                if len(group) == 1:
-                    merged.append((
-                        material, material_layer_scope, group_parts, first,
-                    ))
-                    continue
-                same_domain = all(
-                    np.array_equal(masks.mirror, first.mirror)
-                    and np.array_equal(masks.rigid, first.rigid)
-                    for _job, masks in group[1:]
-                )
-                if same_domain:
-                    # One unwrap measured several times over. Nothing to
-                    # rebuild: the domain the correction will be planned over
-                    # is the one already in hand.
-                    for job, _masks in group[1:]:
-                        log(f"  {job.label}: same UV domain as an earlier mesh "
-                            f"here; sharing one correction")
-                    merged.append((
-                        material, material_layer_scope, group_parts, first,
-                    ))
-                    continue
-                log(
-                    f"  {', '.join(job.part.label for job, _m in group)}: "
-                    f"domains do not meet on this atlas; sharing one correction"
-                )
-                # Rebuilt over the whole group rather than composed from the
-                # members' masks: the axis map, the skew frames and the
-                # mirrored triangle list all have to describe the domain the
-                # correction is actually planned over.
-                symbols: set[str] = set()
-                for job, _masks in group:
-                    symbols |= set(job.symbols)
-                group_key = (
-                    frozenset(symbols),
-                    size,
-                    tuple(sorted(part.key for part in group_parts)),
-                )
-                group_masks = mask_cache.get(group_key)
-                if group_masks is None:
-                    group_masks = build_domain_masks(
-                        loaded, group_parts, symbols, size,
-                        config, sweep_cache, log, force_mirrored_part_keys,
-                    )
-                    mask_cache[group_key] = group_masks
-                merged.append((
-                    material, material_layer_scope, group_parts, group_masks,
-                ))
-            timing = record_phase(
-                phase_timings,
-                "build_domain_masks",
-                phase_started,
-                texture=member,
-                texture_index=texture_index,
-                texture_total=len(bindings_by_texture),
-                selected_parts=len(jobs),
-                corrections=len(merged),
-            )
-            emit_progress(
-                progress,
-                "end",
-                "build_domain_masks",
-                f"Built UV masks for {texture_name}",
-                texture=member,
-                texture_index=texture_index,
-                texture_total=len(bindings_by_texture),
-                seconds=timing["seconds"],
-            )
+            held.extend(mask_lines)
+            if mask_error is not None:
+                raise mask_error
+            detection_skips.extend(skips)
+            phase_timings.append({"phase": "build_domain_masks", "seconds": mask_seconds,
+                                  "texture": member, "texture_index": texture_index,
+                                  "texture_total": len(bindings_by_texture),
+                                  "selected_parts": len(jobs), "corrections": len(merged)})
             # A texture corrected once keeps the file name it has always had.
             scoped = len(merged) > 1
             for index, (material, material_layer_scope, scope, masks) in enumerate(
@@ -11348,8 +11409,8 @@ def export_parts_preview(
                         part_group_index=index if scoped else 0,
                         material_layer_scope=material_layer_scope,
                         detect=detect,
-                        prepared_evidence=prepared_glyphs.get(
-                            evidence_key(member, material, material_layer_scope)
+                        prepared_evidence=evidence_for_scope(
+                            prepared_glyphs, member, material, material_layer_scope, scope,
                         ),
                     )
                 )
@@ -11397,16 +11458,18 @@ def export_parts_preview(
 
     task_groups = shared_layer_task_groups(every_task)
     workers = texture_correction_worker_count(config, len(task_groups))
+    total_groups = len(task_groups) + len(racing_outputs)
+    total_jobs = len(every_task) + len(racing_outputs)
     phase_started = time.perf_counter()
     emit_progress(
         progress,
         "begin",
         "correct_textures",
-        f"Correcting {len(task_groups)} texture group(s) on {workers} worker(s)",
-        texture_jobs=len(every_task),
-        texture_groups=len(task_groups),
+        f"Correcting {total_groups} texture group(s)",
+        texture_jobs=total_jobs,
+        texture_groups=total_groups,
         completed_groups=0,
-        remaining_corrections=len(every_task),
+        remaining_corrections=total_jobs,
         workers=workers,
     )
 
@@ -11462,17 +11525,21 @@ def export_parts_preview(
                 progress,
                 "progress",
                 "correct_textures",
-                f"Corrected {completed_groups}/{len(task_groups)} texture group(s)",
-                texture_jobs=len(every_task),
-                texture_groups=len(task_groups),
+                f"Corrected {completed_groups}/{total_groups} texture group(s)",
+                texture_jobs=total_jobs,
+                texture_groups=total_groups,
                 completed_groups=completed_groups,
                 completed_corrections=completed_corrections,
-                remaining_corrections=max(len(every_task) - completed_corrections, 0),
+                remaining_corrections=max(total_jobs - completed_corrections, 0),
                 workers=workers,
             )
 
     if workers > 1:
-        with ProcessPoolExecutor(
+        # 2026-11-10: Keep extracted mod paths short on Windows. The app also
+        # tracks this root so forced preparation shutdown cannot strand it.
+        with tempfile.TemporaryDirectory(prefix="bx-textures-") as pixel_directory, texture_executor(
+            ProcessPoolExecutor,
+            temporary_directory=pixel_directory,
             max_workers=workers,
             initializer=_texture_worker_init,
             initargs=(
@@ -11481,6 +11548,7 @@ def export_parts_preview(
                 config,
                 mser_config,
                 relief_mser_config,
+                pixel_directory,
             ),
         ) as pool:
             futures = {
@@ -11488,6 +11556,7 @@ def export_parts_preview(
                     _run_texture_correction_task_group_in_worker,
                     tuple(task for _index, task in group),
                     output_directory,
+                    *([pixel_directory] if pixel_sink is not None else []),
                 ): group_index
                 for group_index, group in enumerate(task_groups)
             }
@@ -11518,6 +11587,10 @@ def export_parts_preview(
                         )
                         for _entry in group
                     ]
+                if pixel_sink is not None and not any(outcome.error for outcome in group_outcomes):
+                    for member, scope, layers, path in getattr(group_outcomes, "pixels", ()):
+                        pixel_sink(member, scope, layers, np.load(path, allow_pickle=False))
+                        Path(path).unlink()
                 for (task_index, _task), outcome in zip(group, group_outcomes):
                     outcomes[task_index] = outcome
                 if not any(outcome.error for outcome in group_outcomes):
@@ -11574,11 +11647,21 @@ def export_parts_preview(
             consume(member, outcomes[consumed])
             consumed += 1
 
+    # 2026-11-24: Verified racing atlases share one render across marked users.
+    # Ordinary bindings of the same physical file keep their own output names.
+    for index, (member, entries) in enumerate(racing_outputs.items(), 1):
+        results.extend(racing.export(member, entries, cookbook_for(member), archive, loaded, output_directory,
+                                     config, pixel_sink, log))
+        completed_groups += 1
+        emit_progress(progress, "progress", "correct_textures", f"Applied reviewed racing map {index}/{len(racing_outputs)}",
+                      texture=member, texture_jobs=total_jobs, texture_groups=total_groups, completed_groups=completed_groups,
+                      completed_corrections=consumed + index, remaining_corrections=total_jobs - consumed - index)
+
     timing = record_phase(
         phase_timings,
         "correct_textures",
         phase_started,
-        texture_jobs=len(every_task),
+        texture_jobs=total_jobs,
         workers=workers,
     )
     for line in TIMINGS.summary(time.perf_counter() - export_started, workers):
@@ -11588,8 +11671,8 @@ def export_parts_preview(
         "end",
         "correct_textures",
         f"Corrected {len(results)} texture job(s)",
-        texture_jobs=len(every_task),
-        texture_groups=len(task_groups),
+        texture_jobs=total_jobs,
+        texture_groups=total_groups,
         completed_groups=completed_groups,
         remaining_corrections=0,
         workers=workers,
@@ -11621,40 +11704,29 @@ def export_parts_preview(
         seconds=timing["seconds"],
     )
 
-    base_colours = _base_colours_by_alias(results)
+    base_colours = _base_colours_by_alias([r for r in results if not r.report.get("recipe")])
+    scoped_colours = {
+        part.key: _base_colours_by_alias([r for r in results if r.report.get("recipe")
+                                        and part.key in r.report.get("part_scope", ())])
+        for part in parts
+    } if reviewed else {}
     runtime_display_uv_flip_aliases = runtime_display_dae_aliases_for_parts(
         archive, loaded, parts
     )
     dae_paths: list[Path] = []
     dae_exports: list[dict[str, object]] = []
     failed_parts: list[dict[str, object]] = []
-    used_names: set[str] = set()
+    from mesh_segmentation_transform.dae_workers import export_daes
+
+    exported = export_daes(archive, loaded, parts, config, sweep_cache, output_directory,
+                           base_colours, runtime_display_uv_flip_aliases, log, progress,
+                           **({"scoped_colours": scoped_colours} if scoped_colours else {}))
     for part_index, part in enumerate(parts, start=1):
         log(f"\nsweeping {part.label} for the hand conversion")
-        phase_started = time.perf_counter()
-        emit_progress(
-            progress,
-            "begin",
-            "export_part_dae",
-            f"Exporting transformed DAE for {part.label}",
-            part=part.key,
-            part_index=part_index,
-            part_total=len(parts),
-            current=part_index - 1,
-            total=len(parts),
-        )
-        sweep = sweep_part(loaded, part, config, sweep_cache)
-        dae_path = _unique_output_path(
-            output_directory, part.node_name or part.label, "_rhd.dae", used_names
-        )
+        dae_path, export_info, export_error, export_seconds = exported[part_index - 1]
         try:
-            export_info = export_transformed_part_dae(
-                loaded,
-                sweep,
-                dae_path,
-                blender_base_colours=_part_preview_base_colours(archive, loaded, part, base_colours) or None,
-                runtime_display_uv_flip_materials=runtime_display_uv_flip_aliases,
-            )
+            if export_error is not None:
+                raise export_error
         except Exception as exc:
             # One part that cannot be wired says nothing about the others.
             # Scintilla's race console carries only scintilla_main_carbon, a
@@ -11668,18 +11740,6 @@ def export_parts_preview(
                     "error": f"{type(exc).__name__}: {exc}",
                 }
             )
-            emit_progress(
-                progress,
-                "end",
-                "export_part_dae",
-                f"Skipped {part.label}: {exc}",
-                part=part.key,
-                part_index=part_index,
-                part_total=len(parts),
-                current=part_index,
-                total=len(parts),
-                failed=True,
-            )
             continue
         dae_paths.append(dae_path)
         generated_rows = _generated_mesh_rows_from_export(export_info)
@@ -11689,32 +11749,19 @@ def export_parts_preview(
                 "dae_path": str(dae_path),
                 "generated_flexbody_rows": generated_rows,
                 "export_info": _json_safe(export_info),
+                "mesh_adoption": sweep_cache[part.key].mesh_adoption,
+                # 2026-11-18: A blank adopted control or steering column still
+                # has geometry work; it is not a no-op texture dependency.
+                "glyph_free": (part.key in glyph_context.get('glyph_free_parts', ())
+                               and not sweep_cache[part.key].candidates
+                               and not sweep_cache[part.key].mesh_adoption),
             }
         )
         log(f"wrote {dae_path.name}")
-        timing = record_phase(
-            phase_timings,
-            "export_part_dae",
-            phase_started,
-            part=part.key,
-            part_index=part_index,
-            part_total=len(parts),
-            dae=str(dae_path),
-            generated_mesh_rows=len(generated_rows),
-        )
-        emit_progress(
-            progress,
-            "end",
-            "export_part_dae",
-            f"Exported transformed DAE for {part.label}",
-            part=part.key,
-            part_index=part_index,
-            part_total=len(parts),
-            current=part_index,
-            total=len(parts),
-            generated_mesh_rows=len(generated_rows),
-            seconds=timing["seconds"],
-        )
+        phase_timings.append({"phase": "export_part_dae", "seconds": export_seconds,
+                              "part": part.key, "part_index": part_index,
+                              "part_total": len(parts), "dae": str(dae_path),
+                              "generated_mesh_rows": len(generated_rows)})
 
     if not dae_paths:
         # Nothing exported at all: the caller asked for a conversion and got
@@ -11773,6 +11820,8 @@ def export_parts_preview(
     }
     report: dict[str, object] = {
         "mode": "standalone_texture_corrected_preview",
+        **({"recipe_material_symbols": {k: sorted(v) for k, v in protected.items()},
+            "recipe_whole_mirrors": sorted(recipe_whole_mirrors)} if protected else {}),
         "source_archive": str(getattr(archive, "path", "")),
         "source_dae": str(getattr(loaded, "path", "")),
         "output_directory": str(output_directory),
@@ -11782,12 +11831,13 @@ def export_parts_preview(
         "failed_parts": failed_parts,
         "runtime_display_uv_flip_aliases": sorted(runtime_display_uv_flip_aliases),
         "texture_detection_inventory": {
-            "candidate_files": sorted(bindings_by_texture),
+            "candidate_files": sorted(bindings_by_texture.keys() | reviewed.keys()),
+            **({"reviewed_racing_files": sorted(reviewed)} if reviewed else {}),
             "detection_attempted_files": sorted(detection_attempted_members),
             "skipped_candidates": detection_skips,
             "failed_candidates": texture_failures,
             "source_archive_raster_files_not_candidates": sorted(
-                source_archive_rasters.difference(bindings_by_texture)
+                source_archive_rasters.difference(bindings_by_texture, reviewed)
             ),
         },
         "phase_timings": phase_timings,

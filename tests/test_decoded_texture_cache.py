@@ -4,8 +4,11 @@ import os
 import struct
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest.mock import Mock
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from beamxp.core import texture_cache as caching
@@ -122,3 +125,97 @@ def test_preview_can_read_pixels_after_extraction_directory_is_gone(tmp_path):
     fresh = caching.DecodedTextureCache(cache.directory)
     np.testing.assert_array_equal(fresh.cached_pixels(key), expected)
     assert fresh.cached_pixels("f" * 64) is None
+
+
+def test_prepared_reference_survives_eviction_without_rehashing_or_writing(tmp_path, monkeypatch):
+    cache = caching.DecodedTextureCache(tmp_path / "cache", disk_bytes=0, memory_bytes=0)
+    expected = np.arange(8 * 8 * 4, dtype=np.uint8).reshape(8, 8, 4)
+    key = cache.store_pixels(expected)
+    retained = tmp_path / "retained.npz"
+    np.savez(retained, rgba=expected)
+    reference = caching.PixelReference(key, retained)
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("prepared pixels were hashed or written again")
+    monkeypatch.setattr(cache, "store_pixels", forbidden)
+    monkeypatch.setattr(cache, "_save", forbidden)
+    for _ in range(2):
+        actual = reference.read(cache)
+        np.testing.assert_array_equal(actual, expected)
+        assert not actual.flags.writeable
+    assert cache._bytes == 0 and not cache.contains(key)
+    retained.write_bytes(b"damaged")
+    with pytest.raises(FileNotFoundError, match="Prepared pixels unavailable"):
+        reference.read(cache)
+
+
+def test_paired_pixels_reuse_the_source_hash_on_a_hit(tmp_path, monkeypatch):
+    source = tmp_path / "source.png"
+    Image.new("RGBA", (8, 8), (17, 29, 61, 123)).save(source)
+    cache = caching.DecodedTextureCache(tmp_path / "cache")
+    before, key = cache.pixels_with_key(source)
+    hashed = Mock(wraps=cache.source_key)
+    monkeypatch.setattr(cache, "source_key", hashed)
+    after, actual = cache.pixels_with_key(source)
+    assert after is before and actual == key
+    assert hashed.call_count == 1
+
+
+def test_replacement_during_decode_never_receives_the_previous_key(tmp_path, monkeypatch):
+    source = tmp_path / "source.png"
+    Image.new("RGBA", (8, 8), (255, 0, 0, 255)).save(source)
+    cache = caching.DecodedTextureCache(tmp_path / "cache")
+    previous = cache.source_key(source)
+    original = caching.open_texture_image
+    calls = []
+
+    def decode(path):
+        if not calls:
+            Image.new("RGBA", (8, 8), (0, 255, 0, 255)).save(source)
+        calls.append(True)
+        return original(path)
+
+    monkeypatch.setattr(caching, "open_texture_image", decode)
+    pixels, key = cache.pixels_with_key(source)
+    assert key == cache.source_key(source) != previous
+    assert tuple(pixels[0, 0]) == (0, 255, 0, 255)
+    assert not cache.contains(previous)
+
+
+def test_independent_disk_reads_overlap_without_exceeding_memory_budget(tmp_path, monkeypatch):
+    cache = caching.DecodedTextureCache(tmp_path / "cache", memory_bytes=256)
+    keys = [cache.store_pixels(np.full((8, 8, 4), value, np.uint8)) for value in (1, 2)]
+    cache.clear_memory()
+    barrier, load = Barrier(2), np.load
+
+    def concurrent_load(*args, **kwargs):
+        barrier.wait(timeout=5)
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(caching.np, "load", concurrent_load)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        values = list(pool.map(cache.cached_pixels, keys))
+    assert [int(array[0, 0, 0]) for array in values] == [1, 2]
+    assert all(not array.flags.writeable for array in values)
+    assert cache._bytes == sum(array.nbytes for array in cache._memory.values()) <= 256
+    assert not cache._key_locks
+
+
+def test_retained_reference_is_independent_and_needs_no_pixel_hash_or_encode(tmp_path, monkeypatch):
+    pixels = np.full((8, 8, 4), 127, np.uint8)
+    info = caching.pixel_description(pixels)
+    source = tmp_path / "verified.npz"
+    np.savez(source, rgba=pixels)
+    reference = caching.PixelReference(info["key"], source)
+    cache = caching.DecodedTextureCache(tmp_path / "cache")
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("verified bytes were hashed or encoded again")
+
+    monkeypatch.setattr(cache, "store_pixels", forbidden)
+    monkeypatch.setattr(cache, "_save", forbidden)
+    cache.retain_reference(reference)
+    target = cache.directory / f"{info['key']}.npz"
+    assert source.read_bytes() == target.read_bytes()
+    target.write_bytes(b"broken")
+    np.testing.assert_array_equal(reference.read(cache), pixels)
+    assert not reference.read(cache).flags.writeable

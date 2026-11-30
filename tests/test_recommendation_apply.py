@@ -26,6 +26,12 @@ def trigger(mode=core.MODE_TRANSLATE, **extras):
     return {"kind": "trigger", "object_id": "switch", "trigger_key": ("switch", AT), "mode": mode, **extras}
 
 
+def test_follow_saves_attachment_without_freezing_host_offsets():
+    ui = app({'control': {'mode': core.MODE_MIRROR, 'translateOffset': .4}})
+    RecommendationsUIMixin._apply_recommendations(ui, [trigger(core.MODE_FOLLOW, host_id='control')])
+    assert ui.conversion['triggers'][0] == {'id': 'switch', 'at': list(AT), 'mode': core.MODE_FOLLOW, 'host': 'control'}
+
+
 @pytest.mark.parametrize("mode", [core.MODE_TRANSLATE, core.MODE_MIRROR])
 def test_apply_sets_and_clears_all_trigger_axes(mode):
     ui = app()

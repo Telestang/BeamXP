@@ -1,0 +1,13 @@
+UK Number Plate / UKNumberPlate
+Copyright (c) Gareth Attrill 2002
+
+Packaged BeamXP Windows applications may include this font with the designer's
+permission. It is a separately licensed asset, not covered by BeamXP's MIT licence.
+The original TTF is not distributed as part of BeamXP's public source code.
+
+Permission also covers the bitmap characters used for number plates in
+Telestang's vehicle mods, including redistribution of those mods. The original
+TTF is not included in exported vehicle mods.
+
+This notice describes the agreed BeamXP use; it is not a general licence to
+redistribute the original font independently or use it in other applications.

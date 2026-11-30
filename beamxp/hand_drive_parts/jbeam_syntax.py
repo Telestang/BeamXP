@@ -7,13 +7,16 @@ Original source lines 585-2070. Import the public orchestration module
 from __future__ import annotations
 
 import ast
+import copy
 import json
 import math
 import re
 import zipfile
+from functools import lru_cache
 from pathlib import Path
 from collections.abc import Iterable
 from beamxp import transform_helpers
+from beamxp.core import sjson
 from beamxp.core.beam_json import (
     add_missing_json_commas,
     display_name_for,
@@ -128,6 +131,7 @@ def load_resolver_inputs(
     *,
     common_texts: dict[str, str] | None = None,
     common_index: dict[str, tuple[str, str]] | None = None,
+    cancel_check=None,
 ) -> tuple[dict[str, str], dict[str, tuple[str, str]], dict[str, tuple[float, float, float]]]:
     """Assemble the jbeam inputs the slot/part resolver needs, independent of
     any DAE/visibility work.
@@ -143,12 +147,17 @@ def load_resolver_inputs(
     parses common once instead of per vehicle. The app path passes neither and
     behaves exactly as before.
     """
+    check = cancel_check or (lambda: None)
+    check()
     jbeam_texts = load_jbeam_texts(source_zip, vehicle_id)
+    check()
     part_body_index = build_part_body_index(jbeam_texts)
+    check()
     if common_texts is None:
         common_texts = load_common_jbeam_texts(source_zip)
     if common_index is None:
         common_index = build_part_body_index(common_texts) if common_texts else {}
+    check()
     if common_index:
         reachable_common = reachable_common_part_index(part_body_index, common_index)
         if reachable_common:
@@ -156,6 +165,7 @@ def load_resolver_inputs(
             for _body, filename in reachable_common.values():
                 jbeam_texts.setdefault(filename, common_texts[filename])
     node_positions = build_node_position_index(jbeam_texts)
+    check()
     return jbeam_texts, part_body_index, node_positions
 
 
@@ -921,23 +931,19 @@ def _safe_jbeam_ast_eval(node: ast.AST, values: dict[str, object]) -> object:
     raise TypeError(f"unsupported expression node {type(node).__name__}")
 
 
-def _evaluate_lua_expression(expression: str, variables: dict[str, object]) -> object:
+@lru_cache(maxsize=4096)
+def _parsed_lua_expression(expression: str):
+    # 2026-11-11: Cache syntax only. variables.lua/getAllVariables supplies a
+    # fresh slot scope for every occurrence; values never enter this cache.
     concat = _split_top_level_lua_concat(expression)
     if len(concat) > 1:
-        values: list[object] = []
-        for part in concat:
-            value = _evaluate_lua_expression(part, variables)
-            if value is None:
-                raise ValueError("nil cannot be concatenated")
-            values.append(value)
-        return "".join(str(value) for value in values)
-
-    replacements: dict[str, object] = {}
+        return tuple(concat), None, ()
+    names = []
 
     def substitute(match: re.Match[str]) -> str:
         key = match.group(0)
-        placeholder = f"_jv_{len(replacements)}"
-        replacements[placeholder] = variables.get(key)
+        placeholder = f"_jv_{len(names)}"
+        names.append(key)
         return placeholder
 
     python_expression = _EXPR_VAR_RE.sub(substitute, expression)
@@ -946,6 +952,20 @@ def _evaluate_lua_expression(expression: str, variables: dict[str, object]) -> o
     python_expression = re.sub(r"\btrue\b", "True", python_expression, flags=re.IGNORECASE)
     python_expression = re.sub(r"\bfalse\b", "False", python_expression, flags=re.IGNORECASE)
     tree = ast.parse(python_expression, mode="eval")
+    return (), tree, tuple(names)
+
+
+def _evaluate_lua_expression(expression: str, variables: dict[str, object]) -> object:
+    concat, tree, names = _parsed_lua_expression(expression)
+    if concat:
+        values: list[object] = []
+        for part in concat:
+            value = _evaluate_lua_expression(part, variables)
+            if value is None:
+                raise ValueError("nil cannot be concatenated")
+            values.append(value)
+        return "".join(str(value) for value in values)
+    replacements = {f"_jv_{index}": variables.get(name) for index, name in enumerate(names)}
     return _safe_jbeam_ast_eval(tree, replacements)
 
 
@@ -1107,11 +1127,60 @@ def iter_resolved_rows(
     ``"$= $components.enableHydraulicPump ~= true or ..."``, so on a truck
     without the hydraulic pump they are not on the vehicle.
     """
-    rows: list[str] = []
-    for start, end, enabled in _gated_row_spans(array_text, variables):
+    return [row for _, row in indexed_resolved_rows(array_text, variables)]
+
+
+def indexed_resolved_rows(array_text, variables=None):
+    """2026-11-26: Keep authored row indices across disabled rows and variable expansion."""
+    transformed = _section_node_transform_rows(array_text)
+    for index, (start, end, enabled) in enumerate(_gated_row_spans(array_text, variables)):
         if enabled:
-            rows.extend(resolve_jbeam_row_alternatives(array_text[start:end], variables))
-    return rows
+            row = transformed.get(start, array_text[start:end])
+            for resolved in resolve_jbeam_row_alternatives(row, variables):
+                yield index, resolved
+
+
+def _section_node_transform_rows(array_text: str) -> dict[int, str]:
+    # 2026-11-16: common/jbeam/tableSchema.lua/processJbeamTableRow copies
+    # section options into each row, then shallow-merges inline options.
+    # meshs.lua/process and nodeBeam.lua/processNodes consume those transforms.
+    # Dropping the standalone dict lost the Percheron rear spare's 5.1 m offset.
+    if not NODE_TRANSFORM_KEY_RE.search(array_text):
+        return {}
+    transformed: dict[int, str] = {}
+    defaults: dict[str, object] = {}
+    header_size: int | None = None
+    for start, end in _active_top_level_spans(array_text, modifiers=True):
+        entry = array_text[start:end]
+        if entry.startswith("{"):
+            if NODE_TRANSFORM_KEY_RE.search(entry):
+                options = parse_beamng_json(entry, label="section node transforms")
+                defaults.update({key: value for key, value in options.items()
+                                 if node_transform_kind(key) is not None})
+            continue
+        if header_size is None:
+            header_size = len(sjson.decode(entry))
+            continue
+        if not defaults:
+            continue
+        values = sjson.decode(entry)
+        options = dict(defaults)
+        option_index = len(values)
+        for index in range(header_size, len(values)):
+            if isinstance(values[index], dict):
+                options.update(values[index])
+                option_index = index
+                break
+        # 2026-11-16: Keep a single options cell beyond the header, including
+        # shortened flexbody rows that omit nonFlexMaterials. Empty-string
+        # resets must remain present to cancel inherited slot transforms.
+        if option_index == len(values):
+            values.extend([None] * max(0, header_size - len(values)))
+            values.append(options)
+        else:
+            values[option_index] = options
+        transformed[start] = encode_beamng_json(values)
+    return transformed
 
 
 def _gated_row_spans(
@@ -1209,6 +1278,13 @@ def parse_part_variable_defs(part_body: str) -> dict[str, tuple[float, float, fl
     array = transform_helpers.extract_named_array(part_body, "variables")
     if not array:
         return {}
+    # 2026-11-11: Definitions contain only numeric tuples. Return a fresh map
+    # while retaining the parsed section, including across repeated instances.
+    return dict(_parsed_variable_defs(array))
+
+
+@lru_cache(maxsize=4096)
+def _parsed_variable_defs(array: str):
     rows = [split_top_level_values(row) for row in iter_active_top_level_rows(array)]
     if not rows:
         return {}
@@ -1243,6 +1319,13 @@ def parse_slot_variable_overrides(options_json: str | None) -> dict[str, str]:
     which sets variable values for the slot's subtree."""
     if not options_json:
         return {}
+    # 2026-11-11: Slot payloads may contain nested values; callers own their
+    # copy so resolving or editing one instance cannot alter the source parse.
+    return copy.deepcopy(_parsed_slot_variable_overrides(options_json))
+
+
+@lru_cache(maxsize=4096)
+def _parsed_slot_variable_overrides(options_json: str):
     try:
         parsed = parse_beamng_json(options_json, label="slot options")
     except Exception:
@@ -1306,13 +1389,23 @@ def flatten_component_values(
     2026-10-20: booleans and plain strings are kept. Row ``disable`` gates
     read them -- the Percheron's hydraulic pump parts set
     ``enableHydraulicPump: true`` and its beacons test ``cab.size == 'XL'``.
+    2026-11-18: Parent tables are retained too, including empty tables, with
+    the same resolved values as their flattened children for existence gates.
     """
     out: dict[str, object] = {}
 
     def walk(prefix: str, value: object) -> None:
         if isinstance(value, dict):
+            # 2026-11-18: variables.lua/processComponents exposes real nested
+            # tables. A present parent is not nil, even when empty; retaining
+            # only leaves hid Percheron's short-cab tanker meshes from scopes.
+            resolved_table = {}
+            out[prefix] = resolved_table
             for key, child in value.items():
-                walk(f"{prefix}.{key}", child)
+                child_prefix = f"{prefix}.{key}"
+                walk(child_prefix, child)
+                if child_prefix in out:
+                    resolved_table[key] = out[child_prefix]
         elif isinstance(value, bool):
             out[prefix] = value
         elif isinstance(value, (int, float)):
@@ -1848,6 +1941,26 @@ def matrix4_with_rotation_translation(
     return matrix
 
 
+def prop_display_anchor(row, positions, anchor, variables=None):
+    if '"translationOffset"' not in row:
+        return anchor
+    offset = vector_from_row(row, "translationOffset", variables)
+    if not offset or not any(offset):
+        return anchor
+    cells = sjson.decode(row)
+    if (not isinstance(cells, list) or len(cells) < 5
+            or not all(isinstance(n, str) and n in positions for n in cells[2:5])):
+        return anchor
+    # 2026-11-29: meshs.lua/processProps sets this constant offset in the
+    # live translation axes in addition to the base anchor, including at rest.
+    ref, x, y = (positions[n] for n in cells[2:5])
+    x, y = vector_subtract(x, ref), vector_subtract(y, ref)
+    z = normalize_vector(cross_product(y, x))
+    if any(isinstance(v, dict) and v.get("translationUseMeters") is True for v in cells[5:]):
+        x, y = normalize_vector(x), normalize_vector(y)
+    return tuple(anchor[i] + offset[0] * x[i] + offset[1] * y[i] + offset[2] * z[i] for i in range(3))
+
+
 def prop_row_source_matrix(
     row: str,
     node_positions: dict[str, tuple[float, float, float]],
@@ -1857,6 +1970,7 @@ def prop_row_source_matrix(
     position = prop_row_position(row, node_positions, inherited_options)
     if position is None:
         return None
+    position = prop_display_anchor(row, node_positions, position)
     rotation = rotation_override
     if rotation is None:
         rotation = prop_row_global_rotation_matrix(row, node_positions)
@@ -1920,4 +2034,4 @@ def flexbody_row_source_matrix(
         composed = multiply_matrix(composed, next_matrix)
     return composed
 
-__all__ = ['load_resolver_inputs', 'load_common_jbeam_texts', 'slot_demand_types', 'reachable_common_part_index', 'extract_node_positions_from_array', 'build_node_position_index', 'build_part_body_index', 'TOP_LEVEL_STRING_RE', 'iter_top_level_rows', 'iter_active_top_level_rows', 'split_top_level_values', 'quoted_string_value', 'trailing_options_object', 'extract_slot_defs', 'part_fits_slot', 'vector_from_row', 'prop_row_position', 'part_information_name', 'collect_prop_only_objects', 'flexbody_row_mesh', 'NODE_TRANSFORM_KEY_RE', 'approximate_expression_number', '_EXPR_NAMESPACE', '_EXPR_VAR_RE', '_lua_truthy', '_split_top_level_lua_concat', '_safe_jbeam_ast_eval', '_evaluate_lua_expression', 'resolve_jbeam_value', '_JBEAM_STRING_TOKEN_RE', 'resolve_jbeam_row_strings', 'expression_alternatives', 'resolve_jbeam_row_alternatives', 'iter_resolved_rows', 'drop_disabled_rows', 'evaluate_jbeam_expression', 'expression_number', 'parse_part_variable_defs', 'parse_slot_variable_overrides', '_deep_merge_into', 'collect_components', 'flatten_component_values', 'build_part_variable_scopes', 'build_part_instance_variable_scopes', 'object_number_property', 'node_transform_kind', 'node_transform_ops', 'node_op_indices', 'node_rotate_matrix3', 'has_node_rotations', 'node_translation_offset', 'matrix4_from_matrix3', 'inverse_affine_matrix', 'node_transform_matrix', 'node_transform_source_texts', 'pos_after_node_transforms', 'pos_before_node_transforms', 'pos_rot_before_node_transforms', 'prop_row_global_rotation_matrix', 'mirrored_prop_global_rotation', 'prop_frame_axes', 'prop_row_pivot_position', 'matrix4_with_rotation_translation', 'prop_row_source_matrix', 'flexbody_row_matrix', 'flexbody_row_source_matrix']
+__all__ = ['_active_top_level_spans', '_section_node_transform_rows', 'load_resolver_inputs', 'load_common_jbeam_texts', 'slot_demand_types', 'reachable_common_part_index', 'extract_node_positions_from_array', 'build_node_position_index', 'build_part_body_index', 'TOP_LEVEL_STRING_RE', 'iter_top_level_rows', 'iter_active_top_level_rows', 'split_top_level_values', 'quoted_string_value', 'trailing_options_object', 'extract_slot_defs', 'part_fits_slot', 'vector_from_row', 'prop_row_position', 'part_information_name', 'collect_prop_only_objects', 'flexbody_row_mesh', 'NODE_TRANSFORM_KEY_RE', 'approximate_expression_number', '_EXPR_NAMESPACE', '_EXPR_VAR_RE', '_lua_truthy', '_split_top_level_lua_concat', '_safe_jbeam_ast_eval', '_evaluate_lua_expression', 'resolve_jbeam_value', '_JBEAM_STRING_TOKEN_RE', 'resolve_jbeam_row_strings', 'expression_alternatives', 'resolve_jbeam_row_alternatives', 'iter_resolved_rows', 'indexed_resolved_rows', 'drop_disabled_rows', 'evaluate_jbeam_expression', 'expression_number', 'parse_part_variable_defs', 'parse_slot_variable_overrides', '_deep_merge_into', 'collect_components', 'flatten_component_values', 'build_part_variable_scopes', 'build_part_instance_variable_scopes', 'object_number_property', 'node_transform_kind', 'node_transform_ops', 'node_op_indices', 'node_rotate_matrix3', 'has_node_rotations', 'node_translation_offset', 'matrix4_from_matrix3', 'inverse_affine_matrix', 'node_transform_matrix', 'node_transform_source_texts', 'pos_after_node_transforms', 'pos_before_node_transforms', 'pos_rot_before_node_transforms', 'prop_row_global_rotation_matrix', 'mirrored_prop_global_rotation', 'prop_frame_axes', 'prop_row_pivot_position', 'prop_display_anchor', 'matrix4_with_rotation_translation', 'prop_row_source_matrix', 'flexbody_row_matrix', 'flexbody_row_source_matrix']

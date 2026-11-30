@@ -42,4 +42,7 @@ if __name__ == "__main__":
     # that means re-running the executable, which without this would raise a
     # second copy of the whole tool per worker instead of a worker.
     multiprocessing.freeze_support()
+    if sys.argv[1:2] == ["--beamxp-test-session"]:
+        from beamxp.test_drive import run_session
+        raise SystemExit(run_session(*sys.argv[2:]))
     main()

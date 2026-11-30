@@ -33,7 +33,7 @@ class EvidenceStorageTests(unittest.TestCase):
                          reuse_unchanged_dds_blocks=False)
         old_state = [getattr(config, name) for name in config.__dataclass_fields__
                      if name not in {"enable_glyph_evidence_cache", "enable_decoded_texture_cache",
-                                     "enable_correction_work_cache", "steering_columns"}]
+                                     "enable_correction_work_cache", "steering_columns", "adoptable_prop_meshes"}]
         restored = rhd.RhdTextureConfig.__new__(rhd.RhdTextureConfig)
         restored.__setstate__(old_state)
         self.assertEqual(restored, config)
@@ -203,6 +203,9 @@ class PersistentPreparationTests(unittest.TestCase):
                 patch.object(rhd, "extract_archive_member", return_value=root / "source.png"),
                 patch.object(rhd, "correction_jobs_for_texture", return_value=[job]),
                 patch.object(rhd, "build_domain_masks", return_value=object()),
+                # 2026-11-22: This cache fixture has no DAE; absence checks
+                # still run and conservatively reject an unknown UV domain.
+                patch.object(rhd, "uv_triangles_by_source", return_value={}),
                 patch.object(surgery, "_detect_group", return_value=values) as detect,
                 patch.object(surgery, "gate_surgery_candidates") as gate,
                 patch.object(surgery, "ProcessPoolExecutor", side_effect=AssertionError("warm cache spawned pool")),

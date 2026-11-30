@@ -171,7 +171,7 @@ def test_attachments_need_a_unique_destination(problem):
         documents["frame"]["nodes"].append(["coincident_anchor", -1, 0, 0])
     plan, _ = planned(documents)
     assert not plan.edits
-    assert "unique equivalent" in reasons(plan)
+    assert ("no compatible node within" if problem == "missing" else "ambiguous destination") in reasons(plan)
 
 
 def test_coincident_anchor_in_another_part_does_not_override_ownership():
@@ -179,6 +179,43 @@ def test_coincident_anchor_in_another_part_does_not_override_ownership():
     documents["other"] = {"slotType": "other", "nodes": [NODE_HEADER, {"nodeWeight": 10}, ["coincident_anchor", -1, 0, 0]]}
     plan, context = planned(documents)
     assert rewritten(plan, context)["beams"][2] == ["n1", "a_target"]
+
+
+@pytest.mark.parametrize("difference", [None, "parent", "spring", "missing", "too_few", "coincident", "node_property"])
+def test_single_node_siblings_require_matching_parent_mounts(difference):
+    documents = window_net()
+    frame = documents["frame"]
+    frame["nodes"].extend([["d", 1, 1, 1], ["d_target", -1, 1, 1]])
+    frame["beams"] = [BEAM_HEADER]
+    for index, side in enumerate(("", "_target")):
+        child = "child" + side
+        # 2026-11-26: Tograc's quarterglass overrides one parent node on
+        # each side. Both sets of mounting springs belong to the fitted body.
+        documents[child] = {"slotType": child, "nodes": [NODE_HEADER, frame["nodes"][1], frame["nodes"][2 + index]]}
+        for name in ("b", "c", "d"):
+            if name == "d" and (difference == "too_few" or side and difference == "missing"):
+                continue
+            spring = 400 if side and difference == "spring" and name == "b" else 500
+            frame["beams"].append(["a" + side, name + side, {"beamSpring": spring, "deformGroup": child}])
+    if difference == "coincident":
+        for side in ("", "_target"):
+            frame["nodes"].append(["duplicate" + side, -1 if side else 1, 1, 1])
+            frame["beams"].append(["a" + side, "duplicate" + side, {"beamSpring": 500}])
+    if difference == "node_property":
+        documents["child_target"]["nodes"][-1] = ["a_target", -1, 0, 0, {"frictionCoef": 0.5}]
+    context, selected = context_for(documents)
+    for instance in selected["part_instances"]:
+        if instance["part_id"] in {"child", "child_target"}:
+            other_parent = difference == "parent" and instance["part_id"] == "child_target"
+            instance["parent_instance_id"] = "/net/" if other_parent else "/frame/"
+    plan = jbeam_structures.plan_jbeam_structures(core, context, "config", selected,
+                                                   {"net_mesh": core.MODE_MIRROR}, {}, core.HAND_RHD)
+    if difference:
+        assert not plan.positions and not plan.edits
+    else:
+        assert set(plan.positions) == {"n1", "n2", "n3", "n4"}
+        assert rewritten(plan, context)["beams"][2] == ["n1", "a_target"]
+        assert plan.required_parts == {"net"}
 
 
 @pytest.mark.parametrize("inherited_move", [False, True])
@@ -198,12 +235,31 @@ def test_node_move_is_inverted_when_writing_reflected_coordinates(inherited_move
     assert rewritten(plan, context)["nodes"][2][1] == -1.25
 
 
-def test_disagreement_with_selected_node_positions_is_left_unchanged():
+def test_disagreement_with_selected_node_positions_is_left_unchanged(monkeypatch):
     documents = window_net()
     documents["net"]["nodes"][1]["nodeMove"] = {"x": 0.25, "y": 0, "z": 0}
+    resolve = core.selected_node_positions_for_config
+
+    def disagree(*args):
+        positions = dict(resolve(*args))
+        positions['n1'] = (1., .1, .1)
+        return positions
+
+    # 2026-11-17: Section nodeMove is now resolved by both readers. Supply a
+    # real disagreement so this still tests the unresolved-coordinate guard.
+    monkeypatch.setattr(core, 'selected_node_positions_for_config', disagree)
     plan, _ = planned(documents)
     assert not plan.edits
     assert "unresolved" in reasons(plan)
+
+
+def test_missing_fitted_node_position_is_named_in_the_graph_error(monkeypatch):
+    resolve = core.selected_node_positions_for_config
+    monkeypatch.setattr(core, 'selected_node_positions_for_config',
+                        lambda *args: {n: point for n, point in resolve(*args).items() if n != 'n1'})
+    plan, _ = planned(window_net())
+    assert plan.graph_errors == [{'parts': ['net'], 'missingNodes': ['n1']}]
+    assert not plan.edits
 
 
 @pytest.mark.parametrize("header", [["id1:", "id2:"], ["id1:nodes", "id2:nodes"]])
