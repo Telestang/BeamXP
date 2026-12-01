@@ -241,7 +241,7 @@ def _anchors(graph, roots, changed, affected):
     return anchors
 
 
-def publish(core, context, bodies, identities, configs, *, authored_roots=None, check=lambda: None):
+def publish(core, context, bodies, identities, configs, *, check=lambda: None):
     """Return bodies, PCs and a small manifest without touching saved inputs.
 
     2026-11-21: loader.lua selects the whole tree before evaluating variables;
@@ -264,11 +264,6 @@ def publish(core, context, bodies, identities, configs, *, authored_roots=None, 
                    if target == hand and part in generated}
         if not aliases:
             continue
-        # 2026-11-21: Native handed subtrees remain authoritative. When a
-        # generated change elsewhere needs a common conversion parent, route
-        # its source interior to the already resolved authored counterpart.
-        native = (authored_roots or {}).get(hand, {})
-        aliases = {**native, **aliases}
         selected = {name: core.resolve_selected_parts(normalize_source_pc(pc), context.jbeam_texts,
                      vehicle_id=context.source_vehicle_id, part_body_index=original_index) for name, pc in group}
         roots = {aliases.get(tree['main_part'], tree['main_part']) for tree in selected.values()}

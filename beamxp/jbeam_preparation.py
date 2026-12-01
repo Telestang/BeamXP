@@ -255,14 +255,13 @@ def prepare_config_structure(core, context, conversion, config, *, inputs, selec
             check=cancel_check or (lambda: None),
         )
     if authored_parts is None:
-        authored_parts = core.authored_group_source_parts(inputs.authored_groups.get(config))
-        authored_parts |= core.authored_group_source_parts(inputs.slot_pair_plans.get(config))
+        authored_parts = core.authored_group_source_parts(inputs.slot_pair_plans.get(config))
     if exhaust_plan is _UNSET:
         exhaust_plan = prepare_exhaust(core, context, conversion, config, strict=True,
                                        check=cancel_check or (lambda: None))
     exhaust_parts = exhaust_plan.structure.required_parts if exhaust_plan else set()
     if exhaust_parts & authored_parts:
-        raise ValueError("Exhaust rerouting overlaps an authored or relocated part")
+        raise ValueError("Exhaust rerouting overlaps a part handled by Equivalent Parts")
     if getattr(exhaust_plan, 'prepared_structure', None) is not None:
         from beamxp.jbeam_visual_support import refresh as refresh_visual_support
 
@@ -283,8 +282,7 @@ def prepare_config_structure(core, context, conversion, config, *, inputs, selec
         if found is None or core.generated_clone_excluded(part, found[0], inputs.node_mirror_map):
             excluded.add(part)
     from beamxp.jbeam_structure_seats import eligible_parts, managed_slot_parts
-    managed.update(managed_slot_parts(core, selected,
-                   (inputs.authored_groups.get(config), inputs.slot_pair_plans.get(config))))
+    managed.update(managed_slot_parts(core, selected, (inputs.slot_pair_plans.get(config),)))
     seat_candidates = eligible_parts(core, context, selected, excluded, managed)
     return (planner or prepare_structure_plan)(
         core, context, config, selected, inputs.object_modes, inputs.translate_magnitudes, hand, excluded,

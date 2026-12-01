@@ -33,7 +33,7 @@ SEMANTIC_GROUPS = ("breakGroup", "deformGroup")
 
 SHARED_BINDING_REASON = "Binding is shared with an unchanged or differently transformed mesh."
 RIDES_ON_MOVED_REASON = "Rides on a structure another mesh's transform moved; its art keeps its own placement."
-SEPARATE_REASON = "Its part is converted by another path (authored swap, Equivalent Parts or slot move)."
+SEPARATE_REASON = "Another conversion step handles this part."
 
 
 def _strings(value):

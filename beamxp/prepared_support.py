@@ -29,8 +29,7 @@ def prepare_support(core, context, conversion, config, *, inputs, selected=None,
     selected = selected if selected is not None else core.selected_parts_for_config(context, config)
     positions = core.selected_node_positions_for_config(context, config)
     graph_key = source_graph_key(core, context, selected, positions)
-    authored = (core.authored_group_source_parts(inputs.authored_groups.get(config))
-                | core.authored_group_source_parts(inputs.slot_pair_plans.get(config)))
+    authored = core.authored_group_source_parts(inputs.slot_pair_plans.get(config))
     setting = normalized(conversion.get("exhaustReroute"))
     objects = [context.objects.get(item['mesh']) for item in entries(setting)]
     archives = {context.source_zip}
@@ -81,7 +80,7 @@ def prepare_support(core, context, conversion, config, *, inputs, selected=None,
     exhaust = prepare_exhaust(core, context, conversion, config, strict=True, check=check, **kwargs)
     exhaust_parts = exhaust.structure.required_parts if exhaust else set()
     if exhaust_parts & authored:
-        raise ValueError("Exhaust rerouting overlaps an authored or relocated part")
+        raise ValueError("Exhaust rerouting overlaps a part handled by Equivalent Parts")
     seats = (exhaust.seat_bodies if hasattr(exhaust, 'seat_bodies') else
              plan_seats(core, context, config, selected, inputs.object_modes, inputs.structural_sources,
                         inputs.variant_targets[config], authored | exhaust_parts))

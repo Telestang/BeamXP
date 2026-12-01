@@ -31,8 +31,7 @@ from beamxp.core.constants import (
 from beamxp.jbeam_structure_assessment import visual_only_from_decisions
 from beamxp.jbeam_structure_tolerance import support_severity
 
-# 2026-10-25: "separate" parts are converted by an authored swap, Equivalent
-# Parts or a slot move rather than by this pass; they are not a concern here.
+# 2026-12-01: A separate step handles these parts, e.g. Equivalent Parts or a slot move.
 PHYSICAL_STATUSES = {"fixed", "existing", "rebound", "separate"}
 REPORT_NAME = "structure_fixes_concerns.txt"
 # 2026-10-25: the parts table's names for each transform (hand_drive_ui/shared.py

@@ -64,7 +64,7 @@ def generate(core, context, conversion, output, *, many=False):
     from beamxp.prepared_build import prepare_inputs
 
     inputs, _ = prepare_inputs(core, context, conversion)
-    authored, slots = inputs.authored_groups, inputs.slot_pair_plans
+    slots = inputs.slot_pair_plans
     flex, props = inputs.flexbody_meshes, inputs.prop_meshes
     modes, sources, magnitudes = inputs.object_modes, inputs.structural_sources, inputs.translate_magnitudes
 
@@ -81,7 +81,7 @@ def generate(core, context, conversion, output, *, many=False):
         meshes(core.MODE_MIRROR, props), position_props,
         meshes(core.MODE_MIRROR_POSITION, flex) - position_props,
         meshes(core.MODE_MIRROR_STRUCTURAL, props) | meshes(core.MODE_REPLACE_SOURCE, props),
-        bakes, authored, slots,
+        bakes, slots,
     )
     if not many and len(written) != 1:
         raise AssertionError(f"Expected one generated config, got {written}")

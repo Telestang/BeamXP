@@ -53,6 +53,59 @@ def presentation_app():
     return app, payload
 
 
+@pytest.mark.parametrize("warm_cache", [True, False])
+def test_mixed_stock_hands_show_one_advisory_for_current_vehicle(warm_cache):
+    app, payload = presentation_app()
+    context, conversion = payload[3:5]
+    context.variants["other"] = object()
+    conversion["variants"] = {"other": {"build": core.BUILD_OFF, "sourceHandOverride": core.HAND_LHD}}
+    hands = {"road": core.HAND_LHD, "other": core.HAND_RHD}
+    context._ui_cached_variant_hands = hands if warm_cache else {}
+    app._drive_side_notice_seq = None
+    with patch("beamxp.hand_drive_ui.vehicle_workflow.save_settings"), patch(
+        "beamxp.hand_drive_ui.variant_workflow.messagebox.showinfo"
+    ) as notice:
+        VehicleWorkflowMixin._handle_vehicle_load_ready(app, payload)
+        if not warm_cache:
+            app.after_idle.assert_not_called()
+            app.variant_detection_seq = 4
+            app._variant_detection_signature.return_value = ()
+            future = Mock()
+            future.result.return_value = hands
+            VariantWorkflowMixin._handle_variant_hands_done(app, (4, context, (), future))
+        VehicleWorkflowMixin._handle_vehicle_load_success(app, payload)
+        app.after_idle.assert_called_once()
+        app.after_idle.call_args.args[0]()
+    notice.assert_called_once()
+    assert notice.call_args.args[0] == "Both driving sides available"
+    assert "Vehicle Configuration menu" in notice.call_args.args[1]
+    assert notice.call_args.kwargs == {"parent": app}
+    assert conversion["variants"]["other"]["build"] == core.BUILD_OFF
+
+
+@pytest.mark.parametrize("state", ["single", "unknown", "vehicle_switched", "closing"])
+def test_notice_requires_both_known_hands_and_a_current_load(state):
+    app, payload = presentation_app()
+    context = payload[3]
+    context.variants["other"] = object()
+    hands = {"single": core.HAND_LHD, "unknown": core.HAND_UNKNOWN}
+    context._ui_cached_variant_hands = {"road": core.HAND_LHD, "other": hands.get(state, core.HAND_RHD)}
+    app._drive_side_notice_seq = None
+    with patch("beamxp.hand_drive_ui.vehicle_workflow.save_settings"), patch(
+        "beamxp.hand_drive_ui.variant_workflow.messagebox.showinfo"
+    ) as notice:
+        VehicleWorkflowMixin._handle_vehicle_load_success(app, payload)
+        if state in hands:
+            app.after_idle.assert_not_called()
+        else:
+            if state == "closing":
+                app._closing = True
+            else:
+                app.vehicle_load_seq += 1
+            app.after_idle.call_args.args[0]()
+        notice.assert_not_called()
+
+
 def test_stages_keep_rows_preview_choice_camera_and_busy_state_until_complete():
     app, payload = presentation_app()
     with patch("beamxp.hand_drive_ui.vehicle_workflow.save_settings"):

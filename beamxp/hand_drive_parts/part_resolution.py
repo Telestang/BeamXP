@@ -8,8 +8,7 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable
 from functools import cache
 from beamxp import transform_helpers
 from beamxp.core import mesh_resolution
@@ -484,19 +483,6 @@ _PART_INFORMATION_NAME_RE = re.compile(
     r'"name"\s*:\s*"((?:[^"\\]|\\.)*)"',
     re.IGNORECASE,
 )
-_RHD_PART_TOKEN_RE = re.compile(
-    r"(?<![a-z0-9])(?:rhd|right[-_ ]*hand(?:[-_ ]*drive)?|jdm|ukdm|uk)(?![a-z0-9])",
-    re.IGNORECASE,
-)
-_LHD_PART_TOKEN_RE = re.compile(
-    r"(?<![a-z0-9])(?:lhd|left[-_ ]*hand(?:[-_ ]*drive)?)(?![a-z0-9])",
-    re.IGNORECASE,
-)
-_HAND_PART_TOKEN_RE = re.compile(
-    r"(?<![a-z0-9])(?:rhd|lhd|right[-_ ]*hand(?:[-_ ]*drive)?|"
-    r"left[-_ ]*hand(?:[-_ ]*drive)?|jdm|ukdm|uk)(?![a-z0-9])",
-    re.IGNORECASE,
-)
 
 
 def _part_information_name(part_body: str) -> str:
@@ -507,19 +493,6 @@ def _part_information_name(part_body: str) -> str:
     return match.group(1) if match is not None else ""
 
 
-def _part_hand_label(part_id: str, part_body: str) -> str:
-    return f"{part_id} {_part_information_name(part_body)}".strip()
-
-
-def _part_hand_hint(part_id: str, part_body: str) -> str:
-    label = _part_hand_label(part_id, part_body)
-    if _RHD_PART_TOKEN_RE.search(label):
-        return HAND_RHD
-    if _LHD_PART_TOKEN_RE.search(label):
-        return HAND_LHD
-    return HAND_UNKNOWN
-
-
 _SIDE_PART_TOKEN_RE = re.compile(
     r"(?<![a-z0-9])(?:"
     r"fl|fr|rl|rr|l|r|"
@@ -528,11 +501,6 @@ _SIDE_PART_TOKEN_RE = re.compile(
     r")(?![a-z0-9])",
     re.IGNORECASE,
 )
-
-
-def _handless_identity(value: str) -> str:
-    stripped = _HAND_PART_TOKEN_RE.sub(" ", value.lower())
-    return re.sub(r"[^a-z0-9]+", "", stripped)
 
 
 def _sideless_identity(value: str) -> str:
@@ -552,77 +520,15 @@ def _part_identity_score(
     source_body: str,
     candidate_id: str,
     candidate_body: str,
-    identity: Callable[[str], str] = _handless_identity,
 ) -> tuple[int, int]:
-    source_id = identity(source_part_id)
-    candidate_part_id = identity(candidate_id)
+    source_id = _sideless_identity(source_part_id)
+    candidate_part_id = _sideless_identity(candidate_id)
     id_match = bool(source_id and source_id == candidate_part_id)
 
-    source_name = identity(_part_information_name(source_body))
-    candidate_name = identity(_part_information_name(candidate_body))
+    source_name = _sideless_identity(_part_information_name(source_body))
+    candidate_name = _sideless_identity(_part_information_name(candidate_body))
     name_match = bool(source_name and source_name == candidate_name)
     return int(id_match), int(name_match)
-
-
-def _hand_authored_counterpart(
-    context: VehicleContext,
-    source_part_id: str,
-    target_slot: SlotDef,
-    source_hand: str,
-    target_hand: str,
-) -> str | None:
-    found = part_body_for_context(context, source_part_id)
-    if found is None:
-        return None
-    source_body = found[0]
-    source_hint = _part_hand_hint(source_part_id, source_body)
-    if source_hint not in {source_hand, HAND_UNKNOWN}:
-        return None
-
-    ranked: list[tuple[tuple[int, int, int, int], str]] = []
-    for candidate_id in parts_fitting_slot(context, target_slot):
-        if candidate_id == source_part_id:
-            continue
-        candidate_body = context.part_body_index[candidate_id][0]
-
-        candidate_hint = _part_hand_hint(candidate_id, candidate_body)
-        if candidate_hint not in {target_hand, HAND_UNKNOWN}:
-            continue
-        if source_hint == HAND_UNKNOWN and candidate_hint == HAND_UNKNOWN:
-            continue
-
-        identity_score = _part_identity_score(
-            source_part_id,
-            source_body,
-            candidate_id,
-            candidate_body,
-            _handless_identity,
-        )
-        if identity_score == (0, 0):
-            continue
-        score = (
-            identity_score[0],
-            identity_score[1],
-            int(candidate_hint == target_hand),
-            int(source_hint == source_hand),
-        )
-        ranked.append((score, candidate_id))
-
-    if not ranked:
-        return None
-    ranked.sort(key=lambda item: tuple(-value for value in item[0]) + (item[1],))
-    best_score = ranked[0][0]
-    if sum(score == best_score for score, _candidate_id in ranked) != 1:
-        return None
-    return ranked[0][1]
-
-
-def hand_authored_counterpart_lookup(context):
-    # 2026-12-01: Counterparts depend on source part, slot and both hands.
-    # Share the search within one source snapshot across its generated trims.
-    from functools import lru_cache, partial
-
-    return lru_cache(maxsize=16384)(partial(_hand_authored_counterpart, context))
 
 
 def _sideless_counterpart(
@@ -633,9 +539,8 @@ def _sideless_counterpart(
     """The same part authored for the other side, fitting ``target_slot``.
 
     Slot fitment already pins the side -- ``bx_race_seat_FR`` declares
-    ``slotType: bx_seat_FR`` and simply cannot go anywhere else -- so unlike
-    the LHD/RHD search this needs no side hint of its own, only a unique
-    identity match among the parts that fit.
+    ``slotType: bx_seat_FR``. The counterpart must uniquely match among
+    the parts that fit.
     """
     found = part_body_for_context(context, source_part_id)
     if found is None:
@@ -652,7 +557,6 @@ def _sideless_counterpart(
             source_body,
             candidate_id,
             candidate_body,
-            _sideless_identity,
         )
         if identity_score == (0, 0):
             continue
@@ -670,14 +574,13 @@ def _sideless_counterpart(
 def _paired_target_slot(
     source_slot: SlotDef,
     target_slots: Iterable[SlotDef],
-    identity: Callable[[str], str] = _handless_identity,
 ) -> SlotDef | None:
-    source_identity = identity(source_slot.slot_type)
-    source_default = identity(source_slot.default_part)
+    source_identity = _sideless_identity(source_slot.slot_type)
+    source_default = _sideless_identity(source_slot.default_part)
     ranked: list[tuple[tuple[int, int, int], SlotDef]] = []
     for target_slot in target_slots:
-        target_identity = identity(target_slot.slot_type)
-        target_default = identity(target_slot.default_part)
+        target_identity = _sideless_identity(target_slot.slot_type)
+        target_default = _sideless_identity(target_slot.default_part)
         exact = source_slot.slot_type == target_slot.slot_type
         identity_match = bool(source_identity and source_identity == target_identity)
         default_match = bool(source_default and source_default == target_default)
@@ -716,41 +619,8 @@ def _selected_child_part(
     return ""
 
 
-@dataclass(frozen=True)
-class _PairStrategy:
-    """How one flavour of opposite-side pairing recognises its counterparts.
-
-    Two flavours exist. The LHD/RHD flavour pairs an authored dashboard subtree
-    with its opposite-hand twin and is driven by hand tokens in part names. The
-    side flavour pairs two slots the user nominated and is driven by slot
-    fitment plus left/right tokens. The subtree walk below is identical for
-    both, so it takes the differences as callables rather than branching.
-    """
-
-    identity: Callable[[str], str]
-    counterpart: Callable[[VehicleContext, str, SlotDef], "str | None"]
-    carries_across: Callable[[str, str], bool]
-
-
-def _hand_pair_strategy(source_hand: str, target_hand: str, lookup) -> _PairStrategy:
-    return _PairStrategy(
-        identity=_handless_identity,
-        counterpart=lambda _context, part_id, slot: lookup(part_id, slot, source_hand, target_hand),
-        # A part with no hand of its own, or one already authored for the
-        # target hand, is reused verbatim in the swapped subtree.
-        carries_across=lambda part_id, body: _part_hand_hint(part_id, body) != source_hand,
-    )
-
-
-def _side_pair_strategy() -> _PairStrategy:
-    return _PairStrategy(
-        identity=_sideless_identity,
-        counterpart=_sideless_counterpart,
-        # Only a part with no side marker at all carries across untouched; a
-        # sided one needs its counterpart or the swap has moved nothing.
-        carries_across=lambda part_id, body: _sideless_identity(part_id)
-        == re.sub(r"[^a-z0-9]+", "", part_id.lower()),
-    )
+def _is_side_neutral(part_id: str) -> bool:
+    return _sideless_identity(part_id) == re.sub(r"[^a-z0-9]+", "", part_id.lower())
 
 
 def _map_paired_children(
@@ -760,7 +630,6 @@ def _map_paired_children(
     target_part_id: str,
     source_path: str,
     target_path: str,
-    strategy: _PairStrategy,
     selections: list[dict[str, object]],
     clears: list[dict[str, str]],
     covered: set[str],
@@ -793,7 +662,7 @@ def _map_paired_children(
         # generated mirroring pass must leave it alone.
         covered.add(source_choice)
 
-        target_slot = _paired_target_slot(source_slot, target_slots, strategy.identity)
+        target_slot = _paired_target_slot(source_slot, target_slots)
         if target_slot is None:
             clears.append(
                 {"slotId": source_slot.slot_type, "slotPath": source_child_path}
@@ -810,11 +679,11 @@ def _map_paired_children(
             )
             if part_fits_slot(
                 source_choice_types, target_slot
-            ) and strategy.carries_across(source_choice, source_choice_body):
+            ) and _is_side_neutral(source_choice):
                 target_choice = source_choice
 
         if not target_choice:
-            target_choice = strategy.counterpart(context, source_choice, target_slot) or ""
+            target_choice = _sideless_counterpart(context, source_choice, target_slot) or ""
 
         if source_slot.slot_type != target_slot.slot_type:
             clears.append(
@@ -839,134 +708,12 @@ def _map_paired_children(
             target_choice,
             source_child_path,
             target_child_path,
-            strategy,
             selections,
             clears,
             covered,
             visited,
         )
 
-
-def find_hand_authored_opposite_group(
-    context: VehicleContext,
-    config_name: str,
-    source_hand: str,
-    target_hand: str,
-    *,
-    counterpart_lookup=None,
-    selected=None,
-) -> dict[str, object] | None:
-    """Find a selected authored LHD/RHD subtree and its opposite root.
-
-    The root parts must fit the same slot and have matching identities after
-    hand labels are removed. A leaf pair such as two steering wheels is not a
-    group: either root must own child slots. Child selections are translated to
-    the opposite root's slot namespace so trim-specific choices such as manual
-    shifters survive the swap.
-    """
-    if source_hand not in {HAND_LHD, HAND_RHD}:
-        return None
-    if target_hand not in {HAND_LHD, HAND_RHD} or target_hand == source_hand:
-        return None
-
-    if counterpart_lookup is None:
-        counterpart_lookup = hand_authored_counterpart_lookup(context)
-    if selected is None:
-        selected = selected_parts_for_config(context, config_name)
-    instances = selected_part_instances(selected)
-    roots: list[tuple[tuple[int, int, int, int], dict[str, object], str]] = []
-
-    for order, instance in enumerate(instances):
-        source_part_id = str(instance.get("part_id") or "")
-        slot_id = str(instance.get("slot_id") or "")
-        slot_path = str(instance.get("slot_path") or "")
-        if not source_part_id or not slot_id or not slot_path:
-            continue
-        target_slot = SlotDef(slot_id, "", allow_types=(slot_id,))
-        counterpart = counterpart_lookup(
-            source_part_id,
-            target_slot,
-            source_hand,
-            target_hand,
-        )
-        if counterpart is None:
-            continue
-
-        source_found = part_body_for_context(context, source_part_id)
-        target_found = part_body_for_context(context, counterpart)
-        if source_found is None or target_found is None:
-            continue
-        source_slots = extract_slot_defs(source_found[0])
-        target_slots = extract_slot_defs(target_found[0])
-        if not source_slots and not target_slots:
-            continue
-
-        depth = len([segment for segment in slot_path.split("/") if segment])
-        descendant_count = sum(
-            1
-            for other in instances
-            if other is not instance
-            and str(other.get("slot_path") or "").startswith(slot_path)
-        )
-        label = _part_hand_label(source_part_id, source_found[0]).lower()
-        group_keyword = int(
-            any(
-                token in label
-                for token in ("dash", "cockpit", "interior", "cabin", "chassis", "body")
-            )
-        )
-        roots.append(
-            ((depth, -descendant_count, -group_keyword, order), instance, counterpart)
-        )
-
-    if not roots:
-        return None
-    roots.sort(key=lambda item: item[0])
-    _score, root, target_root = roots[0]
-    root_slot = str(root["slot_id"])
-    root_path = str(root["slot_path"])
-
-    selections: list[dict[str, object]] = []
-    clears: list[dict[str, str]] = []
-    covered: set[str] = {str(root["part_id"])}
-    if root_slot != "main":
-        selections.append(
-            {
-                "sourceSlotId": root_slot,
-                "sourceSlotPath": root_path,
-                "slotId": root_slot,
-                "slotPath": root_path,
-                "partId": target_root,
-            }
-        )
-    _map_paired_children(
-        context,
-        selected,
-        str(root["part_id"]),
-        target_root,
-        root_path,
-        root_path,
-        _hand_pair_strategy(source_hand, target_hand, counterpart_lookup),
-        selections,
-        clears,
-        covered,
-        set(),
-    )
-
-    return {
-        "rootSlot": root_slot,
-        "rootPath": root_path,
-        "sourcePart": str(root["part_id"]),
-        "targetPart": target_root,
-        "mainPart": target_root if root_slot == "main" else None,
-        "selections": selections,
-        "clears": clears,
-        # Source parts the authored swap already resolves. The generated
-        # mirroring pass skips these and still runs for everything else in the
-        # trim, so seats, pedals and mirrors outside the authored subtree are
-        # not silently left on the stock side.
-        "sourceParts": sorted(covered),
-    }
 
 def _slot_pair_move(
     context: VehicleContext,
@@ -983,14 +730,13 @@ def _slot_pair_move(
     covered: set[str],
 ) -> bool:
     """Send one slot's occupant to the paired slot. True when a part landed."""
-    strategy = _side_pair_strategy()
     covered.add(source_part)
 
     target_choice = ""
     found = part_body_for_context(context, source_part)
     if found is not None and part_fits_slot(
         transform_helpers.extract_part_slot_types(found[0]), target_slot_def
-    ) and strategy.carries_across(source_part, found[0]):
+    ) and _is_side_neutral(source_part):
         # A side-neutral part needs no counterpart: it simply moves.
         target_choice = source_part
     if not target_choice:
@@ -1027,7 +773,6 @@ def _slot_pair_move(
         target_choice,
         source_path,
         target_path,
-        strategy,
         selections,
         clears,
         covered,
@@ -1671,7 +1416,6 @@ def resolve_side_pair_plan(
                 target_part,
                 source_path,
                 target_path,
-                _side_pair_strategy(),
                 selections,
                 clears,
                 covered,
@@ -1714,7 +1458,7 @@ def resolve_side_pair_plan(
             if move.choice:
                 selections.append(placement)
                 _map_paired_children(context, selected, move.part, move.choice, move.path, target_path,
-                                     _side_pair_strategy(), selections, clears, covered, set())
+                                     selections, clears, covered, set())
             else:
                 relocations.append(placement)
             clears.append({"slotId": move.slot, "slotPath": move.path, "setEmpty": "1"})
@@ -1802,12 +1546,7 @@ def authored_group_meshes(
     context: VehicleContext,
     group: dict[str, object] | None,
 ) -> set[str]:
-    """Meshes owned by an authored swap's source subtree.
-
-    Excluded from the generated mirroring scope so the build does not bake a
-    mirrored DAE for a dashboard that the stock opposite-hand part replaces
-    outright.
-    """
+    """Meshes handled by the selected Equivalent Parts plan."""
     meshes: set[str] = set()
     for part_id in authored_group_source_parts(group):
         found = part_body_for_context(context, part_id)
@@ -2484,4 +2223,4 @@ def auto_delta_source_refs(context: VehicleContext, conversion: dict[str, object
 
 STEERING_PROP_STR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
 
-__all__ = ['find_part_body', 'part_body_for_context', 'part_named_array_for_context', 'part_mesh_names_for_context', 'authored_mirror_rows', 'mirror_rows_for_parts', 'mesh_owner_parts', 'texture_correction_owners_by_source', 'part_slot_defs_for_context', 'parts_fitting_slot', 'load_context_pc', 'load_context_info', 'vehicle_namespace_main_part', 'resolve_selected_parts', 'selected_parts_for_config', 'hand_authored_counterpart_lookup', 'find_hand_authored_opposite_group', 'resolve_slot_pair_plan', 'resolve_side_pair_plan', 'slot_pair_plans_for_variants', 'slot_pair_plan_relocations', 'authored_group_source_parts', 'authored_group_meshes', 'part_variable_scope', '_NODE_ROW_RE', 'selected_part_instances', 'part_instance_options', 'part_instance_variable_scope', 'iter_node_rows', 'jbeam_group_names', 'iter_jbeam_table_rows', 'node_group_names', 'vehicle_node_group_names', 'wheel_group_names', 'flexbody_row_groups', 'populated_node_groups', 'node_groups_for_selection', 'flexbody_row_is_bound', 'selected_parts_in_merge_order', 'selected_node_positions_for_config', 'selected_node_positions_for_parts', 'prop_row_mesh', 'prop_row_nodes_present', 'selected_prop_mesh_positions', 'mesh_roles_for_config', 'selected_mesh_roles', 'active_part_modes', 'TEXTURE_CORRECTION_MODES', 'texture_correction_applies', 'active_texture_correction_mesh_ids', 'texture_correction_atlas_dependencies', 'whole_mesh_mirror_correction_ids', 'texture_flip_mesh_ids', 'structural_mirror_source_for_settings', 'structural_mirror_sources', 'fallback_structural_part_modes', 'selected_steering_refs', 'auto_delta_source_refs', 'STEERING_PROP_STR_RE']
+__all__ = ['find_part_body', 'part_body_for_context', 'part_named_array_for_context', 'part_mesh_names_for_context', 'authored_mirror_rows', 'mirror_rows_for_parts', 'mesh_owner_parts', 'texture_correction_owners_by_source', 'part_slot_defs_for_context', 'parts_fitting_slot', 'load_context_pc', 'load_context_info', 'vehicle_namespace_main_part', 'resolve_selected_parts', 'selected_parts_for_config', 'resolve_slot_pair_plan', 'resolve_side_pair_plan', 'slot_pair_plans_for_variants', 'slot_pair_plan_relocations', 'authored_group_source_parts', 'authored_group_meshes', 'part_variable_scope', '_NODE_ROW_RE', 'selected_part_instances', 'part_instance_options', 'part_instance_variable_scope', 'iter_node_rows', 'jbeam_group_names', 'iter_jbeam_table_rows', 'node_group_names', 'vehicle_node_group_names', 'wheel_group_names', 'flexbody_row_groups', 'populated_node_groups', 'node_groups_for_selection', 'flexbody_row_is_bound', 'selected_parts_in_merge_order', 'selected_node_positions_for_config', 'selected_node_positions_for_parts', 'prop_row_mesh', 'prop_row_nodes_present', 'selected_prop_mesh_positions', 'mesh_roles_for_config', 'selected_mesh_roles', 'active_part_modes', 'TEXTURE_CORRECTION_MODES', 'texture_correction_applies', 'active_texture_correction_mesh_ids', 'texture_correction_atlas_dependencies', 'whole_mesh_mirror_correction_ids', 'texture_flip_mesh_ids', 'structural_mirror_source_for_settings', 'structural_mirror_sources', 'fallback_structural_part_modes', 'selected_steering_refs', 'auto_delta_source_refs', 'STEERING_PROP_STR_RE']

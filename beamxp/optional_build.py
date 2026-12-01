@@ -12,7 +12,7 @@ from beamxp.optional_fitments import (
 )
 
 
-def converted_parts(core, context, conversion, authored_groups=None, slot_pair_plans=None):
+def converted_parts(core, context, conversion, slot_pair_plans=None):
     # 2026-11-19: A part equipped by another output must be generated against
     # that actual trim, not claimed first as an optional copy from this one.
     # 2026-11-21: Relocation consumes a source selection but generates a
@@ -22,8 +22,7 @@ def converted_parts(core, context, conversion, authored_groups=None, slot_pair_p
         if (name not in context.variants or not isinstance(setting, dict)
                 or core.variant_build_mode(setting) not in {core.BUILD_CONVERTED, core.BUILD_BOTH}):
             continue
-        excluded = (core.authored_group_source_parts((authored_groups or {}).get(name)) |
-                    core.authored_group_source_parts((slot_pair_plans or {}).get(name)))
+        excluded = core.authored_group_source_parts((slot_pair_plans or {}).get(name))
         handled.update(set(core.selected_parts_for_config(context, name)['parts']) - excluded)
     return handled
 

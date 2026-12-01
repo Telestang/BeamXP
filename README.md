@@ -20,7 +20,9 @@ The Microsoft Store release is well behind current development, and an update is
 
 ## One conversion across the model range
 
-BeamXP reads the equipment fitted to each trim and reuses the vehicle’s own opposite-side parts. A road car keeps both front seats while a single-seat race trim moves its bucket to the new driver’s side. When there’s no matching seat, BeamXP can generate one after verifying its chassis mounts. In the game’s parts selector, a replacement dashboard still offers the controls and accessories that fit it.
+BeamXP converts the trim you select, including its dashboard, gauges and controls. If the vehicle includes both left- and right-hand-drive configurations, BeamXP lets you know that you may already be able to get the layout you want in BeamNG’s Vehicle Configuration menu. You can still convert your selected trim and use Equivalent Parts to pair individual components.
+
+A road car keeps both front seats while a single-seat race trim moves its bucket to the new driver’s side. When there’s no matching seat, BeamXP can generate one after verifying its chassis mounts. In the game’s parts selector, a replacement dashboard still offers the controls and accessories that fit it.
 
 The published Cherrier Percheron UKDM covers all 22 configurations, including the Twin-Steer. Its optional navigation unit and hydraulic controls work from the converted cab. [Drive the Percheron UKDM](https://www.beamng.com/resources/percheron-rhd-ukdm.40454/) · [Watch an ETK 800-Series conversion](https://www.youtube.com/shorts/5jT2sWg6tlI)
 

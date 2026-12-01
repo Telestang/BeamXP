@@ -307,38 +307,23 @@ def selected_variant_targets(
     context: VehicleContext,
     conversion: dict[str, object],
 ) -> tuple[dict[str, str], dict[str, str]]:
-    targets, skipped, _source_hands = _selected_variant_targets_and_source_hands(context, conversion)
-    return targets, skipped
-
-
-def selected_variant_targets_and_source_hands(context, conversion):
-    """2026-11-07: Expose export's full target resolution to background preparation."""
-    return _selected_variant_targets_and_source_hands(context, conversion)
-
-
-def _selected_variant_targets_and_source_hands(
-    context: VehicleContext,
-    conversion: dict[str, object],
-) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     targets: dict[str, str] = {}
     skipped: dict[str, str] = {}
-    source_hands: dict[str, str] = {}
     variants = conversion.get("variants", {})
     if not isinstance(variants, dict):
-        return targets, skipped, source_hands
+        return targets, skipped
     for config_name, settings in variants.items():
         if config_name not in context.variants or not isinstance(settings, dict):
             continue
         if variant_build_mode(settings) not in {BUILD_CONVERTED, BUILD_BOTH}:
             continue
         source_hand = effective_source_hand(context, conversion, config_name)
-        source_hands[config_name] = source_hand
         target = target_hand_for(source_hand, ACTION_OPPOSITE)
         if target is None:
             skipped[config_name] = f"No opposite target for source hand {source_hand}"
         else:
             targets[config_name] = target
-    return targets, skipped, source_hands
+    return targets, skipped
 
 
 def selected_output_plans(
@@ -379,43 +364,16 @@ def selected_output_plans(
     return plans, skipped
 
 
-def split_authored_hand_drive_targets(
-    context: VehicleContext,
-    conversion: dict[str, object],
-    variant_targets: dict[str, str],
-    source_hands: dict[str, str] | None = None,
-    *,
-    check=lambda: None,
-) -> tuple[dict[str, str], dict[str, dict[str, object]]]:
-    """Resolve authored LHD/RHD swaps, keeping every variant in the build.
-
-    An authored swap covers its own subtree only. The rest of the trim -- seats,
-    pedals, mirrors, anything hung off the body rather than the dashboard --
-    still needs the generated mirroring pass, so the two run together on the
-    same variant instead of one displacing the other.
-    """
-    from beamxp import hand_drive_core as core
-    from beamxp.build_preparation import prepared_authored_groups
-    return dict(variant_targets), prepared_authored_groups(core, context, conversion, variant_targets, source_hands, check)
-
-
 def generated_mesh_scope(
     context: VehicleContext,
     selected_configs: Iterable[str],
-    authored_groups: dict[str, dict[str, object]],
     slot_pair_plans: dict[str, dict[str, object]] | None = None,
 ) -> set[str]:
-    """Meshes the generated pass may transform.
-
-    Per trim, everything the trim uses minus the parts an authored swap or a
-    slot pair already resolves -- those land as stock opposite-side parts, and
-    mirroring their meshes on top would undo the swap.
-    """
+    """Meshes from the selected source trims that explicit slot pairs leave for transformation."""
     slot_pair_plans = slot_pair_plans or {}
     scope: set[str] = set()
     for config_name in selected_configs:
-        covered = authored_group_meshes(context, authored_groups.get(config_name))
-        covered |= authored_group_meshes(context, slot_pair_plans.get(config_name))
+        covered = authored_group_meshes(context, slot_pair_plans.get(config_name))
         scope.update(used_meshes_for_config(context, config_name) - covered)
         # 2026-11-04: A fitted dashboard can declare controls disabled by every
         # supplied config. Explicit edits from Inactive must reach those rows.
@@ -5623,9 +5581,7 @@ def _build_batch(context, conversion, *, write_zip, install, mods_folder, progre
     source_context, source_conversion = context, conversion
     context, conversion = project(core, context, conversion, check)
     emit_stage(1, "build_plan", "Preparing build plan...", current=0, total=1)
-    variant_targets, skipped, _source_hands = _selected_variant_targets_and_source_hands(
-        context, conversion
-    )
+    variant_targets, skipped = selected_variant_targets(context, conversion)
     output_plans, skipped = selected_output_plans(
         context,
         conversion,
@@ -5645,7 +5601,6 @@ def _build_batch(context, conversion, *, write_zip, install, mods_folder, progre
     if prepared_inputs.variant_targets != variant_targets:
         raise RuntimeError("Vehicle selection changed during build preparation")
     generated_variant_targets = prepared_inputs.generated_variant_targets
-    authored_groups = prepared_inputs.authored_groups
     slot_pair_plans = prepared_inputs.slot_pair_plans
     original_configs = [
         str(plan["source"])
@@ -6005,7 +5960,7 @@ def _build_batch(context, conversion, *, write_zip, install, mods_folder, progre
         "outputs": output_plans,
         "targetHands": variant_targets,
         "generatedTargetHands": generated_variant_targets,
-        "authoredHandDriveGroups": authored_groups,
+        "authoredHandDriveGroups": {},
         "slotPairPlans": slot_pair_plans,
         "deltaMagnitude": delta_magnitude(context, conversion),
         "translateMagnitudes": translate_magnitudes,
@@ -6112,4 +6067,4 @@ def _build_batch(context, conversion, *, write_zip, install, mods_folder, progre
         structure_concerns=structure_concerns,
     )
 
-__all__ = ['generated_mesh_scope', 'relocation_meshes', 'MOD_AUTHOR', 'MOD_VERSION', 'package_stem_for_context', 'package_name_for_context', 'mod_id_for_context', 'showcase_preview_for_build', 'mod_description_bbcode', 'write_mod_info', 'selected_variant_targets_and_source_hands', 'selected_variant_targets', 'selected_output_plans', 'split_authored_hand_drive_targets', 'texture_correction_asset_archives', 'export_texture_correction_artifacts', 'prune_unused_texture_correction_assets', 'baked_mesh_copies_by_target', 'baked_flexbody_copy_placements', 'integrate_texture_correction_artifacts', 'build_batch']
+__all__ = ['generated_mesh_scope', 'relocation_meshes', 'MOD_AUTHOR', 'MOD_VERSION', 'package_stem_for_context', 'package_name_for_context', 'mod_id_for_context', 'showcase_preview_for_build', 'mod_description_bbcode', 'write_mod_info', 'selected_variant_targets', 'selected_output_plans', 'texture_correction_asset_archives', 'export_texture_correction_artifacts', 'prune_unused_texture_correction_assets', 'baked_mesh_copies_by_target', 'baked_flexbody_copy_placements', 'integrate_texture_correction_artifacts', 'build_batch']

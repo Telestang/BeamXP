@@ -21,7 +21,7 @@ from beamxp.prepared_build import identity, revision_key
 # 2026-11-18: Persist Follow attachments for final mesh corrections.
 # 2026-11-28: Resolve absent saved trigger hosts against the fitted trim.
 VERSION = 25  # 2026-11-29: Follow fitted node-frame surfaces intersecting the interaction volume.
-_CONFIG_MAPS = {"variant_targets", "generated_variant_targets", "authored_groups", "slot_pair_plans"}
+_CONFIG_MAPS = {"variant_targets", "generated_variant_targets", "slot_pair_plans"}
 
 
 def _versions():
@@ -244,7 +244,7 @@ def prepare_generation(core, context, conversion, inputs, *, check=lambda: None,
                     inputs.node_mirror_map, inputs.variant_targets, inputs.translate_magnitudes,
                     inputs.translated_prop_meshes, inputs.translated_flexbody_meshes, inputs.mirrored_prop_meshes,
                     inputs.mirror_position_prop_meshes, inputs.mirror_position_flexbody_meshes,
-                    inputs.structural_prop_meshes, baked, inputs.authored_groups, inputs.slot_pair_plans,
+                    inputs.structural_prop_meshes, baked, inputs.slot_pair_plans,
                     exhaust_generated_daes=exhaust, generation_cache=checkpoints, check=check)
                 validate()
                 record = {"key": key, "configs": configs, "baked_specs": baked,

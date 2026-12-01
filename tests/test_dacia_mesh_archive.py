@@ -1,3 +1,4 @@
+import json
 import os
 import zipfile
 from dataclasses import replace
@@ -10,6 +11,46 @@ import pytest
 from beamxp import hand_drive_core as core
 from beamxp.core import shape_source
 from beamxp.mesh_preview import build_scene, parse_dae_geometry
+
+
+@pytest.mark.skipif(not (os.getenv('BEAMXP_TEST_DACIA_ARCHIVE') and os.getenv('BEAMXP_SCRATCH_DIR')),
+                    reason='requires the Dacia M0 pack and scripts/run_in_scratch.py')
+def test_sandero_rs_preserves_selected_cluster_in_converted_preview_and_export(tmp_path):
+    archive = Path(os.environ['BEAMXP_TEST_DACIA_ARCHIVE'])
+    ctx = core.load_vehicle_context(archive, 'sandero')
+    assert ctx.project_dir.is_relative_to(Path(os.environ['BEAMXP_SCRATCH_DIR']))
+    trim = '2.0L R.S. [Renault Sandero] 2020'
+    stock = core.selected_parts_for_config(ctx, trim)['parts']
+    assert {'sandero_interior', 'sandero_gauges_rsnew'} <= stock
+    assert {'sandero_interior_rhd', 'sandero_gauges_basic_rhd'} <= ctx.part_body_index.keys()
+    config = core.base_conversion_config(ctx)
+    core.set_variant_build_mode(config['variants'][trim], core.BUILD_CONVERTED)
+    config['variants'][trim]['sourceHandOverride'] = core.HAND_LHD
+    config['fixJbeamStructures'] = False
+    meshes = {'sandero_dash', 'sandero_speedo_rs', 'sandero_tacho_rs'}
+    for mesh in meshes:
+        config['parts'][mesh]['mode'] = core.MODE_MIRROR
+
+    preview = core.full_vehicle_preview_payload(ctx, config, trim, tmp_path, source_only=True)
+    rows = [row for row in preview['instances'] if row.get('view') != 'stock']
+    assert meshes <= {row['mesh'] for row in rows if row['mode'] == core.MODE_MIRROR}
+    assert 'sandero_dash_rhd' not in {row['mesh'] for row in rows}
+
+    result = core.build_batch(ctx, config, write_zip=False, install=False, save_project_config=False)
+    output = result.unpacked_dir / ctx.vehicle_path
+    output_name, = result.generated_configs
+    pc = json.loads((output / f'{output_name}.pc').read_text(encoding='utf-8-sig'))
+    generated = {p.relative_to(output).as_posix(): p.read_text(encoding='utf-8-sig')
+                 for p in output.rglob('*.jbeam')}
+    index = {**ctx.part_body_index, **core.build_part_body_index(generated)}
+    fitted = core.resolve_selected_parts(pc, {**ctx.jbeam_texts, **generated},
+                                         vehicle_id=ctx.source_vehicle_id, part_body_index=index)['parts']
+    assert not {'sandero_interior_rhd', 'sandero_gauges_basic_rhd'} & fitted
+    declared = {mesh for part in fitted for mesh in core.transform_helpers.extract_part_mesh_names(index[part][0])}
+    expected = {core.generated_mesh_name(mesh, core.HAND_RHD) for mesh in meshes}
+    assert expected <= declared
+    exported = {node for path in result.generated_daes for node in parse_dae_geometry(path).nodes}
+    assert expected <= exported
 
 
 @pytest.mark.skipif(not (os.getenv('BEAMXP_TEST_DACIA_ARCHIVE') and os.getenv('BEAMXP_SCRATCH_DIR')),

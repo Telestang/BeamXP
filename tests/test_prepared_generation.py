@@ -20,12 +20,12 @@ def example(tmp_path):
         "object_modes", "structural_sources", "node_mirror_map", "translate_magnitudes",
         "translated_prop_meshes", "translated_flexbody_meshes", "mirrored_prop_meshes",
         "mirror_position_prop_meshes", "mirror_position_flexbody_meshes", "structural_prop_meshes",
-        "authored_groups", "slot_pair_plans")},
+        "slot_pair_plans")},
         variant_targets={"a": "rhd", "b": "rhd"}, generated_variant_targets={"a": "rhd", "b": "rhd"})
     calls = []
 
     def generate(context, output, conversion, *_args, exhaust_generated_daes, generation_cache, check):
-        baked = _args[-3]
+        baked = _args[-2]
         state = {"parts": {}, "configs": [], "seen": set(), "baked": baked,
                  "exhaust_generated_daes": exhaust_generated_daes}
         for name, hand in generation_cache.configurations(inputs.variant_targets, state):

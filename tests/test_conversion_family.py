@@ -242,22 +242,16 @@ def test_tree_edit_preserves_geometry_bytes_and_repairs_are_still_reportable():
     assert generated['gauges_xp_rhd']['nodes'][1][1] == -1
 
 
-def test_native_handed_interior_cannot_be_replaced_with_stock_in_common_family():
+def test_conversion_family_keeps_selected_interior_with_factory_alternative_available():
     context, stock, generated = _fixture(outside=True)
     native = copy.deepcopy(stock['interior'])
     native['camerasInternal'] = [['idRef:'], ['right_hand_camera']]
     context.part_body_index['native_rhd'] = (_body('native_rhd', native), 'native.jbeam')
-    identities = {name: (name.removesuffix('_xp_rhd'), 'RHD') for name in generated}
-    bodies, configs, manifest = publish(core, context, [_body(name, doc) for name, doc in generated.items()],
-        identities, [('trim', 'RHD', {'mainPartName': 'car', 'parts': {'interior': 'native_rhd'}})],
-        authored_roots={'RHD': {'interior': 'native_rhd'}})
-    output = sjson.decode('{' + ','.join(bodies) + '}')
+    output, _configs, manifest, selected, _index = _publish(context, generated)
     assert manifest['RHD']['anchors'] == ['frame_xp_rhd']
-    assert 'interior_xp_rhd' not in output
-    assert output['native_rhd_xp_rhd']['camerasInternal'] == native['camerasInternal']
-    assert 'native_rhd_xp_rhd' in configs['trim']['parts'].values()
-    allowed = output['cab_xp_rhd']['slots2'][1][1]
-    assert allowed == [output['native_rhd_xp_rhd']['slotType']]
+    assert 'interior_xp_rhd' in selected['parts']
+    assert all(not name.startswith('native_rhd') for name in selected['parts'])
+    assert output['interior_xp_rhd'].get('camerasInternal') == stock['interior'].get('camerasInternal')
 
 
 def test_skin_plate_and_occupant_semantics_survive_private_compatibility():

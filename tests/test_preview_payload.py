@@ -7,6 +7,8 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from beamxp import hand_drive_core as core
 
 
@@ -102,7 +104,8 @@ def instances_by_mesh(payload: dict[str, object], view: str = "converted") -> di
     return {str(inst["mesh"]): inst for inst in payload["instances"] if inst.get("view") != other}
 
 
-def test_authored_dashboard_and_generated_dashboard_keep_their_own_geometry(tmp_path):
+@pytest.mark.parametrize("source_hand,offset", [(core.HAND_LHD, 0.4), (core.HAND_RHD, -0.4)])
+def test_mirror_uses_selected_dashboard_even_with_factory_counterpart(tmp_path, source_hand, offset):
     ctx = context(tmp_path)
     parts = {
         "car": {"slotType": "main", "slots": [["type", "default", "description"],
@@ -117,32 +120,26 @@ def test_authored_dashboard_and_generated_dashboard_keep_their_own_geometry(tmp_
             "flexbodies": [["mesh", "[group]:"], [f"panel_{hand}", []]],
         }
     ctx.objects = {mesh: obj(mesh, 0.) for mesh in ("panel_lhd", "panel_rhd", "decal", "buttons")}
-    ctx.pc_cache["trim.pc"] = {"mainPartName": "car", "parts": {}}
+    source = source_hand.lower()
+    ctx.pc_cache["trim.pc"] = {"mainPartName": "car", "parts": {"dashboard": f"dash_{source}"}}
     recipe = conversion_with({mesh: {"mode": core.MODE_MIRROR, "textureCorrection": True} for mesh in ctx.objects})
-    for has_rhd in (True, False):
+    recipe["variants"]["trim"]["sourceHandOverride"] = source_hand
+    for has_counterpart in (True, False):
         ctx.part_body_index = {name: (json.dumps({name: body}), "car.jbeam") for name, body in parts.items()
-                               if has_rhd or name != "dash_rhd"}
+                               if has_counterpart or not name.startswith("dash_") or name == f"dash_{source}"}
         ctx.selected_parts_cache.clear()
         payload = core.full_vehicle_preview_payload(ctx, recipe, "trim", tmp_path, source_only=True)
         stock, converted = instances_by_mesh(payload, "stock"), instances_by_mesh(payload)
-        assert set(stock) == {"panel_lhd", "decal", "buttons"}
+        assert set(stock) == {f"panel_{source}", "decal", "buttons"}
         assert converted["buttons"]["matrix"][0] == -1
         decals = [i for i in payload["instances"] if i["mesh"] == "decal"]
-        if has_rhd:
-            assert set(converted) == {"panel_rhd", "decal", "buttons"}
-            assert converted["panel_rhd"]["row_mesh"] == "panel_lhd"
-            assert sorted(i["view"] for i in decals) == ["converted", "stock"]
-            assert converted["decal"]["matrix"][3] == -0.4
-            assert stock["decal"]["stock_matrix"][3] == 0.4
-            for mesh in ("decal", "panel_rhd"):
-                assert converted[mesh]["mode"] == "equivalent"
-                assert converted[mesh]["matrix"][0] == 1
-        else:
-            assert set(converted) == set(stock)
-            assert len(decals) == 1
-            for mesh in converted:
-                assert converted[mesh]["mode"] == core.MODE_MIRROR
-                assert converted[mesh]["matrix"][0] == -1
+        assert set(converted) == set(stock)
+        assert len(decals) == 1
+        assert stock["decal"]["stock_matrix"][3] == offset
+        assert converted["decal"]["matrix"][3] == -offset
+        for mesh in converted:
+            assert converted[mesh]["mode"] == core.MODE_MIRROR
+            assert converted[mesh]["matrix"][0] == -1
 
 
 class SwapMeshPreviewTests(unittest.TestCase):

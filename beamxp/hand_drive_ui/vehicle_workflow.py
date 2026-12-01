@@ -6,6 +6,7 @@ from .config_persistence import configuration_locked
 from .file_tasks import save_settings
 from .recommendation_engine import build_mode_recommendations
 from .shared import *
+from .variant_workflow import notify_available_drive_sides
 
 
 class VehicleWorkflowMixin:
@@ -448,6 +449,7 @@ class VehicleWorkflowMixin:
             # same source. Keep them visible while final owner modes refresh.
             self._trigger_table_scope = (id(context), *scope[1:])
         self.context = context
+        self._displayed_vehicle_load_seq = seq
         if remaining:
             self._apply_recommendations(remaining)
         if not displayed:
@@ -479,6 +481,7 @@ class VehicleWorkflowMixin:
         if not self.variant_detection_complete:
             self._schedule_variant_detection()
         self._schedule_mesh_scene(immediate=True)
+        notify_available_drive_sides(self)
         loaded_text = "loaded exact project config" if loaded else "new project config"
         self.project_var.set(f"Project: {context.project_dir} ({loaded_text})")
         if analysing:

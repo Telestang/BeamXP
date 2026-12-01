@@ -564,7 +564,7 @@ def apply_hand_authored_group(
     pc: dict[str, object],
     group: dict[str, object],
 ) -> None:
-    """Apply a resolved authored LHD/RHD subtree swap to a configuration."""
+    """Apply explicit Equivalent Parts selections and cleared slots to a configuration."""
     main_part = group.get("mainPart")
     if isinstance(main_part, str) and main_part:
         pc["mainPartName"] = main_part
@@ -888,26 +888,6 @@ def carry_answers_to_renamed_slots(
         if renamed not in slot_updates and original in carried:
             carried.setdefault(renamed, carried[original])
     return carried
-
-
-def apply_authored_group_suffixed_slot_updates(
-    pc: dict[str, object],
-    authored_group: dict[str, object] | None,
-    target_hand: str,
-) -> None:
-    if authored_group is None:
-        return
-    raw_parts = pc.get("parts", {})
-    parts = dict(raw_parts) if isinstance(raw_parts, dict) else {}
-    suffix = suffix_for_hand(target_hand)
-    for selection in authored_group.get("selections", ()):
-        if not isinstance(selection, dict):
-            continue
-        slot_id = str(selection.get("slotId") or "")
-        part_id = str(selection.get("partId") or "")
-        if slot_id and slot_id != "main" and part_id:
-            parts[f"{slot_id}{suffix}"] = part_id
-    pc["parts"] = parts
 
 
 # How each conversion verdict moves geometry in world space. Interaction
@@ -2194,7 +2174,6 @@ def write_generated_jbeam_and_configs(
     mirror_position_flexbody_meshes: set[str],
     structural_prop_meshes: set[str],
     baked_shared_specs: list[BakedMeshSpec],
-    authored_groups: dict[str, dict[str, object]] | None = None,
     slot_pair_plans: dict[str, dict[str, object]] | None = None,
     exhaust_generated_daes: list | None = None,
     *,
@@ -2205,11 +2184,10 @@ def write_generated_jbeam_and_configs(
     from beamxp import hand_drive_core as core
     from beamxp.instance_transforms import project
     context, conversion = project(core, context, conversion, check)
-    authored_groups = authored_groups or {}
     slot_pair_plans = slot_pair_plans or {}
     from types import SimpleNamespace
     structure_inputs = SimpleNamespace(
-        variant_targets=variant_targets, authored_groups=authored_groups, slot_pair_plans=slot_pair_plans,
+        variant_targets=variant_targets, slot_pair_plans=slot_pair_plans,
         object_modes=object_modes, structural_sources=structural_sources,
         node_mirror_map=node_mirror_map, translate_magnitudes=translate_magnitudes,
     )
@@ -2226,7 +2204,7 @@ def write_generated_jbeam_and_configs(
     )
     from beamxp.optional_build import candidates, converted_parts, equipped_part
 
-    handled_parts = converted_parts(core, context, conversion, authored_groups, slot_pair_plans)
+    handled_parts = converted_parts(core, context, conversion, slot_pair_plans)
 
     configurations = sorted(variant_targets.items())
     if generation_cache is not None:
@@ -2243,11 +2221,7 @@ def write_generated_jbeam_and_configs(
         check()
         variant = context.variants[config_name]
         pc = load_context_pc(context, variant.pc_path)
-        authored_group = authored_groups.get(config_name)
         slot_plan = slot_pair_plans.get(config_name)
-        # Parts an authored swap or a slot pair resolves are already correct
-        # for the target hand; everything else in the trim still goes through
-        # the generated mirroring below.
         selected = selected_parts_for_config(context, config_name)
         from beamxp.h_pattern import axes_for_selection
         h_pattern_axes = axes_for_selection(core, context, selected)
@@ -2269,7 +2243,7 @@ def write_generated_jbeam_and_configs(
         )
         exhaust_parts = exhaust_plan.structure.required_parts if exhaust_plan else set()
         if exhaust_parts & authored_parts:
-            raise ValueError("Exhaust rerouting overlaps an authored or relocated part")
+            raise ValueError("Exhaust rerouting overlaps a part handled by Equivalent Parts")
         if exhaust_plan:
             exhaust_dae = exhaust_plan.export(output_vehicle_dir)
             if exhaust_generated_daes is not None:
@@ -2714,11 +2688,6 @@ def write_generated_jbeam_and_configs(
                 cloned_part_ids.add(new_part_id)
                 cloned_bodies.append(body)
 
-        # The authored swap moves whole slots around (bx_shifter_lhd ->
-        # bx_shifter_rhd), so it lands first and the generated clones then
-        # overwrite their own -- disjoint -- slots on top of the swapped tree.
-        if authored_group is not None:
-            apply_hand_authored_group(pc, authored_group)
         if slot_plan is not None:
             apply_hand_authored_group(pc, slot_plan)
         if main_update:
@@ -2729,7 +2698,6 @@ def write_generated_jbeam_and_configs(
         )
         parts.update(slot_updates)
         pc["parts"] = parts
-        apply_authored_group_suffixed_slot_updates(pc, authored_group, target_hand)
         apply_replace_source_slot_updates(context, conversion, selected, pc, target_hand)
         pending_configs.append((variant, config_name, target_hand, pc))
 
@@ -2789,15 +2757,10 @@ def write_generated_jbeam_and_configs(
     # conversion parent, including mechanical branches outside the interior.
     from beamxp import hand_drive_core as core
     from beamxp.conversion_family import publish as publish_conversion_family
-    family_authored_roots = {}
-    for _variant, config_name, target_hand, _pc in pending_configs:
-        group = authored_groups.get(config_name) or {}
-        if group.get("sourcePart") and group.get("targetPart"):
-            family_authored_roots.setdefault(target_hand, {})[group["sourcePart"]] = group["targetPart"]
     cloned_bodies, family_pcs, family_report = publish_conversion_family(
         core, context, cloned_bodies,
         {part_aliases.get(part, part): identity for part, identity in clone_identities.items()},
-        family_configs, authored_roots=family_authored_roots, check=check,
+        family_configs, check=check,
     )
     for (variant, config_name, target_hand, _pc), (_name, _hand, pc) in zip(pending_configs, family_configs):
         check()
@@ -3225,30 +3188,11 @@ def full_vehicle_preview_payload(
     from beamxp.preview_source_cache import PreviewSourceAssembly
     source_assembly = PreviewSourceAssembly(core, context, preview_part_index)
     source_selected, source_selected_nodes = source_assembly.resolve(source_preview_pc)
-    authored = None
-    if target_hand:
-        from beamxp.build_preparation import prepared_authored_groups
-        # 2026-12-01: Counterparts follow the stock PC. Reuse its resolved tree
-        # when the preview's plate choices haven't changed that input.
-        stock_pc = load_context_pc(context, context.variants[config_name].pc_path)
-        same_source = not generated_plate_parts and source_preview_pc == stock_pc
-        groups = prepared_authored_groups(
-            core, context, conversion, {config_name: target_hand}, check=cancel_check or (lambda: None),
-            selected_by_config={config_name: source_selected} if same_source else None,
-        )
-        authored = groups.get(config_name)
     slot_plan = slot_pair_plans_for_variants(context, conversion, [config_name]).get(config_name)
-    # 2026-12-01: Apply the same two plans in the same order as the export.
-    if authored is not None:
-        apply_hand_authored_group(preview_pc, authored)
     if slot_plan is not None:
         apply_hand_authored_group(preview_pc, slot_plan)
     selected, selected_nodes = (source_assembly.resolve(preview_pc) if preview_pc != source_preview_pc
                                 else (source_selected, source_selected_nodes))
-    authored_root = authored["rootPath"] if authored else None
-    if authored and selected["selected_by_path"].get(authored_root) != authored["targetPart"]:
-        authored_root = None
-    placed_roots = tuple(entry["slotPath"] for entry in (slot_plan or {}).get("selections", ()) if entry.get("slotPath"))
     node_positions = dict(context.node_positions)
     node_positions.update(selected_nodes)
     source_node_positions = dict(context.node_positions)
@@ -3460,30 +3404,6 @@ def full_vehicle_preview_payload(
                 out.setdefault(target_mesh, fallback_source)
         return out
 
-    # 2026-12-01: Converted-only meshes need a source table row for visibility
-    # and picking even when this is the only trim selected. Follow the fitted
-    # slots, including the defaults the authored dashboard brought with it.
-    authored_rows = {}
-
-    def collect_authored_rows(source_path, target_path):
-        source_part = source_selected["selected_by_path"].get(source_path)
-        target_part = selected["selected_by_path"].get(target_path)
-        if not source_part or not target_part:
-            return
-        if source_part != target_part:
-            authored_rows[target_path] = mesh_map_for_parts(source_part, target_part)
-        targets = part_slot_defs_for_context(context, target_part)
-        for slot in part_slot_defs_for_context(context, source_part):
-            child_path = f"{source_path}{slot.slot_type}/"
-            if child_path not in source_selected["selected_by_path"]:
-                continue
-            paired = paired_target_slot(slot, targets)
-            if paired is not None:
-                collect_authored_rows(child_path, f"{target_path}{paired.slot_type}/")
-
-    if authored_root:
-        collect_authored_rows(authored_root, authored_root)
-
     def apply_replacement_child_choices(
         child_parts: dict[object, object],
         replacement_row_meshes: dict[str, str],
@@ -3545,8 +3465,6 @@ def full_vehicle_preview_payload(
     def selected_instance_for_mesh(mesh: str) -> dict[str, object] | None:
         for instance in selected_part_instances(selected):
             part_id = str(instance.get("part_id") or "")
-            if authored_root and str(instance.get("slot_path") or "/").startswith(authored_root):
-                continue
             if mesh in part_meshes(part_id):
                 return dict(instance)
         return None
@@ -3655,7 +3573,6 @@ def full_vehicle_preview_payload(
             side = plate_side(part_id, body) if body else ""
             instance_id = str(part_instance.get("instance_id") or "")
             slot_path = str(part_instance.get("slot_path") or "/")
-            authored_fit = view == "auto" and authored_root is not None and slot_path.startswith(authored_root)
             if only_child_root:
                 if not slot_path.startswith(only_child_root):
                     continue
@@ -3682,9 +3599,6 @@ def full_vehicle_preview_payload(
                     if extra_targets is not None and (mesh not in extra_targets or mesh in positioned_extras):
                         continue
                     mode = force_mode or object_modes.get(mesh, MODE_SKIP)
-                    native_mesh = authored_fit and not (slot_path.startswith(placed_roots) and mode == MODE_MIRROR_STRUCTURAL)
-                    if native_mesh:
-                        mode = "equivalent"
                     if extra_targets is None and force_mode is None and mode == MODE_SKIP and equivalent_path_changed(slot_path):
                         mode = "equivalent"
                     # 2026-10-25: a forced Mirror is a relocated part, which the
@@ -3693,10 +3607,10 @@ def full_vehicle_preview_payload(
                     # not its geometry: reading them drew the Percheron's
                     # relocated left mirror as the right art reflected, back on
                     # the left over the Equivalent Parts mirror.
-                    geometry_mesh = (mesh if native_mesh or force_mode in (MODE_REPLACE_SOURCE, MODE_MIRROR)
+                    geometry_mesh = (mesh if force_mode in (MODE_REPLACE_SOURCE, MODE_MIRROR)
                                      else source_meshes.get(mesh, mesh))
                     resolved_view = (
-                        ("converted" if authored_fit or (slot_path, part_id) not in source_slot_parts else "")
+                        ("converted" if (slot_path, part_id) not in source_slot_parts else "")
                         if view == "auto" else view
                     )
                     # 2026-10-25: Original layout is the stock part tree, so a
@@ -3749,8 +3663,6 @@ def full_vehicle_preview_payload(
                         # host comes from an Equivalent Parts relocation.
                         swap_row = reflected_swap_rows.get(mesh, "") if relocated and kind == "flex" else ""
                         row_mesh = swap_row or row_meshes.get(mesh, "")
-                        if native_mesh and mesh not in source_tree_meshes:
-                            row_mesh = authored_rows.get(slot_path, {}).get(mesh, "")
                         # 2026-10-25: a converted-only mesh without a stock
                         # table row answers to the row of the geometry it draws.
                         if extra_targets is None and not row_mesh and variant_view == "converted" and mesh not in source_tree_meshes:

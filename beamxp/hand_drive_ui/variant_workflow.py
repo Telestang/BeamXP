@@ -12,6 +12,28 @@ from .prop_origin_preview import (
 from .shared import *
 
 
+def notify_available_drive_sides(app):
+    hands = app.variant_detected_hands.values()
+    if core.HAND_LHD not in hands or core.HAND_RHD not in hands:
+        return
+    seq = app._displayed_vehicle_load_seq
+    if seq != app.vehicle_load_seq or seq == app._drive_side_notice_seq:
+        return
+    app._drive_side_notice_seq = seq
+
+    def show_notice():
+        if seq == app.vehicle_load_seq and not getattr(app, "_closing", False):
+            messagebox.showinfo(
+                "Both driving sides available",
+                "This vehicle includes left-hand-drive and right-hand-drive configurations. "
+                "You may already be able to select your preferred driving side in BeamNG’s "
+                "Vehicle Configuration menu.\n\nYou can still convert the selected trim in BeamXP.",
+                parent=app,
+            )
+
+    app.after_idle(show_notice)
+
+
 def _config_labels(variants, *, preview=False):
     labels = {}
     for name, variant in variants.items():
@@ -552,6 +574,7 @@ class VariantWorkflowMixin:
             self.mesh_scene_hash = None
             self._refresh_variants()
             self._schedule_mesh_scene(immediate=True)
+            notify_available_drive_sides(self)
         if self.variant_detection_pending:
             self._schedule_variant_detection()
 

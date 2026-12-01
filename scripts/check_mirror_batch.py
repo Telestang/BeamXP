@@ -99,12 +99,11 @@ def plane_error(expected, actual):
 
 def generate_batch(context, conversion, output, mirror_meshes):
     targets, _ = core.selected_variant_targets(context, conversion)
-    generated, authored = core.split_authored_hand_drive_targets(context, conversion, targets)
     plans = core.slot_pair_plans_for_variants(context, conversion, targets)
-    configs = sorted(generated)
+    configs = sorted(targets)
     flex, props, _ = core.selected_mesh_roles(context, configs)
     modes = core.active_part_modes(conversion)
-    scope = core.generated_mesh_scope(context, configs, authored, plans)
+    scope = core.generated_mesh_scope(context, configs, plans)
     filter_scope = bool(scope)
     placed_modes = core.placed_swap_mesh_modes(modes)
     for config in configs:
@@ -136,12 +135,12 @@ def generate_batch(context, conversion, output, mirror_meshes):
         translated_props, translated_flex, meshes(core.MODE_MIRROR, props), position_props,
         meshes(core.MODE_MIRROR_POSITION, flex) - position_props,
         meshes(core.MODE_MIRROR_STRUCTURAL, props) | meshes(core.MODE_REPLACE_SOURCE, props),
-        bakes, authored, plans,
+        bakes, plans,
     )
     mirror_modes = {mesh: mode for mesh, mode in modes.items()
                     if mesh in mirror_meshes or sources.get(mesh) in mirror_meshes}
     daes = core.generate_daes(
-        context, output, vehicle_dir, mirror_modes, sources, set(generated.values()), magnitudes,
+        context, output, vehicle_dir, mirror_modes, sources, set(targets.values()), magnitudes,
         translated_props, translated_flex, context.jbeam_positioned_flexbodies,
         [bake for bake in bakes if bake.source_mesh in mirror_meshes],
     )

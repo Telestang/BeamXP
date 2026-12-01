@@ -1,6 +1,5 @@
 """2026-11-07: Resolve the same conversion inputs for preparation and export."""
 
-import hashlib
 import pickle
 from types import SimpleNamespace
 
@@ -18,50 +17,6 @@ def prepared_node_mirror_map(core, context):
         cached = key, pickle.dumps(core.build_node_mirror_map(context.node_positions), protocol=5)
         context._prepared_node_mirror_map = cached
     return pickle.loads(cached[1])
-
-
-def prepared_authored_groups(core, context, conversion, variant_targets, source_hands=None, check=lambda: None,
-                             *, selected_by_config=None):
-    """2026-11-07: Reuse source-only counterpart searches across mesh edits."""
-    if not variant_targets:
-        return {}
-    # 2026-11-07: Every alternative part may be a candidate, so hashing only
-    # fitted bodies would miss a newly authored opposite-hand counterpart.
-    inventory = hashlib.sha256(pickle.dumps(
-        (context.vehicle_id, context.vehicle_path, sorted(context.part_body_index.items()),
-         sorted(context.jbeam_texts.items())), protocol=5,
-    )).digest()
-    cache = getattr(context, "_prepared_authored_groups", {})
-    counterpart = core.hand_authored_counterpart_lookup(context)
-    groups = {}
-    source_hands = source_hands or {}
-    for config, target_hand in sorted(variant_targets.items()):
-        check()
-        source_hand = source_hands.get(config)
-        if source_hand is None:
-            source_hand = core.effective_source_hand(context, conversion, config)
-        selected = (selected_by_config or {}).get(config)
-        if selected is None:
-            selected = core.selected_parts_for_config(context, config)
-        # 2026-12-01: Counterpart fitting reads the selected instance tree
-        # and its child choices. Numeric and component scopes for geometry
-        # do not participate and can dwarf the tree in each selected trim.
-        tree = hashlib.sha256(pickle.dumps((core.selected_part_instances(selected),
-            selected.get("selected_by_slot", {}), selected.get("selected_by_path", {})), protocol=5)).digest()
-        key = inventory, tree, source_hand, target_hand
-        result = cache.get(key)
-        if result is None:
-            group = core.find_hand_authored_opposite_group(
-                context, config, source_hand, target_hand, counterpart_lookup=counterpart, selected=selected)
-            result = pickle.dumps(group, protocol=5)
-            cache[key] = result
-        group = pickle.loads(result)
-        if group is not None:
-            groups[config] = group
-    while len(cache) > 256:
-        cache.pop(next(iter(cache)))
-    context._prepared_authored_groups = cache
-    return groups
 
 
 def set_texture_scope(core, conversion, inputs):
@@ -83,15 +38,13 @@ def set_texture_scope(core, conversion, inputs):
 
 
 def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
-                         generated_variant_targets=None, authored_groups=None, slot_pair_plans=None,
+                         slot_pair_plans=None,
                          cancel_check=lambda: None, resolve_fallback=True, before_fallback=None):
     """Resolve build scope without creating or replacing output files."""
     from beamxp.instance_transforms import project
     context, conversion = project(core, context, conversion, cancel_check)
     if variant_targets is None:
-        variant_targets, _, source_hands = core.selected_variant_targets_and_source_hands(context, conversion)
-        generated_variant_targets, authored_groups = core.split_authored_hand_drive_targets(
-            context, conversion, variant_targets, source_hands, check=cancel_check)
+        variant_targets, _ = core.selected_variant_targets(context, conversion)
     if slot_pair_plans is None:
         slot_pair_plans = core.slot_pair_plans_for_variants(context, conversion, sorted(variant_targets), check=cancel_check)
     object_modes: dict[str, str] = {}
@@ -108,7 +61,7 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
     flexbody_meshes: set[str] = set()
     prop_meshes: set[str] = set()
     origin_repairs: dict[str, tuple[float, float, float]] = {}
-    if generated_variant_targets:
+    if variant_targets:
         object_modes = core.active_part_modes(conversion)
         sources = getattr(context, "_instance_mesh_sources", {})
         for alias in sources:
@@ -127,15 +80,12 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
         exhaust_setting = normalized_exhaust_reroute(conversion.get("exhaustReroute"))
         for pipe_mesh in selected_meshes(exhaust_setting):
             object_modes.pop(pipe_mesh, None)
-        # A vehicle whose every converted trim is fully covered by an authored
-        # swap needs no transformed parts at all, so an empty mode set is only
-        # an error when nothing authored is carrying the conversion.
-        swap_driven = bool(authored_groups or slot_pair_plans or exhaust_setting["enabled"])
+        swap_driven = bool(slot_pair_plans or exhaust_setting["enabled"])
         if not object_modes and not swap_driven:
             raise IncompleteBuildInputs(
                 "Converted outputs require at least one mesh or slot change"
             )
-        selected_configs = sorted(generated_variant_targets)
+        selected_configs = sorted(variant_targets)
         if len(selected_configs) > 1:
             from beamxp.source_analysis_inputs import source_analysis_inputs
 
@@ -148,9 +98,7 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
                 for name, roles in core.load_cached_mesh_roles(context).items():
                     context.mesh_roles_cache.setdefault(name, roles)
         flexbody_meshes, prop_meshes, _all_meshes = core.selected_mesh_roles(context, selected_configs)
-        mesh_scope = core.generated_mesh_scope(
-            context, selected_configs, authored_groups, slot_pair_plans
-        )
+        mesh_scope = core.generated_mesh_scope(context, selected_configs, slot_pair_plans)
         # Empty means unfiltered, so decide that before anything is added to it.
         filter_by_scope = bool(mesh_scope)
         from beamxp.optional_build import candidates, mesh_roles
@@ -166,8 +114,7 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
             if not remaining:
                 break
             cancel_check()
-            covered = core.authored_group_source_parts(authored_groups.get(config_name))
-            covered |= core.authored_group_source_parts(slot_pair_plans.get(config_name))
+            covered = core.authored_group_source_parts(slot_pair_plans.get(config_name))
             reachable = candidates(core, context, core.selected_parts_for_config(context, config_name),
                                    object_modes, covered, cancel_check, owners=remaining)
             optional.update(reachable)
@@ -269,8 +216,7 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
 
     inputs = SimpleNamespace(
         variant_targets=variant_targets,
-        generated_variant_targets=generated_variant_targets,
-        authored_groups=authored_groups,
+        generated_variant_targets=variant_targets,
         slot_pair_plans=slot_pair_plans,
         object_modes=object_modes,
         structural_sources=structural_sources,
@@ -300,5 +246,4 @@ def resolve_build_fallback(core, context, conversion, inputs, before_fallback, c
         check()
     return resolve(core, context, conversion, inputs, lambda recipe: prepare_build_inputs(
         core, context, recipe, variant_targets=inputs.variant_targets,
-        generated_variant_targets=inputs.generated_variant_targets, authored_groups=inputs.authored_groups,
         cancel_check=check, resolve_fallback=False), check)

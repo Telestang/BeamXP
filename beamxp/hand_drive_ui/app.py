@@ -111,6 +111,8 @@ class HandDriveToolApp(
         self.part_table_snapshot: dict[str, object] | None = None
         self.resolved_part_ids: list[str] = []
         self.vehicle_load_seq = 0
+        self._displayed_vehicle_load_seq = None
+        self._drive_side_notice_seq = None
         self._vehicle_analysis_seq = None
         self._vehicle_analysis_meshes = set()
         self._vehicle_analysis_triggers = set()
