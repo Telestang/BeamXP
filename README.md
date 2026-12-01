@@ -37,7 +37,7 @@ Design EU, US or Japanese plates with independent front and rear artwork, your o
 
 ## Running on Linux
 
-The Linux packages include Python and Tk. On Ubuntu 24.04 x86-64, open the `.deb` with your software installer, then choose **BeamXP** from the applications menu. To install it from the download directory in a terminal, run `sudo apt install ./beamxp_0.4.0~alpha_amd64.deb`.
+The Linux packages include Python and Tk. On Ubuntu 24.04 x86-64, open the `.deb` with your software installer, then choose **BeamXP** from the applications menu. To install the GitHub download from a terminal, run `sudo apt install ./beamxp_0.4.0.alpha_amd64.deb` from the download directory.
 
 For a portable copy, extract `BeamXP-0.4.0-alpha-linux-x86_64.tar.gz` and run `./BeamXP/BeamXP`. Keep the adjacent `_internal` directory with the executable. On first launch, select the game’s `content/vehicles` and mods folders. **Build + Install** writes the converted mod to that folder. The in-game test launcher currently looks for the Windows BeamNG executable.
 
