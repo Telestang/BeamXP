@@ -8,8 +8,9 @@ ROOT = Path(SPECPATH).parent
 sys.path.insert(0, str(ROOT))
 from beamxp.plates.bundled_fonts import bundled_font_datas
 
-font_datas = bundled_font_datas()
-if not font_datas:
+# 2026-12-01: Permission to ship UKNumberPlate.ttf covers packaged Windows apps.
+font_datas = bundled_font_datas() if sys.platform == "win32" else []
+if sys.platform == "win32" and not font_datas:
     print("beamxp/plates/fonts/UKNumberPlate.ttf is absent. This build will use system and user-supplied fonts.")
 
 a = Analysis(
@@ -73,7 +74,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=str(ROOT / "assets" / "BeamXP_icon.ico"),
+    icon=str(ROOT / "assets" / "BeamXP_icon.ico") if sys.platform == "win32" else None,
 )
 
 coll = COLLECT(
