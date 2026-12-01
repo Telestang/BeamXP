@@ -12,9 +12,9 @@
 
 ![Automatic texture correction on a converted interior](Screenshots/interior_reveal_720_orange_pingpong.gif)
 
-BeamXP is designed to turn an existing vehicle into a convincing opposite-hand-drive version rather than simply mirror the whole interior. Where possible it preserves existing geometry, reuses opposite-side meshes or authored parts, and only mirrors the parts that actually need mirroring. The remaining directional texture and relief detail is then corrected automatically.
+BeamXP is designed to turn an existing vehicle into a convincing opposite-hand-drive version rather than simply mirror the whole interior. It starts with the parts fitted to your selected trim. You can move or mirror those parts, use a configured left/right part pair, or swap in an opposite-side mesh. The remaining directional texture and relief detail is then corrected automatically.
 
-The source vehicle's drivetrain, suspension, tyres, handling, and core vehicle structure are left alone unless a configured opposite-side or authored part is deliberately substituted.
+The source vehicle's drivetrain, suspension, tyres, handling, and core vehicle structure are left alone unless you configure a replacement for a fitted part.
 
 ---
 
@@ -40,7 +40,7 @@ The old **39 trims in 4 minutes 30 seconds** figure is no longer used as a bench
 4. Select the configurations/trims you want to convert.
 5. Run **Recommend Transforms** to fill the common cases.
 6. Review the result in the live 3D preview.
-7. Adjust parts using **Move**, **Mirror**, **Swap Mesh**, `Move X`, Equivalent Parts, or an existing authored opposite-hand-drive part where appropriate.
+7. Adjust mesh transforms with **Move**, **Mirror**, **Swap Mesh**, and `Move X`. Use **Equivalent Parts** to exchange paired left/right configuration parts.
 8. Select and transform any triggers that need to follow moved controls.
 9. Optionally configure custom front/rear licence plates.
 10. Use the in-app preview, or the optional Blender preview, to inspect the result.
@@ -298,6 +298,8 @@ the seat types move to the opposite sides instead of being replaced by visually 
 
 ### Existing authored LHD/RHD parts
 
+The following describes the 0.3.x behaviour. For 0.4.0-alpha, see [Vehicles with both driving sides](#vehicles-with-both-driving-sides).
+
 A conversion no longer has to generate a new transformed part when the vehicle already contains an authored opposite-hand-drive version.
 
 BeamXP can select an existing part from the configuration, walk down its slot tree, find the associated LHD/RHD parts and placements, and apply them as part of the conversion.
@@ -434,7 +436,7 @@ BeamXP follows a simple preference:
 
 A conversion can therefore combine several approaches in the same vehicle:
 
-1. Use an existing authored LHD/RHD part when the vehicle already provides one.
+1. Start with the dashboard, instruments, and other parts fitted to the selected trim.
 2. Swap configured left/right equivalent parts where the correct opposite-side JBeam part exists.
 3. Use **Swap Mesh** where the opposite-side visual mesh already exists.
 4. Use **Move** where the original orientation should be preserved.
@@ -523,15 +525,11 @@ This is particularly useful for:
 
 ---
 
-## Existing Authored Hand-Drive Parts
+## Vehicles with both driving sides
 
-Some vehicles already contain separate LHD and RHD parts.
+When you load a vehicle and BeamXP finds both left-hand-drive and right-hand-drive configurations, it shows a notice. BeamNG.drive’s **Vehicle Configuration** menu may already offer the driving side you want.
 
-BeamXP can use those authored parts instead of generating another transformed version.
-
-When such a part is selected, BeamXP walks down the relevant slot tree, finds the associated handed parts and placements, and applies the existing vehicle configuration.
-
-Where the source vehicle already contains the correct solution, reusing it is preferable to recreating it.
+If you continue in BeamXP, the preview and export use the selected trim’s fitted parts and your configured transforms. You can still exchange specific left/right parts through **Equivalent Parts** or select an opposite-side mesh with **Swap Mesh**.
 
 ---
 
@@ -804,11 +802,9 @@ As a result, severe crash deformation can still follow the original physical sid
 
 For paired components this can produce a better visual/deformation match than reflecting the original mesh.
 
-### Equivalent Parts and authored parts
+### Equivalent Parts
 
-Equivalent Parts and existing authored LHD/RHD parts operate at the slot/configuration level.
-
-Where the source vehicle provides a real opposite-side JBeam part, BeamXP can select that part rather than leaving the original physical component in place.
+An **Equivalent Parts** pair changes the fitted JBeam part at the slot level. For example, a configured seat pair can move the physical race seat across the cabin along with its mesh.
 
 ### Triggers
 
@@ -931,7 +927,7 @@ The current release performs substantially more analysis than earlier builds, es
 
 No replacement for the old 39-trim timing benchmark is published yet. A new benchmark will be based on the real end-to-end workflow rather than only the previous build stage.
 
-If you encounter a vehicle that does not convert correctly, please report it. Real vehicle edge cases are particularly useful for improving the JBeam writer, authored-part resolution, texture correction, and transform heuristics.
+If you encounter a vehicle that does not convert correctly, please report it. Real vehicle edge cases are particularly useful for improving the JBeam writer, slot resolution, texture correction, and transform heuristics.
 
 ---
 
