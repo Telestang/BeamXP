@@ -31,6 +31,9 @@ a = Analysis(
         (str(ROOT / "THIRD_PARTY_NOTICES.txt"), "."),
     ] + font_datas,
     hiddenimports=[
+        # 2026-12-01: Pillow's native ImageTk bridge imports this module when
+        # the preview first copies a rendered frame into a Tk photo.
+        "PIL._tkinter_finder",
         # Texture Fix is reached through a function-level import wrapped in a
         # try/except (build_pipeline.texture_correction_report), and
         # ispc_texcomp through another one inside the DDS writer. A module the
