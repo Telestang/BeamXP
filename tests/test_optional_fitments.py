@@ -8,11 +8,32 @@ import pytest
 from beamxp import hand_drive_core as core
 from beamxp.optional_fitments import (
     _can_enable,
+    _FitmentTables,
     _intern_selection,
     normalize_source_pc,
     optional_fitments,
 )
 from tests.cabin_fixtures import mesh_context
+
+
+def test_shared_installation_tables_keep_effective_node_fields_and_row_order(monkeypatch):
+    from unittest.mock import Mock
+
+    text = json.dumps([["id", "group", "nodeWeight"], ["a", "$group", "$weight"], ["b", "$group", 3]])
+    tables = _FitmentTables(core)
+    reader = Mock(wraps=core.resolve_jbeam_row_strings)
+    monkeypatch.setattr(core, "resolve_jbeam_row_strings", reader)
+    variables = {"$group": "mount", "$weight": 2}
+    source = tables.resolve(core, text, variables)
+    assert tables.resolve(core, text, {**variables, "$unused": True}) is source
+    assert reader.call_count == 1
+    by_group = frozenset({"mount"}), frozenset()
+    original = tables.matching_nodes(source, *by_group)
+    assert original and original == tables.matching_nodes(source, frozenset(), frozenset({"a", "b"}))
+    assert original != tables.matching_nodes(tables.resolve(core, text, {**variables, "$weight": 4}), *by_group)
+    assert tables.matching_nodes(tables.resolve(core, text, {**variables, "$group": "other"}), *by_group) is None
+    header, first, second = json.loads(source)
+    assert original != tables.matching_nodes(json.dumps([header, second, first]), *by_group)
 
 
 def test_component_scope_interning_preserves_values_types_and_isolation_between_selections():
@@ -255,6 +276,15 @@ def test_proven_wheel_only_binding_uses_role_evidence_without_virtual_builds():
     assert result.attempts == 0
     assert result.excluded_roles["optional"]["role"] == "wheel_hardware"
     assert result.excluded_roles["optional"]["wheelRows"][0]["wheel"] == "front"
+
+
+def test_optional_mesh_without_wheel_modifier_does_not_scan_axles(monkeypatch):
+    from beamxp import optional_fitments as fitments
+
+    ctx = fixture({"part": mount()}, ["optional"])
+    monkeypatch.setattr(fitments, "_source_selection", lambda *_: pytest.fail("unneeded fitted wheel scan"))
+    assert fitments._wheel_role_proofs(core, ctx, {"owners": {"optional": {"part"}}}, {"optional"},
+                                       ("base",), _FitmentTables(core), lambda: None) == {}
 
 
 def test_wheel_modifier_does_not_exempt_mesh_with_nonwheel_binding():

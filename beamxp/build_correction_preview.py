@@ -10,11 +10,10 @@ import numpy as np
 
 
 def jobs_for_conversion(core, context, conversion, check=lambda: None, *, inputs=None, cache_owner=None):
+    from beamxp.instance_transforms import project
     from beamxp.prepared_build import prepare_inputs
     from beamxp.preview_texture_inputs import recipe_key, reusable_placement
-    from beamxp.steering_columns import references_for_configs
-
-    from beamxp.instance_transforms import project
+    from beamxp.steering_columns import column_plan
     context, conversion = project(core, context, conversion, check)
     # 2026-11-18: Eligibility follows resolved build modes. A saved Replace
     # Source may become Mirror, so checking active flags before resolution loses it.
@@ -30,13 +29,14 @@ def jobs_for_conversion(core, context, conversion, check=lambda: None, *, inputs
         return cached[1]
     if inputs is None:
         inputs, _ = prepare_inputs(core, context, conversion, check)
-    columns = references_for_configs(core, context, conversion, inputs.generated_variant_targets)
+    columns, steering = column_plan(core, context, conversion, inputs.generated_variant_targets, check)
     groups = {}
     for mesh in sorted(inputs.texture_correction_source_ids):
         obj = context.objects.get(mesh)
         if obj is not None and obj.dae_path:
             source = str(obj.dae_source_zip or context.source_zip), obj.dae_path
             groups.setdefault(source, []).append(mesh)
+    part_owners = core.texture_correction_owners_by_source(context, groups, check)
     jobs = []
     for (archive, member), meshes in sorted(groups.items()):
         check()
@@ -50,6 +50,7 @@ def jobs_for_conversion(core, context, conversion, check=lambda: None, *, inputs
             'source': {'source_zip': archive, 'dae_member': member, 'nodes': names, 'glyph_nodes': meshes},
             'build': {'vehicle_archive': str(context.source_zip), 'meshes': meshes,
                       'dependencies': dependencies,
+                      **part_owners.get((archive, member), {}),
                       'forced': sorted(set(names) & inputs.force_mirrored_dependency_ids),
                       'whole_mirrors': sorted(set(names) & inputs.whole_mesh_mirror_ids)},
             'steering_columns': columns,
@@ -65,7 +66,7 @@ def jobs_for_conversion(core, context, conversion, check=lambda: None, *, inputs
     # missing role metadata means conservative placement invalidation.
     if hasattr(inputs, 'flexbody_meshes'):
         from beamxp.preview_texture_inputs import placement_dependencies
-        owner._texture_placement_meshes = placement_dependencies(core, context, conversion, inputs, columns)
+        owner._texture_placement_meshes = placement_dependencies(core, conversion, inputs, columns, steering)
     return jobs
 
 
@@ -182,6 +183,8 @@ def build_bundle(job, assets, destination, progress=lambda _event: None):
             uv_flipped_materials={k: frozenset(v) for k, v in job['uv_flipped'].items()},
             steering_columns=tuple(job['steering_columns']),
             prepared_export=collect, asset_archives=[Path(p) for p in assets], extraction_root=workspace / 'source',
+            part_owners_by_source={(source['source_zip'], source['dae_member']): recipe},
+            preview_skins=job.get('preview_skins'),
             progress=lines.append, progress_events=progress,
         )
         if report['failures'] or report['textureFailures'] or report['missing']:

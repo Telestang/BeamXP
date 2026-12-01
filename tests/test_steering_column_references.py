@@ -47,6 +47,41 @@ def test_selected_engine_wheel_disambiguates_other_steering_props(vehicle):
     assert references_for_configs(core, context, conversion, ["road", "sport"]) == refs
 
 
+def test_column_plan_reuses_all_hosts_after_edits_and_restart(vehicle, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from beamxp import source_structure_cache, steering_columns
+
+    context, conversion, rows = vehicle
+    context.source_zip = tmp_path / "source.zip"
+    context.source_zip.write_bytes(b"source")
+    context.project_dir = tmp_path
+    context.objects["fascia"] = None
+    conversion["parts"]["fascia"] = {"mode": core.MODE_MIRROR, "textureCorrection": False}
+    rows.append(SimpleNamespace(section="flexbodies", header=["mesh"], effective={"mesh": "fascia"}))
+    monkeypatch.setattr(core, "part_translate_magnitude",
+                        lambda _c, _v, mesh, mode=None: 0. if mesh in {"dash", "fascia"} else .8)
+    monkeypatch.setattr(core, "selected_mesh_roles", lambda *_: ({"dash", "fascia"}, set(), set()))
+    read = Mock(wraps=source_structure_cache.source_visual_rows_for_config)
+    monkeypatch.setattr(source_structure_cache, "source_visual_rows_for_config", read)
+    configs = ["road", "sport"]
+    first, steering = steering_columns.column_plan(core, context, conversion, configs)
+    assert [r[0] for r in first] == ["dash"] and steering == {"rim", "shaft", "buttons"}
+    assert read.call_count == 2
+    conversion["parts"]["dash"]["textureCorrection"] = False
+    conversion["parts"]["fascia"]["textureCorrection"] = True
+    del context._column_plan
+    second, _ = steering_columns.column_plan(core, context, conversion, configs)
+    assert [r[0] for r in second] == ["fascia"] and first[0][1:] == second[0][1:]
+    assert read.call_count == 2
+    conversion["parts"]["fascia"]["translateOffsetY"] = .2
+    assert steering_columns.column_plan(core, context, conversion, configs)[0] == ()
+    assert read.call_count == 4
+    context.source_zip.write_bytes(b"modified source")
+    steering_columns.column_plan(core, context, conversion, configs)
+    assert read.call_count == 6
+
+
 @pytest.mark.parametrize("problem", ["unselected", "two_refs", "not_steering", "not_moving", "duplicate"])
 def test_ambiguous_or_non_engine_selection_is_not_guessed(vehicle, problem):
     context, conversion, rows = vehicle

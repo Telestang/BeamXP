@@ -318,23 +318,25 @@ def _detect_group_worker(tasks, output_directory):
     return results, rhd.TIMINGS.snapshot()
 
 
-def _note_detection_done(group_index, report, future):
-    # 2026-10-22: failed workers count only after their serial retry finishes.
+def _note_detection_done(group_index, finish, future):
+    # 2026-12-01: Persist completed source evidence while other meshes
+    # still sweep. A cancelled preview can reuse every completed group.
     if not future.cancelled() and future.exception() is None:
-        report(group_index)
+        values, _timings = future.result()
+        finish(group_index, values)
 
 
-def _mixed_init(snapshot, archive, config, mser_config, relief_config, workspace):
+def _mixed_init(snapshot, archive, config, mser_config, relief_config, workspace, source_digest=None):
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
     from mesh_segmentation_transform import symmetry_workers
 
-    symmetry_workers._initialise(snapshot, config)
+    symmetry_workers._initialise(snapshot, config, source_digest)
     loaded = symmetry_workers._SOURCE[0]
     rhd._texture_worker_init(archive, str(loaded.path), config, mser_config, relief_config,
-                             workspace, loaded=loaded)
+                             workspace, loaded=loaded, source_digest=source_digest)
 
 
-def _mixed_detection(batch, pending, context, output, workers, record, report, log):
+def _mixed_detection(batch, pending, context, output, workers, merge, finish, log):
     """2026-11-12: One bounded pool overlaps independent geometry and source marks."""
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
     from mesh_segmentation_transform import symmetry_workers
@@ -357,7 +359,8 @@ def _mixed_detection(batch, pending, context, output, workers, record, report, l
         with texture_executor(ProcessPoolExecutor, temporary_directory=workspace,
                               max_workers=workers, initializer=_mixed_init,
                               initargs=(snapshot, context["archive"], context["config"],
-                                        context["mser_config"], context["relief_mser_config"], workspace)) as pool:
+                                        context["mser_config"], context["relief_mser_config"], workspace,
+                                        batch.source_digest)) as pool:
             sweeps, groups = [], []
             # 2026-11-12: Interleave submissions so neither independent phase
             # waits behind the other's entire queue. Merge each in source order.
@@ -370,7 +373,7 @@ def _mixed_detection(batch, pending, context, output, workers, record, report, l
                 if group is not None:
                     index, tasks = group
                     future = pool.submit(_detect_group_worker, tuple(t for _, t in tasks), output)
-                    future.add_done_callback(partial(_note_detection_done, index, report))
+                    future.add_done_callback(partial(_note_detection_done, index, finish))
                     groups.append((index, tasks, future))
             for index, part, future in sorted(sweeps, key=lambda item: item[0]):
                 try:
@@ -389,14 +392,16 @@ def _mixed_detection(batch, pending, context, output, workers, record, report, l
                     failed_groups.append((index, tasks))
                 else:
                     rhd.TIMINGS.absorb(timings)
-                    record(values, index)
+                    merge(values)
     # 2026-11-12: Pool resources are released before serial retries; the gate
     # runs only after every sweep and every successful detection is available.
     for index, part in failed_sweeps:
         rhd.sweep_part(context["loaded"], part, context["config"], batch.cache)
         batch.report(index)
     for index, tasks in failed_groups:
-        record(_detect_group(tuple(t for _, t in tasks), output, context, log=log), index)
+        values = _detect_group(tuple(t for _, t in tasks), output, context, log=log)
+        finish(index, values)
+        merge(values)
 
 
 def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log, progress=None,
@@ -465,12 +470,6 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
             ))
     from mesh_segmentation_transform.mask_workers import source_masks
 
-    masks = source_masks(mask_requests, loaded, config, sweep_cache, progress, cancel_check)
-    for task, key in zip(tasks, task_mask_keys):
-        task.masks = masks[key]
-    if not mask_requests:
-        rhd.emit_progress(progress, "end", "prepare_surgery_masks", "No glyph detection masks required",
-                          current=0, total=0)
     rhd.assign_group_detection_size(tasks, sizes.get)
     groups = rhd.shared_layer_task_groups(tasks)
     workers = rhd.texture_correction_worker_count(config, len(groups) + (len(batch.pending) if batch else 0))
@@ -494,13 +493,14 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
                 current=len(completed), total=len(groups), workers=workers,
             )
 
-    def record(values, index):
-        evidence.update(values)
+    def finish(index, values):
         # 2026-10-26: A failed source is not an empty detection. Persist only
         # complete groups so retries and ordinary-first opacity rules survive.
         expected = {evidence_key(t.member, t.material, t.material_layer_scope)
                     for _, t in groups[index - 1] if t.detect}
-        if cache is not None and index in cache_keys and {key for key, _ in values if len(key) == 3} == expected:
+        if (cache is not None and index in cache_keys
+                and {key for key, _ in values if len(key) == 3} == expected
+                and all(t.masks.parts_analysed == len(t.part_scope) for _, t in groups[index - 1])):
             try:
                 with rhd.timed("save glyph evidence"):
                     cache.save(cache_keys[index], values)
@@ -522,7 +522,11 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
         if recipe is not None:
             try:
                 with rhd.timed("glyph evidence key"):
-                    key = recipe.key(tuple(t for _, t in group))
+                    domains = [
+                        (task_mask_keys[i][1], tuple(mask_requests[task_mask_keys[i]][0]))
+                        for i, _ in group
+                    ]
+                    key = recipe.key(tuple(t for _, t in group), source_domains=domains)
                 cache_keys[index] = key
                 with rhd.timed("load glyph evidence"):
                     values = cache.load(key)
@@ -539,8 +543,20 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
             report_completed(index)
     if cache is not None:
         log(f"  glyph evidence cache: {len(groups) - len(pending)}/{len(groups)} material groups reused")
+    # 2026-12-01: Cached evidence is matched to faces from the original UVs.
+    # Only groups entering the detector need their full-resolution source masks.
+    needed = {task_mask_keys[i] for _, group in pending for i, _ in group}
+    if needed:
+        masks = source_masks({key: value for key, value in mask_requests.items() if key in needed},
+                             loaded, config, sweep_cache, progress, cancel_check)
+        for _, group in pending:
+            for i, task in group:
+                task.masks = masks[task_mask_keys[i]]
+    else:
+        rhd.emit_progress(progress, "end", "prepare_surgery_masks", "No glyph detection masks required",
+                          current=0, total=0)
     if batch is not None and (pending or batch.pending):
-        _mixed_detection(batch, pending, context, output_directory, workers, record, report_completed, log)
+        _mixed_detection(batch, pending, context, output_directory, workers, evidence.update, finish, log)
     elif workers > 1 and pending:
         with tempfile.TemporaryDirectory(prefix="bx-textures-") as workspace, texture_executor(ProcessPoolExecutor,
             temporary_directory=workspace,
@@ -550,7 +566,7 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
             futures = [(index, pool.submit(_detect_group_worker, tuple(t for _, t in group), output_directory))
                        for index, group in pending]
             for index, future in futures:
-                future.add_done_callback(partial(_note_detection_done, index, report_completed))
+                future.add_done_callback(partial(_note_detection_done, index, finish))
             failed = []
             for index, future in futures:
                 try:
@@ -560,16 +576,20 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
                     failed.append(index)
                     continue
                 rhd.TIMINGS.absorb(timings)
-                record(values, index)
+                evidence.update(values)
         # 2026-09-20: release worker GPU contexts before a serial retry.
         for index in failed:
             group = groups[index - 1]
-            record(_detect_group(tuple(t for _, t in group), output_directory, context, log=log), index)
+            values = _detect_group(tuple(t for _, t in group), output_directory, context, log=log)
+            finish(index, values)
+            evidence.update(values)
     else:
         for index, group in pending:
             if cancel_check is not None:
                 cancel_check()
-            record(_detect_group(tuple(t for _, t in group), output_directory, context, log=log), index)
+            values = _detect_group(tuple(t for _, t in group), output_directory, context, log=log)
+            finish(index, values)
+            evidence.update(values)
     rhd.emit_progress(
         progress, "end", "detect_surgery_glyphs",
         f"Checked glyphs for {len(completed)}/{len(groups)} material groups",
@@ -616,7 +636,8 @@ def gate_surgery_candidates(loaded, tasks, evidence, sweep_cache, config, log, *
     from mesh_segmentation_transform import mesh_adoption
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
 
-    proposals = mesh_adoption.propose(sweep_cache, forced or (), config.adoptable_prop_meshes, mirrored_children)
+    proposals = mesh_adoption.propose(sweep_cache, forced or (), config.adoptable_prop_meshes, mirrored_children,
+                                      mesh_part_owners=config.mesh_part_owners, mesh_owner_slots=config.mesh_owner_slots)
     # 2026-11-18: A currently rejected host can affect a later adoption choice.
     # Only blank meshes outside all proposed geometry relationships are inert.
     dependent = {key for key, sweep in sweep_cache.items() if sweep.candidates}

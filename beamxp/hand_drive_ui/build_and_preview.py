@@ -774,11 +774,16 @@ class BuildAndPreviewMixin:
         from threading import Event
         self._mesh_scene_cancel = Event()
         from beamxp.preview_process import service
+
+        def report_stage(message):
+            if isinstance(message, str):
+                self.worker_queue.put(('mesh_scene_stage', (seq, (id(context), snapshot), message)))
+
         future = service(self).submit(context, {
             'kind': 'scene', 'conversion': conversion_copy, 'config': config,
             'extra_meshes': extra_meshes, 'trigger_actions': trigger_actions, 'inactive': inactive,
             'pose_visible': pose_visible,
-        }, self._mesh_scene_cancel, **wait_options, on_preview=lambda scene: self.worker_queue.put(
+        }, self._mesh_scene_cancel, **wait_options, on_progress=report_stage, on_preview=lambda scene: self.worker_queue.put(
             ('mesh_scene_partial', (seq, snapshot, scene))))
         future.add_done_callback(
             lambda completed, current_seq=seq, current_snapshot=snapshot: self.worker_queue.put(
@@ -819,6 +824,10 @@ class BuildAndPreviewMixin:
             options = {'provisional': provisional} if provisional is not None else {}
             if source_only:
                 options['source_only'] = True
+            else:
+                # 2026-12-01: attach_jobs supplies the build's shared columns.
+                # Computing this trim's unused wheel radius can reopen the entire source DAE.
+                options['include_steering_columns'] = False
             payload = core.full_vehicle_preview_payload(
                 context,
                 conversion,
@@ -890,6 +899,8 @@ class BuildAndPreviewMixin:
         from .managed_occupants import without_seat_entry_boxes
 
         payload = without_seat_entry_boxes(payload)
+        if progress:
+            progress('Preparing preview geometry')
         scene = build_preview_scene(
             context, payload, sources_from_payload(payload, corrections), core.display_texture_flip_scope(context),
             assembler=assembler, cache_dir=cache_dir,

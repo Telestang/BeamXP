@@ -102,6 +102,24 @@ def test_ambiguous_overlapping_facades_do_not_guess():
     assert 'control' not in mesh_adoption.propose(sweeps)
 
 
+@pytest.mark.parametrize('host_parts, other_parts, child_slot, other_slot, expected', [
+    (('trim_a', 'trim_b'), ('trim_c',), 'dash', 'dash', 'host'),
+    (('trim_a',), ('trim_b',), 'dash', 'dash', None),
+    (('trim_a', 'trim_b'), ('trim_b', 'trim_c'), 'dash', 'dash', None),
+    (('trim_a', 'trim_b'), (), 'dash', 'dash', None),
+    (('trim_a', 'trim_b'), ('trim_c',), 'dash', 'mounting_bracket', None),
+    (('trim_a', 'trim_b'), ('trim_c',), '', 'dash', None),
+    (('trim_a', 'trim_b'), ('trim_c',), 'dash', '', None),
+])
+def test_overlapping_trims_only_exclude_known_alternates(host_parts, other_parts, child_slot, other_slot, expected):
+    sweeps = assembly()
+    sweeps['other'] = plane('other', (.51, 0., 1.), host=True)
+    owners = (('control', ('trim_a', 'trim_b')), ('host', host_parts), ('other', other_parts))
+    slots = (('control', child_slot), ('host', child_slot), ('other', other_slot))
+    proposed = mesh_adoption.propose(sweeps, mesh_part_owners=owners, mesh_owner_slots=slots)
+    assert (proposed['control'][0] if 'control' in proposed else None) == expected
+
+
 def test_refused_adoption_keeps_original_candidate_qualification(monkeypatch):
     sweeps = assembly()
     original = plane('control', (.55, .02, 1.), .02, .03, host=True)

@@ -15,6 +15,50 @@ from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (
 from mesh_segmentation_transform.surface_clearance import signed_clearances
 
 
+def assert_matches_exhaustive(points, triangles):
+    # 2026-12-01: Each short point block runs the exhaustive kernel over
+    # every authored face, including squared-distance ties before the sqrt.
+    expected = np.empty(len(points))
+    expected_index = np.empty(len(points), dtype=np.int64)
+    for start in range(0, len(points), 17):
+        batch = slice(start, start + 17)
+        expected[batch] = _nearest_triangle_distances(
+            points[batch], triangles, nearest=expected_index[batch])
+    actual_index = np.empty_like(expected_index)
+    actual = _nearest_triangle_distances(points, triangles, chunk=89, nearest=actual_index)
+    np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
+    np.testing.assert_array_equal(actual_index, expected_index)
+    return actual_index
+
+
+@pytest.mark.parametrize(("scale", "offset"), [(1e-70, 0.), (1e-8, 0.), (1., 0.), (1., 1e13), (1e42, 0.)])
+def test_spatial_pruning_matches_exhaustive_distances_and_first_triangle(scale, offset):
+    rng = np.random.default_rng(20261201)
+    short = rng.normal(size=(80, 1, 3)) + .04 * rng.normal(size=(80, 3, 3))
+    long = np.array([[[-10., -10, 0], [10, -10, 0], [0, 10, 0]]])
+    almost_collinear = np.array([[[0., 0, 0], [1, 1, 1], [2, 2, 2 + 1e-14]]])
+    triangles = offset + scale * np.concatenate((long, short, almost_collinear, long[:, [0, 2, 1]], short))
+    points = offset + scale * np.concatenate(([[0, 0, -.003]], rng.normal(size=(631, 3)), short[:, 0]))
+    winners = assert_matches_exhaustive(points, triangles)
+    assert winners[0] == 0  # the authored winding determines the clearance sign
+
+
+@pytest.mark.parametrize("case", ["float32", "nonfinite", "point_faces"])
+def test_distance_fallbacks_and_duplicate_degenerate_faces(case):
+    rng = np.random.default_rng(419)
+    points = rng.normal(size=(516, 3))
+    triangles = rng.normal(size=(74, 3, 3))
+    if case == "float32":
+        points, triangles = points.astype(np.float32), triangles.astype(np.float32)
+    elif case == "nonfinite":
+        triangles[31, 0, 1] = np.nan
+        points[15, 2] = np.inf
+    else:
+        triangles = np.broadcast_to(triangles[0, 0], triangles.shape)
+    with np.errstate(invalid="ignore"):
+        assert_matches_exhaustive(points, triangles)
+
+
 def scalar_cells(points, triangles, normals, low, high, band, memo, nearest_distances):
     # 2026-11-12: Reference the original one-cell-at-a-time calculation,
     # including its per-block bounds and nearest-triangle tie ordering.

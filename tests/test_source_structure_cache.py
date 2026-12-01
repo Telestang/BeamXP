@@ -98,6 +98,32 @@ def test_visual_projection_isolated_and_does_not_decode_the_full_graph(monkeypat
     assert source_visual_rows_for_config(core, context, "config")[1] == expected
 
 
+def test_cold_visual_projection_preserves_graph_errors_and_reuses_shared_parts(monkeypatch):
+    from beamxp import source_structure_cache
+
+    context, selected = context_for({
+        "frame": {"slotType": "main", "nodes": [["id", "posX", "posY", "posZ"],
+                                               ["missing", 1, 0, 0], ["okay", 1, 0, 0]],
+                  "rails2": {"bad": 1, "good": {"links:": ["okay"]}},
+                  "beams": [["id1:", "id2:"], ["okay", "missing"]],
+                  "props": [["func", "mesh"], ["steering", "wheel"]]},
+        "dash": {"slotType": "dash", "rails": [1], "flexbodies": [["mesh"], ["panel"]]},
+    })
+    positions = {"okay": (1., 0., 0.)}
+    monkeypatch.setattr(core, "selected_parts_for_config", lambda *_: selected)
+    monkeypatch.setattr(core, "selected_node_positions_for_config", lambda *_: positions)
+    _, rows, _, _, errors = jbeam_structures._read_graph(core, context, selected, positions)
+    expected = [r for r in rows if r.section in jbeam_structures.VISUAL_SECTIONS]
+    assert errors == ["frame", "frame", "dash"]
+    monkeypatch.setattr(jbeam_structures, "_read_graph", Mock(side_effect=AssertionError("physics graph")))
+    read_part = Mock(wraps=source_structure_cache._visual_part)
+    monkeypatch.setattr(source_structure_cache, "_visual_part", read_part)
+    assert source_visual_rows_for_config(core, context, "first")[1] == (expected, errors)
+    positions["missing"] = (2., 0., 0.)
+    assert source_visual_rows_for_config(core, context, "second")[1] == (expected, ["frame", "dash"])
+    assert read_part.call_count == 2
+
+
 def test_recent_config_graphs_survive_switching_and_remain_bounded(monkeypatch):
     from beamxp.source_structure_cache import source_graph_for_selection
 

@@ -10,11 +10,12 @@ import subprocess
 import tempfile
 import time
 import zipfile
-from contextlib import ExitStack, closing, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path, PurePosixPath
 from threading import BoundedSemaphore
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import ProxyHandler, build_opener
+from uuid import UUID
 
 import numpy as np
 from PIL import Image
@@ -167,73 +168,136 @@ class DisplayPage:
         return pixels
 
 
+@contextmanager
+def _display_profile():
+    profile = tempfile.TemporaryDirectory(prefix='beamxp-display-')
+    try:
+        yield Path(profile.name)
+    finally:
+        # 2026-12-01: Edge utility processes can release their profile databases
+        # after Browser.close and the browser process itself have completed.
+        deadline = time.monotonic() + 15
+        delay = .05
+        while True:
+            try:
+                profile.cleanup()
+                break
+            except OSError as exc:
+                if getattr(exc, 'winerror', None) not in (5, 32, 33, 145) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(delay)
+                delay = min(2 * delay, .5)
+
+
+@contextmanager
+def _display_process(args):
+    if os.name != 'nt':
+        with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+            try:
+                yield proc.poll
+            finally:
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        return
+
+    import _winapi
+    import ctypes
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [('time_limits', ctypes.c_int64 * 2), ('flags', ctypes.c_uint32),
+                    ('working_set_limits', ctypes.c_size_t * 2), ('active_process_limit', ctypes.c_uint32),
+                    ('affinity', ctypes.c_size_t), ('priority_class', ctypes.c_uint32),
+                    ('scheduling_class', ctypes.c_uint32)]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [('basic', BasicLimits), ('io_counters', ctypes.c_uint64 * 6),
+                    ('memory_limits_and_peaks', ctypes.c_size_t * 4)]
+
+    # 2026-12-01: Edge may hand the profile to a child and exit before it
+    # publishes DevToolsActivePort. Assign the suspended launcher to a private
+    # job. Windows closes the job handle even if BeamXP terminates the worker.
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateJobObjectW.restype = ctypes.c_void_p
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    pointer = ctypes.c_void_p
+    with ExitStack() as handles:
+        handles.callback(_winapi.CloseHandle, job)
+        limits = ExtendedLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel.SetInformationJobObject(pointer(job), 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        create_suspended = 0x00000004
+        process, thread, _, _ = _winapi.CreateProcess(
+            args[0], subprocess.list2cmdline(args), None, None, False,
+            subprocess.CREATE_NO_WINDOW | create_suspended, None, None, subprocess.STARTUPINFO())
+        handles.callback(_winapi.CloseHandle, process)
+        handles.callback(_winapi.CloseHandle, thread)
+        if not kernel.AssignProcessToJobObject(pointer(job), pointer(process)):
+            error = ctypes.get_last_error()
+            _winapi.TerminateProcess(process, 1)
+            raise ctypes.WinError(error)
+        if kernel.ResumeThread(pointer(thread)) == -1:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        def poll():
+            if _winapi.WaitForSingleObject(process, 0) != _winapi.WAIT_TIMEOUT:
+                return _winapi.GetExitCodeProcess(process)
+            return None
+
+        yield poll
+
+
+def _display_endpoint(profile, poll, check):
+    port_file = profile / 'DevToolsActivePort'
+    deadline = time.monotonic() + 8
+    while True:
+        check()
+        try:
+            port_text, endpoint = port_file.read_text(encoding='ascii').splitlines()
+            port = int(port_text)
+            if 0 < port < 65536 and endpoint.startswith('/devtools/browser/'):
+                identifier = endpoint.removeprefix('/devtools/browser/')
+                if str(UUID(identifier)) == identifier.lower():
+                    return port, endpoint
+        except (FileNotFoundError, PermissionError, ValueError):
+            # 2026-12-01: Chromium creates, writes and releases this file in
+            # separate steps. A visible file may still be locked or incomplete.
+            pass
+        if poll() not in (0, None) or time.monotonic() >= deadline:
+            raise TimeoutError('Display browser did not start')
+        time.sleep(.05)
+
+
 def _capture(browser, assets, spec, check, stack):
     from websocket import WebSocketException, create_connection
 
-    profile = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='beamxp-display-')))
-    proc = subprocess.Popen([str(browser), '--headless=new', '--disable-gpu', '--disable-extensions',
-                             '--disable-background-networking', '--disable-component-update', '--disable-sync',
-                             '--disable-renderer-backgrounding', '--disable-background-timer-throttling',
-                             '--disable-backgrounding-occluded-windows',
-                             '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0',
-                             '--proxy-server=http://127.0.0.1:0', '--proxy-bypass-list=<-loopback>',
-                             f'--user-data-dir={profile}', 'about:blank'],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    browser_handle = None
-    try:
-        port_file = profile / 'DevToolsActivePort'
-        deadline = time.monotonic() + 8
-        while not port_file.is_file() or len(lines := port_file.read_text().splitlines()) < 2:
-            # 2026-11-30: Edge's launcher may exit successfully while its
-            # browser child is still initialising the private profile.
-            if proc.poll() not in (0, None) or time.monotonic() > deadline:
-                raise TimeoutError('Display browser did not start')
-            time.sleep(.05)
-        port = int(lines[0])
-        local = {'timeout': 2, 'suppress_origin': True, 'http_no_proxy': ['localhost', '127.0.0.1']}
-        with closing(create_connection(f'ws://127.0.0.1:{port}{lines[1]}', **local)) as browser_socket:
-            try:
-                if os.name == 'nt':
-                    import _winapi
-
-                    # 2026-11-30: Edge hands headless work to a second process.
-                    # The launcher can exit before that process releases the profile.
-                    browser_socket.send(json.dumps({'id': 2, 'method': 'SystemInfo.getProcessInfo'}))
-                    info = json.loads(browser_socket.recv())['result']['processInfo']
-                    pid = next(p['id'] for p in info if p['type'] == 'browser')
-                    process_terminate = 0x0001
-                    browser_handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE | process_terminate, False, pid)
-                check()
-                with build_opener(ProxyHandler({})).open(f'http://127.0.0.1:{port}/json/list', timeout=2) as response:
-                    tab = next(t for t in json.load(response) if t['type'] == 'page' and t['url'] == 'about:blank')
-                with closing(create_connection(tab['webSocketDebuggerUrl'], **local)) as ws:
-                    ws.settimeout(.25)
-                    return DisplayPage(ws, assets, check).capture(spec)
-            finally:
-                with suppress(OSError, WebSocketException):
-                    browser_socket.send(json.dumps({'id': 1, 'method': 'Browser.close'}))
-    finally:
-        if browser_handle is not None:
-            try:
-                if _winapi.WaitForSingleObject(browser_handle, 3500) == _winapi.WAIT_TIMEOUT:
-                    _winapi.TerminateProcess(browser_handle, 1)
-                    _winapi.WaitForSingleObject(browser_handle, 2000)
-            finally:
-                _winapi.CloseHandle(browser_handle)
+    profile = stack.enter_context(_display_profile())
+    args = [str(browser), '--headless=new', '--disable-gpu', '--disable-extensions',
+            '--disable-background-networking', '--disable-component-update', '--disable-sync',
+            '--disable-renderer-backgrounding', '--disable-background-timer-throttling',
+            '--disable-backgrounding-occluded-windows', '--no-first-run', '--no-default-browser-check',
+            '--remote-debugging-port=0', '--proxy-server=http://127.0.0.1:0', '--proxy-bypass-list=<-loopback>',
+            f'--user-data-dir={profile}', 'about:blank']
+    poll = stack.enter_context(_display_process(args))
+    port, endpoint = _display_endpoint(profile, poll, check)
+    local = {'timeout': 2, 'suppress_origin': True, 'http_no_proxy': ['localhost', '127.0.0.1']}
+    with closing(create_connection(f'ws://127.0.0.1:{port}{endpoint}', **local)) as browser_socket:
         try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-        for _ in range(40):
-            try:
-                shutil.rmtree(profile)
-                break
-            except FileNotFoundError:
-                break
-            except OSError:
-                time.sleep(.05)
+            check()
+            with build_opener(ProxyHandler({})).open(f'http://127.0.0.1:{port}/json/list', timeout=2) as response:
+                tab = next(t for t in json.load(response) if t['type'] == 'page' and t['url'] == 'about:blank')
+            with closing(create_connection(tab['webSocketDebuggerUrl'], **local)) as ws:
+                ws.settimeout(.25)
+                return DisplayPage(ws, assets, check).capture(spec)
+        finally:
+            with suppress(OSError, WebSocketException):
+                browser_socket.settimeout(1)
+                browser_socket.send(json.dumps({'id': 1, 'method': 'Browser.close'}))
+                browser_socket.recv()
 
 
 def display_pixels(spec, archive, cache, check):
@@ -257,7 +321,8 @@ def display_pixels(spec, archive, cache, check):
             check()
         try:
             check()
-            pixels = _capture(browser, assets, spec, check, stack)
+            with ExitStack() as capture:
+                pixels = _capture(browser, assets, spec, check, capture)
         finally:
             _BROWSERS.release()
         store.store(key, {'assets': assets.used, 'pixels': cache.store_pixels(pixels)})

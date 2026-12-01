@@ -36,21 +36,35 @@ def needs_rewrite(data):
 
 
 def source_geometry(core, context, mesh):
-    from beamxp.mesh_preview import geometry_from_root
+    from beamxp.mesh_preview import geometry_from_root, load_dae_geometry
 
     obj = context.objects.get(mesh)
     # 2026-11-29: JBeam-only props have a preview position but no DAE surface.
     if obj is None or not obj.dae_path:
         return None
-    key = (str(obj.dae_source_zip or context.source_zip), obj.dae_path)
+    archive = obj.dae_source_zip or context.source_zip
+    key = (str(archive), obj.dae_path)
     cache = getattr(context, '_trigger_follow_geometry', None)
     if cache is None:
         cache = context._trigger_follow_geometry = {}
-    if key not in cache:
+    geometry = cache.pop(key, None)
+    if geometry is None:
+        project = getattr(context, 'project_dir', None)
+        if project is not None:
+            directory = Path(project) / 'blender_preview' / 'dae_cache'
+            try:
+                dae = core.extract_preview_dae(archive, obj.dae_path, directory)
+                geometry = load_dae_geometry(dae, directory / 'mesh_cache', retain=False)
+            except OSError:
+                pass
+        if geometry is None:
+            geometry = geometry_from_root(core.parse_dae(archive, obj.dae_path).getroot())
+        # 2026-12-01: A missing host can inspect the whole fitted trim. Keep the
+        # four most recent shapes without pinning every candidate in the renderer.
         if len(cache) >= 4:
-            cache.clear()
-        cache[key] = geometry_from_root(core.parse_dae(obj.dae_source_zip or context.source_zip, obj.dae_path).getroot())
-    return cache[key]
+            cache.pop(next(iter(cache)))
+    cache[key] = geometry
+    return geometry
 
 
 def triangles_for(geometry, mesh, *, prop=False):
@@ -89,7 +103,7 @@ def bindings(core, context, body, positions, wanted=(), inherited=(), variables=
                 rotation, _ = core.prop_rest_rotation_override(row, positions)
                 matrix = core.prop_row_world_matrix(row, positions, context.mesh_pivots.get(mesh), inherited, rotation, variables)
             else:
-                matrix = core.flexbody_row_source_matrix(row, inherited, variables)
+                matrix = core.flexbody_row_source_matrix(row, inherited, variables, source_object=context.objects[mesh])
             if matrix is not None:
                 found.append((mesh, kind, np.asarray(matrix), row))
     return found

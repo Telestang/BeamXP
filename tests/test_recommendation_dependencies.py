@@ -4,6 +4,7 @@ from collections import Counter
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
+from weakref import WeakValueDictionary
 
 import numpy as np
 import pytest
@@ -381,3 +382,23 @@ def test_shared_carrier_does_not_seed_every_other_flexbody_binding_group():
     assert not any(component.blockers for component in components)
     assert set().union(*(component.carriers for component in components)) == {"carrier_mesh"}
     assert all("engine" not in component.groups for component in components)
+
+
+def test_dependency_search_releases_completed_trim_graphs():
+    configs = tuple(f"trim-{i}" for i in range(20))
+    ctx, assembly, _, _ = fixture(configs=configs)
+    live = WeakValueDictionary()
+    reads = []
+
+    def read_graph(_core, _ctx, config, _positions):
+        point = node("actuator", (.4, 0, .3), ())
+        live[config] = point
+        reads.append(config)
+        assert len(live) <= 6
+        return {"a": point}, [row("actuator", "hydros", ("a",))], {}, Counter(actuator=1), []
+
+    with patch.object(core, "selected_parts_for_config", side_effect=lambda _ctx, config: config), \
+            patch.object(core, "selected_node_positions_for_config", return_value={}), \
+            patch.object(dependencies, "_read_graph", side_effect=read_graph):
+        result = dependencies._source_components(ctx, assembly, configs, 0.)
+    assert reads == sorted(configs) == [component.config for component in result]

@@ -10,9 +10,35 @@ def source_graph_for_config(core, context, config):
 
 
 def source_visual_rows_for_config(core, context, config):
+    from beamxp.source_analysis_inputs import source_analysis_inputs
+
+    inputs = source_analysis_inputs(context)
     selected = core.selected_parts_for_config(context, config)
     positions = core.selected_node_positions_for_config(context, config)
-    return positions, source_visual_rows_for_selection(core, context, selected, positions)
+    rows, errors = [], []
+    for instance in core.selected_part_instances(selected):
+        part = str(instance.get("part_id") or "")
+        found = core.part_body_for_context(context, part)
+        if not found:
+            errors.append(part)
+            continue
+        inherited = core.part_instance_options(instance)
+        variables = core.part_instance_variable_scope(selected, instance)
+        visuals, nodes, unreadable = inputs.get(
+            core, ("visual_rows", part), (found[0], *inherited), variables,
+            lambda part=part, source=found[0], inherited=inherited, variables=variables:
+                _visual_part(core, part, source, inherited, variables))
+        rows.extend(visuals)
+        errors.extend([part] * (unreadable + sum(name not in positions for name in nodes)))
+    return positions, (rows, errors)
+
+
+def _visual_part(core, part, source, inherited, variables):
+    from beamxp.jbeam_structures import _read_part_rows
+
+    _, rows, errors = _read_part_rows(core, part, source, inherited, variables, visual_only=True)
+    return ([row for row in rows if row.section != "nodes"],
+            tuple(row.effective.get("id") for row in rows if row.section == "nodes"), errors)
 
 
 def source_visual_rows_for_selection(core, context, selected, positions):

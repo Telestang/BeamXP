@@ -15,6 +15,11 @@ two boxes that merely share a name are "headlights #1" and "headlights #2".
 
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
+
+from beamxp.core.work_cache import WorkCache
+from beamxp.optional_preview_cache import record_key
+from beamxp.recommendation_progress import cancel_check
 from beamxp.source_analysis_inputs import source_analysis_inputs
 
 from .config_persistence import configuration_locked
@@ -61,13 +66,35 @@ class TriggersWorkflowMixin:
         """2026-09-09: Collect the same authored boxes on the UI or load worker."""
         # 2026-09-09: Resolve each trim before merging equal boxes. Shared part
         # ids and node names can have different positions after slot transforms.
+        from .recommendation_cache import recommendation_source_key
+
+        check = cancel_check(context)
+        check()
+        cache = None
+        if configs and not getattr(context, "_recommendation_fitment_source", False):
+            source = recommendation_source_key(context)
+            if source is not None and all(name in context.variants for name in configs):
+                # 2026-12-01: Authored trigger rows depend on the fitted trim
+                # tree and node frames. Current transform choices affect only
+                # the owner prediction computed separately by the table.
+                cache = WorkCache(context.project_dir / "prepared" / "trigger_boxes", max_bytes=4 * 1024**2)
+                key = record_key(1, source, [(name, context.variants[name].pc_path) for name in configs])
+                cached = cache.load(key)
+                if isinstance(cached, list):
+                    check()
+                    return cached
         source_analysis_inputs(context)
         by_key: dict[tuple, dict[str, object]] = {}
+        complete = True
         for config_name in configs:
+            check()
             try:
                 selected = core.selected_parts_for_config(context, config_name)
                 positions = core.selected_node_positions_for_config(context, config_name)
+            except CancelledError:
+                raise
             except Exception:
+                complete = False
                 continue
 
             # 2026-10-19: per selected instance, so each seat's occupant
@@ -124,6 +151,9 @@ class TriggersWorkflowMixin:
                 "twinned": bool(entry["twinned"]),
                 "ref": str(entry["ref"]),
             })
+        check()
+        if complete and cache is not None and recommendation_source_key(context) == source:
+            cache.store(key, boxes)
         return boxes
 
     def _auto_action(self, box: dict[str, object], node_transforms) -> str:
@@ -302,6 +332,7 @@ class TriggersWorkflowMixin:
         cached_boxes = boxes[1] if boxes is not None and boxes[0] == key[:2] else None
         future = self.part_resolver.submit(
             self._prepare_trigger_data, self.context, key[1], dict(key[2]), cached_boxes)
+        self._trigger_data_future = (key[:2], future)
         future.add_done_callback(lambda completed: self.worker_queue.put(
             ("trigger_data_done", (seq, key, completed))))
         return False
@@ -335,6 +366,7 @@ class TriggersWorkflowMixin:
 
     def _handle_trigger_data_done(self, payload):
         seq, key, completed = payload
+        self._trigger_data_future = None
         self.trigger_data_running = False
         if seq != self.trigger_data_seq or key != self._trigger_data_key():
             self._ensure_trigger_data()

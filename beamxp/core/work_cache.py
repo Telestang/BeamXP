@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -63,10 +64,10 @@ class WorkCache:
                 result = decode(json.loads(data["manifest"].tobytes()))
             path.touch()
             return result
-        except (OSError, ValueError, KeyError, TypeError, EOFError, RecursionError, zipfile.BadZipFile):
+        except (OSError, ValueError, KeyError, TypeError, EOFError, RecursionError, zipfile.BadZipFile, zlib.error):
             return None
 
-    def store(self, key, value):
+    def store(self, key, value, *, compressed=False):
         arrays = {}
         references, objects, active = {}, [], set()
 
@@ -119,7 +120,8 @@ class WorkCache:
             self.directory.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=self.directory, suffix=".pending", delete=False) as stream:
                 temporary = Path(stream.name)
-                np.savez(stream, **arrays)
+                write = np.savez_compressed if compressed else np.savez
+                write(stream, **arrays)
             os.replace(temporary, self.path(key))
             self.prune(key)
             return True

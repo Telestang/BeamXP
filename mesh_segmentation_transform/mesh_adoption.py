@@ -7,11 +7,13 @@ import numpy as np
 from mesh_segmentation_transform import beamxp_transform_sym_mesh_POC as geometry
 
 
-def propose(sweeps, forced=(), prop_keys=(), mirrored_children=()):
+def propose(sweeps, forced=(), prop_keys=(), mirrored_children=(), *, mesh_part_owners=(), mesh_owner_slots=()):
     """2026-11-18: Reuse island support tests, claiming only complete meshes."""
     if len(sweeps) < 2:
         return {}
     forced, prop_keys = set(forced), set(prop_keys)
+    owners = {key: frozenset(parts) for key, parts in mesh_part_owners}
+    slots = dict(mesh_owner_slots)
     children = {}
     hosts = []
     for key, sweep in sweeps.items():
@@ -71,6 +73,15 @@ def propose(sweeps, forced=(), prop_keys=(), mirrored_children=()):
             matches.append((float(np.prod(upper - lower)), host_key, candidate, transform))
         if not matches:
             continue
+        child_owners = owners.get(key)
+        child_slot = slots.get(key)
+        if len(matches) > 1 and child_slot and child_owners and any(
+                child_owners <= owners.get(match[1], frozenset()) for match in matches):
+            # 2026-12-01: A qualified host declared alongside the control
+            # in every owning part takes precedence over other fits of that
+            # slot. Separately mounted brackets and unknown fits still compete.
+            matches = [match for match in matches if slots.get(match[1]) != child_slot
+                       or not (host_owners := owners.get(match[1])) or not host_owners.isdisjoint(child_owners)]
         matches.sort(key=lambda m: (m[0], m[1], m[2].candidate_id))
         best = matches[0]
         # 2026-11-18: Comparable overlapping hosts must agree on the movement.

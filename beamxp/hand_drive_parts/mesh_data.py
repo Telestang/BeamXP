@@ -401,7 +401,7 @@ def vertex_cloud_for_resolved_placement(
         for matrix in resolved.matrices
     ]
     points = np.concatenate(chunks)
-    if object_id not in context.jbeam_positioned_flexbodies:
+    if not flexbody_row_needs_node_translation(context, object_id):
         pivot = context.mesh_pivots.get(object_id)
         if pivot is not None and max(abs(value) for value in pivot) > 1e-9:
             points = points - np.asarray(pivot, dtype=float)
@@ -433,7 +433,7 @@ def surface_triangles_for_resolved_placement(
         (homogeneous @ np.asarray(matrix, dtype=float).T)[:, :3].reshape((-1, 3, 3))
         for matrix in resolved.matrices
     ])
-    if object_id not in context.jbeam_positioned_flexbodies:
+    if not flexbody_row_needs_node_translation(context, object_id):
         pivot = context.mesh_pivots.get(object_id)
         if pivot is not None and max(abs(value) for value in pivot) > 1e-9:
             triangles = triangles - np.asarray(pivot, dtype=float)

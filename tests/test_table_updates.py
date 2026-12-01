@@ -437,11 +437,12 @@ def test_recommendations_batch_labels_and_apply_latest_pending_checkbox_choices(
     app._recommendation_click(SimpleNamespace(x=0, y=1))
     app._apply_recommendations = Mock(return_value="Applied")
     for name in ("_invalidate_trigger_cache", "_refresh_parts", "_refresh_delta_label",
-                 "_refresh_variants", "_update_detail"):
+                 "_refresh_variants", "_schedule_variant_detection", "_update_detail"):
         setattr(app, name, Mock())
     app._tree_sort, app._tree_heading_text = {}, {}
     app.status_var = Mock()
     app._apply_selected_recommendations()
+    app._schedule_variant_detection.assert_called_once_with()
     chosen = app._apply_recommendations.call_args.args[0]
     assert len(chosen) == 69 and all(row["object_id"] != "1" for row in chosen)
     app.drain()

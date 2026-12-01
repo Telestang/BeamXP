@@ -104,6 +104,7 @@ class BakedMeshSpec:
     bake_transform_into_dae: bool
     is_prop: bool = False
     translation_offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    flexbody_geometry_frame: list[list[float]] | None = None
 
 
 @dataclass

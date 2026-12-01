@@ -10,7 +10,7 @@ import pytest
 from beamxp import hand_drive_core as core
 from beamxp.hand_drive_ui.recommendation_triggers import (
     _instance_views,
-    _surface_host,
+    _surface_hosts,
     add_trigger_recommendations,
 )
 
@@ -253,8 +253,38 @@ def test_surface_cache_separates_scope_and_point_and_reuses_filled_query():
         ctx.preview_by_id[mesh] = {"bounds": ((x-.02, -.02, 0), (x+.02, .02, 0))}
         surfaces[mesh] = {"triangles": [[[x-.02, -.02, 0], [x+.02, -.02, 0], [x, .02, 0]]]}
     with patch("beamxp.hand_drive_ui.recommendation_triggers.geometry_for_ids", return_value=surfaces) as load:
-        assert _surface_host(ctx, {"one", "two"}, (0, 0, 0)) == "one"
-        assert _surface_host(ctx, {"one", "two"}, (0, 0, 0)) == "one"
+        requests = {0: ({"one", "two"}, (0, 0, 0)), 1: ({"one", "two"}, (.1, 0, 0))}
+        assert _surface_hosts(ctx, requests) == {0: "one", 1: "two"}
+        assert load.call_args.args[1] == {"one", "two"}
+        assert _surface_hosts(ctx, requests) == {0: "one", 1: "two"}
         assert load.call_count == 1
-        assert _surface_host(ctx, {"two"}, (0, 0, 0)) is None
-        assert _surface_host(ctx, {"one", "two"}, (.1, 0, 0)) == "two"
+        assert _surface_hosts(ctx, {0: ({"two"}, (0, 0, 0))}) == {0: None}
+
+
+@pytest.mark.parametrize(("extra_gap", "host"), [(.005999, "button"), (.006001, "fascia")])
+def test_batched_eligible_queries_preserve_six_mm_small_surface_preference(extra_gap, host):
+    ctx = context(part())
+    surfaces = {}
+    for mesh, radius, z in (("fascia", .1, 0), ("button", .02, -extra_gap), ("far", .01, -.021)):
+        ctx.preview_by_id[mesh] = {"bounds": ((-radius, -radius, z), (radius, radius, z))}
+        surfaces[mesh] = {"triangles": [[[-radius, -radius, z], [radius, -radius, z], [0, radius, z]]]}
+    with patch("beamxp.hand_drive_ui.recommendation_triggers.geometry_for_ids", return_value=surfaces) as load:
+        requests = {0: (set(surfaces), (0, 0, .02)), 1: ({"fascia"}, (0, 0, .02))}
+        assert _surface_hosts(ctx, requests) == {0: host, 1: "fascia"}
+        load.assert_called_once_with(ctx, {"button", "fascia"})
+
+
+def test_surface_host_retries_after_partial_shape_read():
+    from beamxp.hand_drive_ui.recommendation_archives import report_shape_failures
+
+    ctx = context(part())
+    ctx.preview_by_id["button"] = {"bounds": ((-.02, -.02, 0), (.02, .02, 0))}
+    request = {0: ({"button"}, (0, 0, 0))}
+    def busy(_ctx, _meshes):
+        report_shape_failures({("source.zip", "part.dts")})
+        return {}
+    with patch("beamxp.hand_drive_ui.recommendation_triggers.geometry_for_ids", busy):
+        assert _surface_hosts(ctx, request) == {0: None}
+    surface = [[[-.02, -.02, 0], [.02, -.02, 0], [0, .02, 0]]]
+    with patch("beamxp.hand_drive_ui.recommendation_triggers.geometry_for_ids", return_value={"button": {"triangles": surface}}):
+        assert _surface_hosts(ctx, request) == {0: "button"}

@@ -7,6 +7,13 @@ from pathlib import Path
 from beamxp.core.sjson import decode
 
 
+def fitted_skin_suffixes(skins):
+    # 2026-12-01: licenseplatesSkins.lua/process calls setSkin in fitted part
+    # order. The last assignment to a slot supplies its effective skin name.
+    suffixes = {skin["slot"] or "skin": skin["name"] for skin in skins}
+    return [f".{slot}.{name}" for slot, name in suffixes.items() if name]
+
+
 def appearance_inputs(context, config_name, selected, source_selected, pc, conversion=None):
     from beamxp import hand_drive_core as core
 
@@ -160,9 +167,7 @@ def resolve_appearance(inputs, archives, check=lambda: None):
 
     def view(skins, glow_maps, custom_values, displays):
         colors = list(defaults_rgb)
-        suffixes = {}
         for skin in skins:
-            suffixes[skin["slot"] or "skin"] = skin["name"]
             if skin["paints"][0] is not None:
                 for i, name in enumerate(skin["paints"]):
                     colors[i] = colour(name) or colors[i]
@@ -171,7 +176,7 @@ def resolve_appearance(inputs, archives, check=lambda: None):
             for i, value in enumerate(explicit[:3]):
                 colors[i] = colour(value) or colors[i]
         result = {"paints": [p["color"] for p in colors], "paint_surface": [p["surface"] for p in colors],
-                  "skins": [f".{slot}.{name}" for slot, name in suffixes.items() if name]}
+                  "skins": fitted_skin_suffixes(skins)}
         if glow_maps is not None:
             result["glow_maps"] = glow_maps
             from beamxp.preview_vehicle_state import (

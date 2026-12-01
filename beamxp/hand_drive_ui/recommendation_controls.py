@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from .recommendation_archives import mesh_archive_stamps, track_shape_reads
 from .recommendation_common import (
     mesh_center,
     recommendation_matches,
@@ -228,7 +229,7 @@ def trigger_hosts(context, available, boxes):
     """Find a nearby filled surface, with a small control preferred over its fascia."""
     # 2026-09-10: Attribution depends on geometry and box placement, not on
     # the current conversion settings; reopening the modal reuses it.
-    key = (id(context.preview_by_id), tuple(sorted(available)), tuple(
+    key = (id(context.preview_by_id), mesh_archive_stamps(context), tuple(sorted(available)), tuple(
         tuple(box.get("centre") or box.get("at") or ()) for box in boxes))
     cached = getattr(context, "_recommendation_trigger_hosts", None)
     if cached is not None and cached[0] == key:
@@ -256,7 +257,8 @@ def trigger_hosts(context, available, boxes):
     ids = {mesh for near in candidates.values() for mesh, _ in near}
     if not ids:
         return {}
-    surfaces = geometry_for_ids(context, ids)
+    with track_shape_reads() as failures:
+        surfaces = geometry_for_ids(context, ids)
     result = {}
     for index, near in candidates.items():
         box = boxes[index]
@@ -284,5 +286,6 @@ def trigger_hosts(context, available, boxes):
         shortlist = sorted((extent, distance, mesh) for distance, extent, mesh in ranked
                            if distance <= closest + .006)
         result[index] = shortlist[0][2]
-    context._recommendation_trigger_hosts = (key, result)
+    if not failures:
+        context._recommendation_trigger_hosts = (key, result)
     return result

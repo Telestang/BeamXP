@@ -7,7 +7,9 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from beamxp import transform_helpers
+from beamxp.recommendation_progress import cancel_check
 
+from .recommendation_archives import mesh_archive_stamps, track_shape_reads
 from .recommendation_common import (
     CABIN_REAR_REACH,
     recommendation_matches,
@@ -140,7 +142,9 @@ def _source_index(context, config_names, boxes):
         # 2026-11-05: events.lua/processTriggers applies inherited node transforms
         # to global anchors. Joining raw part rows or a vehicle-wide node map
         # confuses identical ids mounted in different slots/configurations.
+        check = cancel_check(context)
         for config in config_names:
+            check()
             try:
                 selected = core.selected_parts_for_config(context, config)
                 positions = core.selected_node_positions_for_config(context, config)
@@ -241,56 +245,64 @@ def _consensus(meshes, rows, swapped):
     return next(iter(poses)) if len(poses) == 1 else None
 
 
-def _surface_host(context, meshes, point):
-    """Use filled, correctly placed surfaces; a frame alone never owns a box."""
+def _surface_hosts(context, requests):
+    """2026-12-01: Group the actual host candidates by shape before decoding any triangles."""
     from .recommendation_placement import _SurfaceQuery
 
-    near = []
+    if not requests:
+        return {}
+    check = cancel_check(context)
     preview = getattr(context, "preview_by_id", {})
     variants = getattr(context, "variant_dependent_meshes", set())
-    token = id(preview), frozenset(variants)
+    token = id(preview), frozenset(variants), mesh_archive_stamps(context)
     saved = getattr(context, "_recommendation_trigger_surfaces", None)
     if saved is None or saved[0] != token:
         saved = token, {}, {}
         context._recommendation_trigger_surfaces = saved
     answers, queries = saved[1:]
-    key = frozenset(meshes), tuple(float(value) for value in point)
-    if key in answers:
-        return answers[key]
-    for mesh in meshes:
-        bounds = preview.get(mesh, {}).get("bounds")
-        if bounds is None or mesh in variants:
-            continue
-        low, high = np.asarray(bounds, dtype=float)
-        if np.linalg.norm(np.maximum(np.maximum(low - point, point - high), 0)) <= .04:
-            near.append((mesh, float(np.linalg.norm(high - low))))
-    if not near:
-        answers[key] = None
-        return None
-    surfaces = geometry_for_ids(context, [mesh for mesh, _extent in near])
-    ranked = []
-    for mesh, extent in near:
-        surface = surfaces.get(mesh, {}).get("triangles", ())
-        triangles = np.asarray(surface)
-        if not triangles.size:
-            continue
-        points = triangles.reshape(-1, 3)
-        # 2026-11-05: Preserve the averaged-instance rejection in trigger_hosts;
-        # a representative mesh between two placements is not a real host.
-        if not np.allclose([points.min(axis=0), points.max(axis=0)], preview[mesh]["bounds"], atol=.001, rtol=0):
-            continue
-        query_key = mesh, id(surface)
-        if query_key not in queries:
-            queries[query_key] = _SurfaceQuery(triangles)
-        distance = queries[query_key].distance(point)
-        if distance <= .04:
-            ranked.append((distance, extent, mesh))
-    if not ranked:
-        answers[key] = None
-        return None
-    closest = min(item[0] for item in ranked)
-    answers[key] = min((extent, distance, mesh) for distance, extent, mesh in ranked if distance <= closest + .006)[2]
-    return answers[key]
+    keys = {index: (frozenset(meshes), tuple(point)) for index, (meshes, point) in requests.items()}
+    pending, scopes = {}, {}
+    for key in set(keys.values()) - answers.keys():
+        check()
+        meshes, point = key
+        if meshes not in scopes:
+            names = [mesh for mesh in meshes if mesh not in variants and preview.get(mesh, {}).get("bounds") is not None]
+            bounds = np.asarray([preview[mesh]["bounds"] for mesh in names], dtype=float).reshape(-1, 2, 3)
+            scopes[meshes] = names, bounds, np.linalg.norm(bounds[:, 1] - bounds[:, 0], axis=1)
+        names, bounds, extents = scopes[meshes]
+        gap = np.maximum(np.maximum(bounds[:, 0] - point, point - bounds[:, 1]), 0)
+        pending[key] = [(names[i], extents[i]) for i in np.flatnonzero(np.linalg.norm(gap, axis=1) <= .04)]
+    needed = {mesh for near in pending.values() for mesh, _extent in near}
+    with track_shape_reads() as failures:
+        surfaces = geometry_for_ids(context, needed) if needed else {}
+    resolved = {}
+    for key, near in pending.items():
+        check()
+        ranked = []
+        for mesh, extent in near:
+            surface = surfaces.get(mesh, {}).get("triangles")
+            if surface is None or not len(surface):
+                continue
+            query_key = mesh, id(surface)
+            if query_key not in queries:
+                points = np.asarray(surface).reshape(-1, 3)
+                # 2026-11-05: Reject the average of several fitted placements.
+                matches = np.allclose([points.min(axis=0), points.max(axis=0)], preview[mesh]["bounds"], atol=.001, rtol=0)
+                queries[query_key] = _SurfaceQuery(surface) if matches else None
+            query = queries[query_key]
+            if query is not None:
+                distance = query.distance(key[1])
+                if distance <= .04:
+                    ranked.append((distance, extent, mesh))
+        if ranked:
+            closest = min(distance for distance, _extent, _mesh in ranked)
+            resolved[key] = min((extent, distance, mesh) for distance, extent, mesh in ranked if distance <= closest + .006)[2]
+        else:
+            resolved[key] = None
+    results = {index: answers[key] if key in answers else resolved[key] for index, key in keys.items()}
+    if not failures:
+        answers.update(resolved)
+    return results
 
 
 def _near_assembly(context, meshes, point):
@@ -311,7 +323,8 @@ def add_trigger_recommendations(context, available, config_names, recommendation
     has_preview = context is not None and hasattr(context, "preview_by_id") and hasattr(context, "variant_dependent_meshes")
     fitted_scopes = [source.fitted_meshes for records in sources.values() for source in records if source.fitted_meshes is not None]
     fallback_available = available & frozenset().union(*fitted_scopes) if fitted_scopes else available
-    decisions = []
+    boxes = []
+    first_queries, fitted_queries = {}, {}
     for index, box in enumerate(trigger_boxes):
         key = _position_key(box)
         if key is None:
@@ -337,26 +350,37 @@ def add_trigger_recommendations(context, available, config_names, recommendation
             continue
         owner_meshes = frozenset(mesh for record in records for mesh in record.meshes) & eligible
         frame_meshes = frozenset(mesh for record in records for mesh in record.frame_meshes) & eligible
+        boxes.append((index, box, key, point, inside, eligible, actions, records, highlights, owner_meshes))
+        if has_preview:
+            if highlights:
+                if len(highlights) > 1 and _consensus(highlights, rows, swapped) is not None:
+                    first_queries[index] = highlights, point
+            else:
+                if frame_meshes:
+                    first_queries[index] = frame_meshes, point
+                fitted_queries[index] = eligible if scopes else owner_meshes, point
+
+    surface_hosts = _surface_hosts(context, first_queries)
+    # 2026-12-01: A child may own the visible surface when the frame misses.
+    # Resolve broader fitments only for those remaining boxes, together.
+    surface_hosts.update(_surface_hosts(context, {index: query for index, query in fitted_queries.items()
+                                                 if not surface_hosts.get(index)}))
+    decisions = []
+    for index, box, key, point, inside, eligible, actions, records, highlights, owner_meshes in boxes:
         host, pose, reason, confidence, review = None, None, "", "med", False
         if highlights:
             pose = _consensus(highlights, rows, swapped)
             if pose is None:
                 reason, review = "highlighted controls have different transforms; choose this box's host", True
             else:
-                host = next(iter(highlights)) if len(highlights) == 1 else (
-                    _surface_host(context, highlights, point) if has_preview else None)
+                host = next(iter(highlights)) if len(highlights) == 1 else surface_hosts.get(index)
                 if host:
                     reason, confidence = f"JBeam highlights {host}; follows its final transform", "high"
                 else:
                     pose, review = None, True
                     reason = "multiple highlighted controls; attachment is ambiguous"
         if pose is None and not review and has_preview:
-            host = _surface_host(context, frame_meshes, point)
-            if host is None:
-                # 2026-11-05: A trigger may be declared in a parent dashboard
-                # while the actual stalk belongs to its child slot. Let the
-                # smaller fitted surface win over a broad owner in that case.
-                host = _surface_host(context, eligible, point) if scopes else _surface_host(context, owner_meshes, point)
+            host = surface_hosts.get(index)
             if host:
                 pose = _pose(host, rows, swapped)
                 relation = "JBeam owner" if host in owner_meshes else "fitted configuration"

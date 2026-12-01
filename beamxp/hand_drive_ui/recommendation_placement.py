@@ -8,6 +8,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from beamxp import prop_origin_repair
+from beamxp.recommendation_progress import cancel_check
 
 from .recommendation_common import (
     SHIFTER_SLOT_TOKENS,
@@ -362,7 +363,9 @@ def refine_attachments(context, available, recommendations, assembly, center_x=0
     # than reparsing its XML separately for every candidate/host comparison.
     ids = set(candidate_hosts) | {h for hs in candidate_hosts.values() for h in hs}
     geometry.update(geometry_for_ids(context, ids))
+    check = cancel_check(context)
     for mesh, possible_hosts in candidate_hosts.items():
+        check()
         for host in possible_hosts:
             g, h = shape(mesh), shape(host)
             if g is None or h is None:

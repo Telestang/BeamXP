@@ -2,7 +2,7 @@
 
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from unittest.mock import Mock
 
 import pytest
@@ -78,6 +78,30 @@ def test_concurrent_extractors_publish_one_complete_copy(tmp_path, monkeypatch):
 def test_extraction_rejects_paths_outside_workspace(tmp_path):
     with pytest.raises(ValueError):
         extraction.extract_member(tmp_path / "source.zip", "../outside", tmp_path / "outside", tmp_path / "workspace")
+
+
+def test_material_batch_reuses_current_zip_and_releases_readers_on_cancel(tmp_path, monkeypatch):
+    source, workspace = tmp_path / "source.zip", tmp_path / "workspace"
+    write_zip(source, b"first", "second")
+    opened = []
+    read_directory = zipfile.ZipFile._RealGetContents
+
+    def record_open(archive):
+        opened.append(archive)
+        return read_directory(archive)
+
+    with pytest.raises(InterruptedError), closing(extraction.ArchiveReaders()) as readers:
+        monkeypatch.setattr(zipfile.ZipFile, "_RealGetContents", record_open)
+        for member, value in [("vehicles/car/source.dds", b"first"), ("other", b"second")]:
+            path = extraction.extract_member(source, member, workspace / member, workspace, readers=readers)
+            assert path.read_bytes() == value
+        assert len(opened) == 1
+        write_zip(source, b"replacement")
+        member = "vehicles/car/source.dds"
+        path = extraction.extract_member(source, member, workspace / member, workspace, readers=readers)
+        assert path.read_bytes() == b"replacement"
+        raise InterruptedError
+    assert all(archive.fp is None for archive in opened)
 
 
 def test_source_is_checked_after_waiting_for_another_extractor(tmp_path, monkeypatch):

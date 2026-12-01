@@ -1469,13 +1469,22 @@ def sparse_field_with_mesh_cuts(
     if mesh_regions is None:
         return sparse_field(lit, sample, kernel, count), sample
     field_sample = sample & (mesh_regions > 0)
-    labels = np.unique(mesh_regions[field_sample])
-    if not labels.size:
+    sampled = mesh_regions[field_sample]
+    if not sampled.size:
         return sparse_field(lit, sample, kernel, count), sample
+    if sampled.min() == sampled.max():
+        return sparse_field(lit & field_sample, field_sample, kernel, count), field_sample
+    # 2026-12-01: The disc only counts lit texels on this piece. Outside
+    # its bounds every input is already zero, including at an atlas edge.
+    # Compact the IDs so sparse source labels cannot size the bounds table.
+    labels = np.unique(sampled)
+    pieces = np.zeros(lit.shape, dtype=np.int32)
+    pieces[field_sample] = np.searchsorted(labels, sampled, side="right")
+    del sampled
     blank = np.zeros(lit.shape, dtype=bool)
-    for label in labels:
-        piece = field_sample & (mesh_regions == label)
-        blank |= sparse_field(lit & piece, piece, kernel, count)
+    for label, bounds in enumerate(ndimage.find_objects(pieces, max_label=labels.size), 1):
+        piece = pieces[bounds] == label
+        blank[bounds] |= sparse_field(lit[bounds] & piece, piece, kernel, count)
     return blank, field_sample
 
 

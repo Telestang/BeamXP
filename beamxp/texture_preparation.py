@@ -61,15 +61,21 @@ def _binding_snapshot(binding, layer_snapshots):
 
 def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archives=None, on_materials=None,
                              prepare_glyphs=True, appearance=None, on_progress=None, material_overrides=(), racing_preview=None,
-                             archive_identity=None):
+                             archive_identity=None, warm_correction_maps=True):
     """2026-10-26: Warm shared caches without writing conversion artifacts."""
     from dataclasses import asdict, replace
 
     from beamxp import hand_drive_core as core
+    from beamxp.core.racing_texture_sources import stock_name
     from beamxp.core.texture_cache import decoded_texture_cache
     from beamxp.preview_material_cache import SourceMaterialCache
     from beamxp.preview_materials import prepare_materials
     from beamxp.preview_plates import plate_archives
+    from beamxp.shape_materials import (
+        load_shape_geometry,
+        load_shape_materials,
+        mounted_shape,
+    )
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
     from mesh_segmentation_transform.surgery_glyphs import prepare_surgery_glyphs
 
@@ -117,7 +123,13 @@ def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archiv
                     completed_materials.callback(bank.save)
             archive = archives[source.source_zip]
             check()
-            loaded = rhd.load_dae(rhd.extract_archive_member(archive, source.dae_member))
+            needs_geometry = prepare_glyphs and bool(source.glyph_nodes)
+            if needs_geometry:
+                loaded = rhd.load_dae(rhd.extract_archive_member(
+                    archive, source.dae_member, private_shape=True, cancel_check=check))
+            else:
+                owner, member = mounted_shape(archive, source.dae_member)
+                loaded = load_shape_materials(owner, member, check, identity=archive.shape_identities.get(member))
 
             def selected(names, loaded=loaded):
                 wanted = set(names)
@@ -126,7 +138,7 @@ def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archiv
 
             parts = selected(source.nodes)
             glyph_parts = selected(source.glyph_nodes)
-            bindings = rhd.texture_bindings_for_parts(archive, loaded, parts)
+            bindings = rhd.texture_bindings_for_parts(archive, loaded, parts, cancel_check=check)
             members_by_part = {part.key: set() for part in parts}
             for member, entries in bindings.items():
                 for part, _binding in entries:
@@ -134,7 +146,10 @@ def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archiv
             part_textures.extend({"source_zip": source.source_zip, "dae_member": source.dae_member,
                                   "names": (part.key, part.node_id, part.node_name),
                                   "members": tuple(sorted(members_by_part[part.key]))} for part in parts)
-            glyph_bindings = rhd.texture_bindings_for_parts(archive, loaded, glyph_parts) if glyph_parts else {}
+            need_glyph_bindings = (prepare_glyphs or warm_correction_maps
+                                   or (racing_preview is not None and any(stock_name(m) for m in bindings)))
+            glyph_bindings = (rhd.texture_bindings_for_parts(archive, loaded, glyph_parts, cancel_check=check)
+                              if glyph_parts and need_glyph_bindings else {})
 
             known_maps = {}
             def decode(members, source=source, archive=archive, known_maps=known_maps, *, report=False):
@@ -161,13 +176,23 @@ def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archiv
 
             remaining = parts
             early = ()
-            if racing_preview is not None and source.glyph_nodes:
-                early, done = racing_preview.prepare(archive, loaded, bindings, source, warnings=warnings,
+            if racing_preview is not None and any(stock_name(member) for member in glyph_bindings):
+                racing_dae = loaded if needs_geometry else load_shape_geometry(archive, source.dae_member, check)
+                racing_bindings = bindings
+                if not needs_geometry:
+                    # 2026-12-01: The racing atlas inspects real UV triangles
+                    # and transforms. Keep the resolved bindings and attach
+                    # their original geometry only for this inspection.
+                    full_parts = {p.key: p for p in racing_dae.parts}
+                    racing_bindings = {m: [(full_parts[p.key], b) for p, b in rows]
+                                       for m, rows in bindings.items()}
+                early, done = racing_preview.prepare(archive, racing_dae, racing_bindings, source, warnings=warnings,
                                                      source_cache=material_caches.get(source.source_zip))
                 if done:
                     remaining = [part for part in parts if part.key not in done]
             materials = prepare_materials(archive, loaded, remaining, source, cache, check, errors,
                                           appearance=appearance, warnings=warnings,
+                                          source_maps=known_maps,
                                           source_cache=material_caches.get(source.source_zip),
                                           on_progress=lambda fraction: progress(.7 * fraction),
                                           material_overrides=[entry[2:] for entry in material_overrides
@@ -177,15 +202,15 @@ def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archiv
                 # their original binding precedence after the early handoff.
                 order = {frozenset((p.key, p.node_id, p.node_name)): i for i, p in enumerate(parts)}
                 materials = sorted((*early, *materials), key=lambda m: order[frozenset(m['nodes'])])
-            for material in materials:
+            for material in early:
                 for item in material['recipe']['maps'].values():
                     known_maps[item['member']] = item
             render_materials.extend(materials)
             if on_materials is not None:
                 on_materials({"render_materials": tuple(render_materials), "errors": tuple(errors), "warnings": tuple(warnings), "pending": True})
-            decode(glyph_bindings)
+            if prepare_glyphs or warm_correction_maps:
+                decode(glyph_bindings)
             if prepare_glyphs and glyph_bindings:
-                from beamxp.core.racing_texture_sources import stock_name
                 from mesh_segmentation_transform import racing_texture_export as racing
 
                 if any(stock_name(member) for member in glyph_bindings):
@@ -200,7 +225,12 @@ def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archiv
                     root / "detection", {}, logs.append, qualify_surgery=False, cancel_check=check,
                 )
                 evidence_layers += len(evidence)
-            decode(bindings, report=True)
+            # 2026-12-01: Correction candidates include unequipped skins sharing
+            # a mapTo. Keep their member names above for shared-atlas decisions.
+            # The live renderer already prepared every active stock/converted
+            # shader input. Decoding other candidates can evict those pixels.
+            members = bindings if warm_correction_maps else (m for m in bindings if m in known_maps)
+            decode(tuple(members), report=True)
             # 2026-10-26: Retain lightweight bindings, not LoadedDae/archive
             # objects or pixel arrays that would bypass the memory budget.
             for member, entries in bindings.items():
@@ -211,7 +241,9 @@ def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archiv
                                               "part": part.key, "binding": _binding_snapshot(binding, binding_layer_snapshots),
                                               "symbols": tuple(sorted(rhd.material_symbols_for_binding(loaded, binding)))})
             used_materials = {(binding.materials_member, binding.material_key)
-                              for entries in bindings.values() for _part, binding in entries}
+                              for member, entries in bindings.items()
+                              if warm_correction_maps or (source.source_zip, member) in texture_assets
+                              for _part, binding in entries}
             for record in archive.materials:
                 if (record.materials_member, record.key) in used_materials:
                     identity = (source.source_zip, record.materials_member, record.key, record.archive_index)
@@ -228,11 +260,13 @@ def prepare_preview_textures(context, sources, cancelled: Event, *, asset_archiv
 class LatestTexturePreparation:
     """2026-11-08: Latest scene wins; equivalent active texture work may finish."""
 
-    def __init__(self, completed, prepare=prepare_preview_textures, *, progressive=False, racing_preview=False):
+    def __init__(self, completed, prepare=prepare_preview_textures, *, progressive=False, racing_preview=False,
+                 correction_progress=False):
         self._completed = completed
         self._prepare = prepare
         self._progressive = progressive
         self._racing_preview = racing_preview
+        self._correction_progress = correction_progress
         self._condition = Condition()
         self._pending = None
         self._active = None
@@ -243,6 +277,11 @@ class LatestTexturePreparation:
         self._closed = False
         self._thread = Thread(target=self._run, name="beamxp-textures", daemon=True)
         self._thread.start()
+
+    @property
+    def busy(self):
+        with self._condition:
+            return self._active is not None or self._pending is not None
 
     def submit(self, key, context, sources, *, reuse_key=None, source_key=None):
         with self._condition:
@@ -310,6 +349,8 @@ class LatestTexturePreparation:
                             self._completed(current_key, materials, None)
 
                 options = {"on_materials": publish} if self._progressive else {}
+                if self._correction_progress:
+                    options["on_correction_progress"] = publish
                 if self._racing_preview and getattr(sources, 'source_material_pending', None):
                     options["on_racing_materials"] = publish
                 result = self._prepare(context, sources, cancelled, **options)

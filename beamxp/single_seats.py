@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from beamxp.core import sjson
 from beamxp.jbeam_structures import _table_rows
 from beamxp.optional_fitments import _canonical_pc
+from beamxp.recommendation_progress import cancel_check
 from beamxp.seat_swaps import occupant
 from beamxp.source_structure_cache import source_graph_for_selection
 
@@ -228,7 +229,7 @@ def recommendation_rows(core, context, configs, existing):
              if r.get("equivalent") and r.get("pair_kind") == "seat" and r.get("source_id")]
     grouped = defaultdict(list)
     for config in configs:
-        getattr(context, "_recommendation_cancel_check", lambda: None)()
+        cancel_check(context)()
         moves = moves_for_config(core, context, config)
         covered = set()
         if moves and pairs:

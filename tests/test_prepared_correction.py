@@ -23,6 +23,17 @@ from mesh_segmentation_transform import prepared_correction as preparation
 REAL_WRITE_CORRECTED_TEXTURE = rhd.write_corrected_texture
 
 
+def test_extracted_members_probe_only_the_local_workspace(tmp_path, monkeypatch):
+    assets = tmp_path / "vehicles" / "car"
+    assets.mkdir(parents=True)
+    for name in ("a.dds", "b.dds", "foreign.png"):
+        (assets / name).touch()
+    members = ("vehicles/car/b.dds", "vehicles/car/missing.dds", "vehicles/car/a.dds")
+    archive = SimpleNamespace(workspace=tmp_path, members=members)
+    monkeypatch.setattr(Path, "is_file", Mock(side_effect=AssertionError("probed archive member")))
+    assert preparation._extracted_members(archive, lambda: None) == [members[0], members[2]]
+
+
 def test_geometry_edit_identity_keeps_all_pixel_inputs_and_forced_adoption_roles(prepared_case):
     case = prepared_case
     neighbour = replace(case.part, key='neighbour')
@@ -56,11 +67,19 @@ def test_new_unchecked_mesh_that_changes_adoption_requires_full_preparation(prep
         cache[part.key] = part
 
     monkeypatch.setattr(rhd, 'sweep_part', sweep)
-    monkeypatch.setattr(mesh_adoption, 'propose', lambda sweeps, *_: {
-        'panel': ('dashboard', SimpleNamespace(candidate_id=1), np.eye(4))} if 'panel' in sweeps else {})
+    owners = (('panel', ('body',)), ('dashboard', ('body',)))
+    slots = (('panel', 'body_slot'), ('dashboard', 'body_slot'))
+
+    def proposed(sweeps, *_, mesh_part_owners, mesh_owner_slots):
+        assert mesh_part_owners == owners
+        assert mesh_owner_slots == slots
+        return {'panel': ('dashboard', SimpleNamespace(candidate_id=1), np.eye(4))} if 'panel' in sweeps else {}
+
+    monkeypatch.setattr(mesh_adoption, 'propose', proposed)
     prepared = {'result': result, 'assets': [], 'output': str(case.tmp)}
     assert adapt_geometry(prepared, case.archive, case.loaded, case.loaded.parts, [case.part],
-                          case.config, (), lambda: None, lambda _msg: None) is None
+                          replace(case.config, mesh_part_owners=owners, mesh_owner_slots=slots),
+                          (), lambda: None, lambda _msg: None) is None
 
 
 @pytest.fixture
@@ -377,12 +396,16 @@ def test_identity_retains_sources_geometry_settings_material_and_part_scopes(pre
     assert key(force_mirrored_part_keys={case.part.key}) != initial
     assert key(uv_flipped_materials={"dashboard": frozenset({"baseColorMap"})}) != initial
     assert key(config=replace(case.config, steering_columns=(("dashboard", (0, 0, 0), (0, 1, 0), .1, ()),))) != initial
+    assert key(config=replace(case.config, mesh_part_owners=((case.part.key, ("shared_dashboard",)),))) != initial
     assert key(parts=[replace(case.part, key="different")]) != initial
     assert key(texture_parts=[replace(case.part, key="different")]) != initial
     changed = copy.deepcopy(case.loaded)
     changed.tree.getroot().append(ET.Element("in-memory-edit"))
     assert key(loaded=changed) != initial
     archive = copy.deepcopy(case.archive)
+    archive.preview_skin_exclusions[('dashboard',)] = frozenset({('paint.materials.json', 'paint.skin.red')})
+    assert key(archive=archive) != initial
+    archive.preview_skin_exclusions.clear()
     archive.material_switch_targets["dashboard"] = ("on",)
     assert key(archive=archive) != initial
     with zipfile.ZipFile(case.archive.path, "a") as source:
@@ -430,14 +453,18 @@ def test_cancelled_preparation_cannot_publish_a_partial_result(prepared_case):
     assert not result.report["preparation"]["reused"]
 
 
-def test_changed_source_during_preparation_is_rejected(prepared_case):
+@pytest.mark.parametrize("change_xml", [False, True], ids=["archive", "parsed-xml"])
+def test_changed_source_during_preparation_is_rejected(prepared_case, change_xml):
     case = prepared_case
     compute = case.compute.side_effect
 
     def replace_source(*args, **kwargs):
         result = compute(*args, **kwargs)
-        with zipfile.ZipFile(case.archive.path, "a") as source:
-            source.writestr("source-replaced", "replacement")
+        if change_xml:
+            case.loaded.tree.getroot().set("source", "replacement")
+        else:
+            with zipfile.ZipFile(case.archive.path, "a") as source:
+                source.writestr("source-replaced", "replacement")
         return result
 
     case.compute.side_effect = replace_source

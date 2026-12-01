@@ -115,16 +115,24 @@ def test_new_scene_invalidates_results_and_progress_does_not_restart_uploads():
     assert previous != current
     app._handle_texture_preparation_done((previous, {"scene": object(), "errors": ()}, None))
     app.viewer.show_scene.assert_not_called()
-    app._handle_texture_preparation_done((current, {"progress_only": True, "correction_status": "Detecting glyphs"}, None))
-    app.viewer.set_texture_materials.assert_not_called()
+    progress = {"progress_only": True, "correction_job": 0, "correction_jobs": 2,
+                "correction_progress": {"phase": "detect_surgery_glyphs", "current": 2, "total": 5}}
+    app._handle_texture_preparation_done((previous, progress, None))
     app.viewer.set_correction_status.assert_not_called()
+    app._handle_texture_preparation_done((current, progress, None))
+    app.viewer.set_correction_status.assert_called_once_with("Mesh file 1/2 · Glyph detection — 2/5 material groups checked")
+    app.viewer.set_texture_materials.assert_not_called()
 
 
 def test_source_pixels_are_reused_when_a_previously_uncorrected_part_is_enabled(tmp_path, monkeypatch):
     import zipfile
+    from collections import OrderedDict
 
     from beamxp import hand_drive_core as core
+    from beamxp import preview_reuse
+    from beamxp.core import constants
 
+    monkeypatch.setattr(constants, "USER_DATA_DIR", tmp_path / "cache-home")
     path = tmp_path / "car.zip"
     with zipfile.ZipFile(path, "w"):
         pass
@@ -141,11 +149,23 @@ def test_source_pixels_are_reused_when_a_previously_uncorrected_part_is_enabled(
     monkeypatch.setattr(corrected_preview, "correction_bundle", bundle)
     monkeypatch.setattr("beamxp.corrected_preview_scene.apply_corrections", lambda *args: (corrected_scene, ()))
     corrected_preview.prepare_textured_scene(context, off, Event())
-    result = corrected_preview.prepare_textured_scene(context, corrected_scene, Event())
+    statuses = []
+    result = corrected_preview.prepare_textured_scene(context, corrected_scene, Event(), on_correction_progress=statuses.append)
+    assert [status['correction_progress']['phase'] for status in statuses] == ['prepare_bundle', 'apply_corrections']
+    assert prepare.call_args.kwargs['on_materials'] is None
     prepare.assert_called_once()
     assert prepare.call_args.kwargs["prepare_glyphs"] is False
+    assert prepare.call_args.kwargs["warm_correction_maps"] is False
     bundle.assert_called_once()
     assert result["scene"] is corrected_scene
+    # 2026-12-01: A geometry algorithm update retires the ready correction
+    # while the already-resolved source materials remain usable after restart.
+    monkeypatch.setattr(corrected_preview, "PREVIEW_VERSION", corrected_preview.PREVIEW_VERSION + 1)
+    monkeypatch.setattr(corrected_preview, "_SOURCE_RESULT", None)
+    monkeypatch.setattr(preview_reuse, "_SOURCES", OrderedDict())
+    corrected_preview.prepare_textured_scene(context, corrected_scene, Event())
+    prepare.assert_called_once()
+    assert bundle.call_count == 2
 
 
 def _waiting_worker(_job, _assets, destination, connection):

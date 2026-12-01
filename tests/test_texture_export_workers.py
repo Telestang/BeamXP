@@ -124,10 +124,15 @@ def test_parallel_domains_match_serial_masks_and_greedy_grouping(monkeypatch):
 def test_mixed_pool_interleaves_work_and_retries_after_closing(tmp_path, monkeypatch):
     parts = [SimpleNamespace(key=str(i), label=str(i)) for i in range(2)]
     pending = [(i + 1, [(0, SimpleNamespace(member=str(i)))]) for i in range(2)]
-    batch = SimpleNamespace(pending=list(enumerate(parts)), cache={}, report=Mock())
+    batch = SimpleNamespace(pending=list(enumerate(parts)), cache={}, source_digest=None, report=Mock())
     context = {"loaded": SimpleNamespace(path=tmp_path / "source.dae"), "archive": object(),
                "config": None, "mser_config": None, "relief_mser_config": None}
-    submitted, closed, merged = [], [], []
+    submitted, closed, merged, saved = [], [], [], []
+
+    class Sweep(Future):
+        def result(self, *args, **kwargs):
+            assert saved == [1, 2]
+            return super().result(*args, **kwargs)
 
     class Pool:
         def __enter__(self):
@@ -136,7 +141,7 @@ def test_mixed_pool_interleaves_work_and_retries_after_closing(tmp_path, monkeyp
             closed.append(True)
         def submit(self, function, *args):
             submitted.append(function)
-            future = Future()
+            future = Sweep() if function is symmetry_workers._sweep else Future()
             if function is symmetry_workers._sweep:
                 if args[0].key == "0":
                     future.set_exception(RuntimeError("lost worker"))
@@ -153,10 +158,10 @@ def test_mixed_pool_interleaves_work_and_retries_after_closing(tmp_path, monkeyp
     monkeypatch.setattr(surgery_glyphs, "texture_executor", lambda *_args, **kwargs: Pool())
     monkeypatch.setattr(rhd, "sweep_part", retry)
     surgery_glyphs._mixed_detection(batch, pending, context, tmp_path, 2,
-                                    lambda values, index: merged.append((index, values)), Mock(), lambda _: None)
+                                    merged.extend, lambda index, values: saved.append(index), lambda _: None)
     assert submitted == [symmetry_workers._sweep, surgery_glyphs._detect_group_worker] * 2
     assert batch.cache == {"0": "0", "1": "1"}
-    assert [index for index, _ in merged] == [1, 2]
+    assert merged == [("0", "evidence"), ("1", "evidence")]
 
 
 def test_dae_retries_and_duplicate_names_publish_in_original_order(tmp_path, monkeypatch):

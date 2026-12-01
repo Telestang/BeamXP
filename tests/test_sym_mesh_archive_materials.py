@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
+import os
 import unittest
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree as ET
@@ -18,11 +21,61 @@ from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (
     VehicleArchive,
     _blend_archive_preview_texture,
     _material_alias_groups_for_part,
+    archive_materials_by_alias,
+    archive_records_for_binding,
     archive_texture_choices_for_part,
     extract_archive_member,
     resolve_archive_texture_member,
     scan_vehicle_archive,
 )
+
+
+def test_archive_inventory_reuses_declarations_in_both_mount_orders(tmp_path, monkeypatch):
+    from concurrent.futures import CancelledError
+    from unittest.mock import Mock
+
+    import pytest
+
+    from beamxp.core import constants
+    from mesh_segmentation_transform import archive_material_inventory as inventory
+
+    monkeypatch.setattr(constants, 'USER_DATA_DIR', tmp_path / "data")
+    source = tmp_path / "car.zip"
+    common = tmp_path / "common.zip"
+    def write(path, name):
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("car.dae", "<COLLADA/>")
+            archive.writestr("main.materials.json", json.dumps({
+                name: {"mapTo": "lamp", "Stages": [{"baseColorMap": f"/{name}.dds"}]},
+                "glass": {"Stages": [{"baseColorFactor": [.1, .1, .1, 1]}]},
+            }))
+            archive.writestr("lights.jbeam", json.dumps({"part": {"glowMap": {
+                "lamp": {"off": name, "simpleFunction": f"{name}_on"}}}}))
+            archive.writestr("broken.materials.json", "{")
+    write(source, "dash")
+    write(common, "rear")
+    read = Mock(wraps=inventory._read_inventory)
+    monkeypatch.setattr(inventory, '_read_inventory', read)
+    first = scan_vehicle_archive(source, tmp_path, (common,))
+    assert first.material_switch_targets["lamp"] == ("dash",)
+    assert len(first.material_errors) == 2
+    second = scan_vehicle_archive(common, tmp_path, (source,), include_surface_materials=True)
+    assert second.material_switch_targets["lamp"] == ("rear",)
+    assert second.material_switch_triggers["lamp"] == ("rear_on",)
+    assert second.material_errors == first.material_errors[::-1]
+    assert [(r.key, r.archive_index) for r in second.surface_materials] == [
+        ("rear", 0), ("glass", 0), ("dash", 1), ("glass", 1)]
+    assert read.call_count == 2
+    stamp = source.stat().st_mtime_ns
+    write(source, "face")
+    os.utime(source, ns=(stamp, stamp))
+    def cancel():
+        raise CancelledError()
+    with pytest.raises(CancelledError):
+        scan_vehicle_archive(source, tmp_path, (common,), cancel_check=cancel)
+    changed = scan_vehicle_archive(source, tmp_path, (common,))
+    assert changed.material_switch_targets["lamp"] == ("face",)
+    assert read.call_count == 3
 
 
 def _bound_surface_fixture(**kwargs) -> LoadedDae:
@@ -46,6 +99,31 @@ def _bound_surface_fixture(**kwargs) -> LoadedDae:
 
 
 class SymMeshArchiveMaterialTests(unittest.TestCase):
+    def test_material_lookups_follow_mounted_inputs_across_workspaces(self):
+        material = ArchiveMaterialRecord("dash", "display", "display", "main.materials.json", "map.dds")
+        surface = replace(material, key="screen", base_colour_reference="")
+        wrapped = "deep/wrapper/vehicles/car/map.dds"
+        other = "mod/vehicles/car/map.dds"
+        archive = VehicleArchive(Path("car.zip"), (other, wrapped), {}, {}, (), (material,), Path("one"),
+                                 member_archive_indices={wrapped: 0, other: 1}, surface_materials=(material, surface))
+        another = replace(archive, workspace=Path("two"), unresolved_texture_references=set())
+        binding = ArchiveTextureBinding("display", "dash", "main.materials.json", "map.dds", wrapped)
+        reference = "/vehicles/car/map.dds"
+        self.assertEqual(resolve_archive_texture_member(archive, reference, binding.materials_member), wrapped)
+        self.assertEqual(resolve_archive_texture_member(another, reference, binding.materials_member), wrapped)
+        self.assertIsNone(resolve_archive_texture_member(another, "/missing.dds", binding.materials_member))
+        self.assertFalse(archive.unresolved_texture_references)
+        aliases = archive_materials_by_alias(archive)
+        self.assertIs(aliases, archive_materials_by_alias(another))
+        self.assertEqual(aliases["display"], [material])
+        self.assertEqual(archive_materials_by_alias(another, include_surfaces=True)["display"], [material, surface])
+        records = archive_records_for_binding(archive, binding)
+        self.assertEqual(records, [material])
+        self.assertIs(records, archive_records_for_binding(another, binding))
+        changed = replace(archive, materials=(surface,))
+        self.assertEqual(archive_materials_by_alias(changed)["display"], [surface])
+        self.assertEqual(archive_records_for_binding(changed, binding), ())
+
     def test_material_usage_is_scoped_to_each_geometry_instance(self) -> None:
         tree = ET.ElementTree(ET.fromstring('''<COLLADA>
           <library_materials>
@@ -399,6 +477,47 @@ class SymMeshArchiveMaterialTests(unittest.TestCase):
             ],
         )
         self.assertEqual(len(choices[1].preview_layers), 1)
+
+        from mesh_segmentation_transform.preview_skin_materials import (
+            fitted_skin_archive,
+        )
+
+        def fitted(suffixes):
+            scoped = fitted_skin_archive(archive, loaded, [part], suffixes)
+            return [choice.material_key for choice in archive_texture_choices_for_part(scoped, loaded, part)]
+
+        self.assertEqual(fitted([]), ['etk800_interior'])
+        self.assertEqual(fitted(['.skin_interior.absent']), ['etk800_interior'])
+        self.assertEqual(fitted(['.skin_interior.beige', '.skin_interior.brown']),
+                         ['etk800_interior.skin_interior.brown'])
+        # 2026-12-01: A real state switch and an explicitly bound variant remain
+        # reachable even when a different skin was fitted through the slot tree.
+        archive.material_switch_targets['etk800_interior'] = ('etk800_interior.skin_interior.beige',)
+        self.assertEqual(fitted(['.skin_interior.brown']),
+                         ['etk800_interior.skin_interior.beige', 'etk800_interior.skin_interior.brown'])
+        self.assertEqual(len(archive_texture_choices_for_part(archive, loaded, part)), 3)
+        archive.material_switch_targets.clear()
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        from mesh_segmentation_transform import beamxp_transform_sym_mesh_POC as assets
+
+        explicit = replace(part, key='trim')
+        def groups(_loaded, mesh):
+            return (('etk800_interior.skin_interior.beige',),) if mesh.key == 'trim' else (('etk800_interior',),)
+        with patch.object(assets, '_material_alias_groups_for_part', groups):
+            scoped = fitted_skin_archive(archive, loaded, [part, explicit], [])
+            self.assertEqual([choice.material_key for choice in archive_texture_choices_for_part(scoped, loaded, part)],
+                             ['etk800_interior'])
+            self.assertEqual([choice.material_key for choice in archive_texture_choices_for_part(scoped, loaded, explicit)],
+                             ['etk800_interior.skin_interior.beige'])
+            self.assertTrue(scoped.preview_skin_exclusions)
+        skin_only = replace(archive, materials=archive.materials[1:])
+        fallback = fitted_skin_archive(skin_only, loaded, [part], [])
+        self.assertEqual([choice.material_key for choice in archive_texture_choices_for_part(fallback, loaded, part)],
+                         ['etk800_interior.skin_interior.beige'])
+        no_variants = replace(archive, materials=archive.materials[:1])
+        self.assertIs(fitted_skin_archive(no_variants, loaded, [part], []), no_variants)
 
     def test_runtime_state_material_variants_match_base_dae_material(self) -> None:
         tree = ET.ElementTree(

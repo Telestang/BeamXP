@@ -112,6 +112,27 @@ class OpacityFallbackTests(unittest.TestCase):
         self.assertTrue(all(event == "opacity" for event in self.events[3:]))
         self.assertTrue(all(e.opacity_fallback and e.regions for e in evidence.values()))
 
+    def test_reused_atlas_distinguishes_glyph_resolution_and_seam_fallback(self):
+        task = self.tasks[1]
+        self.success = "colour"
+        session = self.context["session"]
+        seams = np.zeros((128, 128), np.uint16)
+
+        with (
+            patch.object(rhd, "material_mesh_seam_extents", side_effect=[ValueError("unavailable"), seams, seams + 1]),
+            patch.object(rhd, "material_symbols_for_binding") as symbols,
+        ):
+            for size, symbol in [(128, "a"), (128, "a"), (256, "a"), (256, "a"), (256, "b")]:
+                symbols.return_value = (symbol,)
+                rhd.build_rhd_texture(
+                    self.context["archive"], self.context["loaded"], task.member, self.directory,
+                    self.config, part_scope=[self.part], masks=task.masks, detection_session=session,
+                    detection_size=(size, size), detect_only=True, require_glyph_detection=True,
+                    opacity_fallback=False, shared_layer_regions=rhd.SharedLayerRegionLedger(),
+                    log=lambda _: None,
+                )
+        self.assertEqual(self.events, ["colour"] * 4)
+
     def test_failed_check_does_not_enable_fallback(self):
         self.failure = "normal"
         lines = []

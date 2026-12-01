@@ -747,13 +747,13 @@ def sparse_variant_settings(
     return out
 
 
-def load_or_create_conversion(context: VehicleContext) -> tuple[dict[str, object], bool]:
+def load_or_create_conversion(context: VehicleContext, *, cancel_check=None) -> tuple[dict[str, object], bool]:
     path = conversion_path(context)
     if path.exists():
         data = read_json_file(path)
         source = data.get("source", {})
         if not isinstance(source, dict) or source.get("vehicleId") in {None, context.vehicle_id}:
-            merged = merge_with_current_inventory(context, data)
+            merged = merge_with_current_inventory(context, data, cancel_check=cancel_check)
             # plates.json is authoritative where it exists. Where it does not,
             # the merge above has already taken the designs a format-1 save
             # embedded, and the next save moves them out.
@@ -781,48 +781,87 @@ def read_plate_document(context: VehicleContext) -> dict[str, object] | None:
         return None
 
 
-def _migrated_trigger_modes(context: VehicleContext, value: object) -> list[dict[str, object]]:
+def _legacy_trigger_replacements(context, saved_keys, check):
+    from beamxp.core.cache import context_fingerprint_hash
+    from beamxp.core.work_cache import WorkCache
+    from beamxp.optional_preview_cache import record_key
+
+    # 2026-11-30: Placement depends on the vehicle and selected trim trees.
+    # Modes, offsets and Follow hosts can change independently of these keys.
+    check()
+    cache = None
+    project = getattr(context, "project_dir", None)
+    if project and context.source_zip.is_file():
+        cache = WorkCache(Path(project) / "prepared" / "trigger_migration", max_bytes=2 * 1024**2)
+        cache_key = record_key(1, context_fingerprint_hash(context.source_zip), context.vehicle_id,
+                               sorted((k, v.pc_path) for k, v in context.variants.items()), sorted(saved_keys))
+        cached = cache.load(cache_key)
+        if isinstance(cached, dict):
+            return cached
+    legacy_by_part = {}
+    valid_keys: set[tuple] = set()
+    replacements: dict[tuple, set[tuple]] = {}
+    complete = True
+    for config_name in context.variants:
+        check()
+        # 2026-11-30: Keep the caller's warm trims. The migration can visit
+        # over a thousand others before the user sees a single preview.
+        transient = [c for c in (context.selected_parts_cache, context.selected_node_positions_cache)
+                     if config_name not in c]
+        try:
+            selected = selected_parts_for_config(context, config_name)
+            nodes = selected_node_positions_for_config(context, config_name)
+        except Exception:
+            complete = False
+            continue
+        finally:
+            for c in transient:
+                c.pop(config_name, None)
+        for part_id in selected.get("parts", ()):
+            if part_id not in legacy_by_part:
+                found = part_body_for_context(context, str(part_id))
+                if found is not None and next(iter_trigger_rows(found[0]), None) is not None:
+                    legacy_by_part[part_id] = found[0], authored_trigger_positions(found[0], context.node_positions)
+                else:
+                    legacy_by_part[part_id] = None
+            entry = legacy_by_part[part_id]
+            if entry is None:
+                continue
+            body, legacy = entry
+            for trigger_id, position in authored_trigger_positions(body, nodes).items():
+                key = trigger_position_key(trigger_id, position)
+                valid_keys.add(key)
+                old_key = trigger_position_key(trigger_id, legacy.get(trigger_id))
+                if old_key in saved_keys and old_key != key:
+                    replacements.setdefault(old_key, set()).add(key)
+        if saved_keys <= valid_keys:
+            break
+    check()
+    replacements = {key: targets for key, targets in replacements.items() if key not in valid_keys}
+    if cache is not None and complete:
+        cache.store(cache_key, replacements)
+    return replacements
+
+
+def _migrated_trigger_modes(context: VehicleContext, value: object, cancel_check=None) -> list[dict[str, object]]:
     """2026-09-09: Carry obsolete archive-wide trigger keys to resolved trim keys."""
     records = normalized_trigger_modes(value)
     if not records:
         return records
     by_key = {trigger_position_key(row["id"], row["at"]): row for row in records}
-    valid_keys: set[tuple] = set()
-    replacements: dict[tuple, set[tuple]] = {}
-    for config_name in context.variants:
-        try:
-            selected = selected_parts_for_config(context, config_name)
-            nodes = selected_node_positions_for_config(context, config_name)
-        except Exception:
-            continue
-        for part_id in selected.get("parts", ()):
-            found = part_body_for_context(context, str(part_id))
-            if found is None:
-                continue
-            resolved = authored_trigger_positions(found[0], nodes)
-            if not resolved:
-                continue
-            legacy = authored_trigger_positions(found[0], context.node_positions)
-            for trigger_id, position in resolved.items():
-                key = trigger_position_key(trigger_id, position)
-                valid_keys.add(key)
-                old_key = trigger_position_key(trigger_id, legacy.get(trigger_id))
-                if old_key in by_key and old_key != key:
-                    replacements.setdefault(old_key, set()).add(key)
+    replacements = _legacy_trigger_replacements(context, by_key.keys(), cancel_check or (lambda: None))
     # 2026-09-09: A key still used by a real trim is already authoritative.
     # Explicit choices at corrected positions win over migrated older choices;
     # unknown records remain intact rather than guessing from trigger names.
     migrated = dict(by_key)
     for old_key, keys in replacements.items():
-        if old_key in valid_keys:
-            continue
         record = migrated.pop(old_key)
         for key in keys:
             migrated.setdefault(key, {**record, "at": list(key[1])})
     return normalized_trigger_modes(list(migrated.values()))
 
 
-def merge_with_current_inventory(context: VehicleContext, data: dict[str, object]) -> dict[str, object]:
+def merge_with_current_inventory(context: VehicleContext, data: dict[str, object], *, cancel_check=None) -> dict[str, object]:
     merged = base_conversion_config(context)
     old_variants = data.get("variants", {})
     if isinstance(old_variants, dict):
@@ -878,7 +917,7 @@ def merge_with_current_inventory(context: VehicleContext, data: dict[str, object
 
     merged["slotPairs"] = normalized_slot_pairs(data.get("slotPairs"))
     merged["sidePairs"] = normalized_side_pairs(data.get("sidePairs"))
-    merged["triggers"] = _migrated_trigger_modes(context, data.get("triggers"))
+    merged["triggers"] = _migrated_trigger_modes(context, data.get("triggers"), cancel_check)
 
     merged["textureQuality"] = normalized_texture_quality(data.get("textureQuality"))
     merged["rearWindowSticker"] = data.get("rearWindowSticker") is True

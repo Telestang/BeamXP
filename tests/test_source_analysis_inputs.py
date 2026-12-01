@@ -13,6 +13,12 @@ from beamxp.source_analysis_inputs import SourceAnalysisInputs
 from tests.test_jbeam_structures import context_for
 
 
+def test_substitution_only_changes_values_beginning_with_decoded_dollar():
+    source = r'{"$slot":"$v","escaped":"\u0024v","caption":"cost $v","literal":"\\u0024v"}'
+    assert json.loads(core.resolve_jbeam_row_strings(source, {"$v": 7, "$slot": "wrong key"})) == {
+        "$slot": 7, "escaped": 7, "caption": "cost $v", "literal": r"\u0024v"}
+
+
 def test_graph_shares_rows_but_rechecks_positions_and_returns_private_data(monkeypatch):
     context, selected = context_for({"frame": {"slotType": "main", "nodes": [
         ["id", "posX", "posY", "posZ"], ["a", 1, 0, 0]],

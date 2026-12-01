@@ -7,6 +7,9 @@ from threading import Lock
 from beamxp.core.artifact_lock import preparation_lock
 from beamxp.preview_reuse import metadata_cache, metadata_key
 
+# 2026-12-01: Source rasters and composites identified by exact input pixels
+# retain their version when only the correction geometry changes.
+MATERIAL_VERSION = 11
 _ARCHIVES = OrderedDict()
 _ARCHIVE_LOCK = Lock()
 
@@ -14,11 +17,10 @@ _ARCHIVE_LOCK = Lock()
 class SourceMaterialCache:
     def __init__(self, archives):
         from beamxp.core.texture_cache import PILLOW_VERSION, PIXEL_CACHE_VERSION
-        from beamxp.corrected_preview import PREVIEW_VERSION
 
         self.store = metadata_cache()
         self.key = metadata_key("source_material_rasters_v1", (
-            PREVIEW_VERSION, PIXEL_CACHE_VERSION, PILLOW_VERSION, archives))
+            MATERIAL_VERSION, PIXEL_CACHE_VERSION, PILLOW_VERSION, archives))
         self.records = self.store.load(self.key) or {}
         self.added = {}
 

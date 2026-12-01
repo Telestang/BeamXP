@@ -161,15 +161,9 @@ class LoadedDae:
     geometries: dict[str, ET.Element]
     geometry_cache: dict[str, RawGeometry] = field(default_factory=dict)
     topology_cache: dict[str, Topology] = field(default_factory=dict)
-    # 2026-09-04: which COLLADA symbols a materials-JSON binding paints, by the
-    # normalised (dae_material, material_key) pair that is all the answer
-    # depends on.  Resolving one walks the whole document, and the export asks
-    # far more often than it has distinct questions -- 903 calls against 13
-    # answers on the ardente.  Safe to hold here because the tree is read-only
-    # for this object's life: the DAE export deep-copies before it prunes.
-    material_symbol_cache: dict[tuple[str, str], tuple[str, ...]] = field(
-        default_factory=dict
-    )
+    # 2026-12-01: Ordered primitive symbols for each material alias in this
+    # read-only tree. The export deep-copies the source before pruning it.
+    material_symbol_cache: dict[str, tuple[str, ...]] = field(default_factory=dict)
     # 2026-10-22: world-metre triangles and bounds per part, for the rigid-copy
     # clipping gate's surroundings (see surrounding_triangles).
     world_triangle_cache: dict[str, np.ndarray] = field(default_factory=dict)
@@ -243,6 +237,11 @@ class VehicleArchive:
     unresolved_texture_references: set[str] = field(default_factory=set)
     # 2026-10-26: Optional renderer index also retains materials with no maps.
     surface_materials: tuple[ArchiveMaterialRecord, ...] = ()
+    # 2026-12-01: Workspace copies share indexes over the same mounted records.
+    lookup_indexes: dict = field(default_factory=dict, repr=False, compare=False)
+    shape_identities: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
+    preview_skin_exclusions: dict[tuple[str, ...], frozenset[tuple[str, str]]] = field(
+        default_factory=dict, repr=False, compare=False)
 
 
 @dataclass(slots=True)
@@ -620,14 +619,6 @@ def _decode_json_string_token(token: str) -> str:
         return token.strip('"')
 
 
-def _jbeam_glowmap_switch_targets(text: str) -> dict[str, tuple[str, ...]]:
-    return {
-        key: tuple(dict.fromkeys(state.material for state in states))
-        for key, states in _jbeam_glowmap_switch_states(text).items()
-        if states
-    }
-
-
 def _jbeam_glowmap_trigger_keys(block: str) -> tuple[str, ...]:
     keys: list[str] = []
 
@@ -771,9 +762,13 @@ def scan_vehicle_archive(
     paths; dependency archives fill in anything the source zip does not ship.
     """
     _ensure_repo_root_on_sys_path()
-    from beamxp.core.beam_json import parse_beamng_json
     from beamxp.core.files import collada_members
-    from beamxp.core.material_script import parse_material_script
+    from beamxp.core.shape_source import member_identity
+    from mesh_segmentation_transform.archive_material_inventory import (
+        archive_material_inventory,
+    )
+
+    check = cancel_check or (lambda: None)
 
     ordered_paths: list[Path] = []
     seen_paths: set[str] = set()
@@ -801,23 +796,24 @@ def scan_vehicle_archive(
     workspace = workspace or Path(tempfile.mkdtemp(prefix="beamxp_vehicle_zip_"))
     members: list[str] = []
     shape_members: dict[str, str] = {}
+    shape_identities: dict[str, str] = {}
     sizes: dict[str, int] = {}
     member_by_lower: dict[str, str] = {}
     member_source_zips: dict[str, Path] = {}
     member_archive_indices: dict[str, int] = {}
     materials: list[ArchiveMaterialRecord] = []
     surface_materials: list[ArchiveMaterialRecord] = []
-    material_switch_targets: dict[str, list[str]] = {}
-    material_switch_states: dict[str, list[ArchiveMaterialSwitchState]] = {}
-    material_switch_triggers: dict[str, list[str]] = {}
+    material_switch_targets: dict[str, tuple[str, ...]] = {}
+    material_switch_states: dict[str, tuple[ArchiveMaterialSwitchState, ...]] = {}
+    material_switch_triggers: dict[str, tuple[str, ...]] = {}
     # The source ZIP is mounted before its dependencies and therefore owns a
     # glowMap alias it defines.  Handles such as ``auto_D`` are intentionally
     # generic and recur across stock vehicles; unioning their states across
     # every mounted archive sends one mod's mesh through unrelated atlases.
     # Definitions within the same archive may still be spread over parts and
     # are merged as before.
-    material_switch_owner_archive: dict[str, int] = {}
-    runtime_material_aliases: list[str] = []
+    owned_switches: set[str] = set()
+    runtime_material_aliases = {}
     errors: list[str] = []
 
     for archive_index, archive_path in enumerate(ordered_paths):
@@ -851,141 +847,30 @@ def scan_vehicle_archive(
             # shape where a lower-priority archive also contains authored XML.
             for stem, member in collada_members(archive_members).items():
                 shape_members.setdefault(stem, member)
+                if include_surface_materials and member_source_zips.get(member) == archive_path and member in archive.NameToInfo:
+                    shape_identities[member] = member_identity(archive, member)
 
-            # 2026-09-18: ge/main.lua/loadDirRec loads legacy scripts first,
-            # then JSON definitions replace same-named legacy materials.
-            material_documents = []
-            for member in sorted(
-                archive_members, key=lambda m: not m.lower().endswith("materials.cs")
-            ):
-                if cancel_check is not None:
-                    cancel_check()
-                if not member.lower().endswith((".materials.json", "materials.cs")):
-                    continue
-                try:
-                    raw = archive.read(member).decode("utf-8-sig")
-                    if member.lower().endswith("materials.cs"):
-                        document = parse_material_script(raw)
-                    else:
-                        # 2026-09-18: JSON material files use BeamNG's SJSON
-                        # syntax, including comments and optional commas.
-                        document = parse_beamng_json(
-                            raw,
-                            label=f"{archive_path.name}:{member}",
-                        )
-                except Exception as exc:
-                    errors.append(f"{archive_path.name}:{member}: {type(exc).__name__}: {exc}")
-                    continue
-                if not isinstance(document, dict):
-                    continue
-                material_documents.append((member, document))
-            json_names = {
-                str(key).lower()
-                for member, document in material_documents
-                if member.lower().endswith(".materials.json")
-                for key in document
-            }
-            for member, document in material_documents:
-                for key, value in document.items():
-                    if member.lower().endswith("materials.cs") and str(key).lower() in json_names:
-                        continue
-                    if not isinstance(value, dict):
-                        continue
-                    name = str(value.get("name") or "").strip()
-                    map_to = str(value.get("mapTo") or "").strip()
-                    runtime_references = _runtime_texture_references(value)
-                    if runtime_references:
-                        for candidate in (
-                            *runtime_references,
-                            str(key).strip(),
-                            name,
-                            map_to,
-                        ):
-                            alias = _normalise_material_alias(candidate)
-                            if alias and alias not in runtime_material_aliases:
-                                runtime_material_aliases.append(alias)
-                    base_colour = _material_base_colour_reference(value)
-                    opacity_fallback = False
-                    if not base_colour:
-                        # 2026-10-22: the Percheron's ``percheron_chrome`` badge
-                        # is a grey factor whose lettering lives wholly in its
-                        # opacity cut-out and normal relief.
-                        base_colour = _material_opacity_reference(value)
-                        opacity_fallback = bool(base_colour)
-                    if not base_colour and not include_surface_materials:
-                        continue
-                    record = ArchiveMaterialRecord(
-                            key=str(key).strip(),
-                            name=name,
-                            map_to=map_to,
-                            materials_member=member,
-                            base_colour_reference=base_colour,
-                            preview_layers=_material_preview_layers(value),
-                            source_material=copy.deepcopy(value),
-                            archive_index=archive_index,
-                            opacity_fallback=opacity_fallback,
-                    )
-                    if base_colour:
-                        materials.append(record)
+            inventory = archive_material_inventory(archive, archive_path, archive_members, check)
+            errors.extend(inventory.errors)
+            runtime_material_aliases.update(dict.fromkeys(inventory.runtime_aliases))
+            for record in inventory.records:
+                if record.base_colour_reference or include_surface_materials:
+                    mounted = replace(record, archive_index=archive_index) if archive_index else record
+                    if record.base_colour_reference:
+                        materials.append(mounted)
                     if include_surface_materials:
-                        surface_materials.append(record)
-
-            for member in archive_members:
-                if not member.lower().endswith(".jbeam"):
-                    continue
-                try:
-                    raw = archive.read(member).decode("utf-8-sig", errors="replace")
-                except Exception as exc:
-                    errors.append(f"{archive_path.name}:{member}: {type(exc).__name__}: {exc}")
-                    continue
-                for base, targets in _jbeam_glowmap_switch_targets(raw).items():
-                    base_key = _normalise_material_alias(base)
-                    if not base_key:
-                        continue
-                    owner = material_switch_owner_archive.setdefault(
-                        base_key, archive_index
-                    )
-                    if owner != archive_index:
-                        continue
-                    values = material_switch_targets.setdefault(base_key, [])
-                    for target in targets:
-                        target_key = _normalise_material_alias(target)
-                        if target_key and target_key not in values:
-                            values.append(target_key)
-                for base, states in _jbeam_glowmap_switch_states(raw).items():
-                    base_key = _normalise_material_alias(base)
-                    if not base_key:
-                        continue
-                    owner = material_switch_owner_archive.setdefault(
-                        base_key, archive_index
-                    )
-                    if owner != archive_index:
-                        continue
-                    values = material_switch_states.setdefault(base_key, [])
-                    for state in states:
-                        material_key = _normalise_material_alias(state.material)
-                        if not material_key:
-                            continue
-                        normalised_state = ArchiveMaterialSwitchState(
-                            state=state.state,
-                            material=material_key,
-                        )
-                        if normalised_state not in values:
-                            values.append(normalised_state)
-                for base, triggers in _jbeam_glowmap_switch_triggers(raw).items():
-                    base_key = _normalise_material_alias(base)
-                    if not base_key:
-                        continue
-                    owner = material_switch_owner_archive.setdefault(
-                        base_key, archive_index
-                    )
-                    if owner != archive_index:
-                        continue
-                    values = material_switch_triggers.setdefault(base_key, [])
-                    for trigger in triggers:
-                        trigger_key = trigger.strip()
-                        if trigger_key and trigger_key not in values:
-                            values.append(trigger_key)
+                        surface_materials.append(mounted)
+            # 2026-12-01: The first archive to declare either states or triggers
+            # owns both for that alias. Each inventory already merged its parts.
+            for base, states in inventory.states.items():
+                if base not in owned_switches and states:
+                    material_switch_states[base] = states
+                    material_switch_targets[base] = tuple(dict.fromkeys(state.material for state in states))
+            for base, triggers in inventory.triggers.items():
+                if base not in owned_switches and triggers:
+                    material_switch_triggers[base] = triggers
+            owned_switches.update(inventory.states)
+            owned_switches.update(inventory.triggers)
 
     dae_members = list(shape_members.values())
     dae_members.sort(
@@ -1006,22 +891,11 @@ def scan_vehicle_archive(
         dae_members=tuple(dae_members),
         materials=tuple(materials),
         workspace=workspace,
-        material_switch_targets={
-            key: tuple(values)
-            for key, values in material_switch_targets.items()
-            if values
-        },
-        material_switch_states={
-            key: tuple(values)
-            for key, values in material_switch_states.items()
-            if values
-        },
-        material_switch_triggers={
-            key: tuple(values)
-            for key, values in material_switch_triggers.items()
-            if values
-        },
+        material_switch_targets=material_switch_targets,
+        material_switch_states=material_switch_states,
+        material_switch_triggers=material_switch_triggers,
         member_source_zips=member_source_zips,
+        shape_identities=shape_identities,
         member_archive_indices=member_archive_indices,
         archive_paths=tuple(ordered_paths),
         runtime_material_aliases=tuple(runtime_material_aliases),
@@ -1030,9 +904,9 @@ def scan_vehicle_archive(
     )
 
 
-def extract_archive_member(archive: VehicleArchive, member: str) -> Path:
+def extract_archive_member(archive: VehicleArchive, member: str, *, private_shape=False, cancel_check=None, readers=None) -> Path:
     """Extract one indexed member into the archive's temporary workspace."""
-    from beamxp.core.archive_extraction import extract_member
+    from beamxp.core.archive_extraction import extract_member, private_shape_reference
     from beamxp.core.files import shape_member_suffix
 
     normalised = _normalise_archive_member(member)
@@ -1046,7 +920,12 @@ def extract_archive_member(archive: VehicleArchive, member: str) -> Path:
         target = (archive.workspace / directory / PurePosixPath(actual)).with_suffix('.dae')
     target.resolve().relative_to(archive.workspace.resolve())
     source_zip = archive.member_source_zips.get(actual, archive.path)
-    return extract_member(source_zip, actual, target, archive.workspace)
+    check = cancel_check or (lambda: None)
+    if private_shape and suffix and suffix != '.dae':
+        reference = private_shape_reference(source_zip, actual, archive.workspace, target.name, check)
+        if reference is not None:
+            return reference
+    return extract_member(source_zip, actual, target, archive.workspace, check=check, readers=readers)
 
 
 # DDS first, then the order this has always used: a cooked texture wins over
@@ -1119,6 +998,25 @@ def _texture_reference_candidates(reference: str, materials_member: str) -> tupl
     return tuple(candidates)
 
 
+def _archive_index(archive, key, rows, build):
+    indexes = getattr(archive, 'lookup_indexes', None)
+    if indexes is None:
+        return build(rows)
+    previous = indexes.get(key)
+    if previous is not None and previous[0] is rows:
+        return previous[1]
+    index = build(rows)
+    indexes[key] = (rows, index)
+    return index
+
+
+def _members_by_filename(members):
+    result = defaultdict(list)
+    for member in members:
+        result[member.rsplit('/', 1)[-1].lower()].append(member)
+    return result
+
+
 def resolve_archive_texture_member(
     archive: VehicleArchive,
     reference: str,
@@ -1126,6 +1024,8 @@ def resolve_archive_texture_member(
 ) -> str | None:
     """Resolve a BeamNG virtual texture path, including PNG-to-DDS aliases."""
     candidates = _texture_reference_candidates(reference, materials_member)
+    if not candidates:
+        return None
     for candidate in candidates:
         exact = archive.member_by_lower.get(candidate.lower())
         if exact is not None:
@@ -1133,9 +1033,11 @@ def resolve_archive_texture_member(
 
     # Official archives and downloaded mods may wrap vehicles/ in one extra root
     # directory. A suffix match preserves the BeamNG virtual path in that case.
+    by_filename = _archive_index(archive, 'filenames', archive.members, _members_by_filename)
     for candidate in candidates:
         suffix = "/" + candidate.lower()
-        matches = [member for member in archive.members if ("/" + member.lower()).endswith(suffix)]
+        matches = [member for member in by_filename.get(suffix.rsplit('/', 1)[-1], ())
+                   if ("/" + member.lower()).endswith(suffix)]
         if matches:
             matches.sort(
                 key=lambda value: (
@@ -1384,6 +1286,33 @@ def material_names_for_part(loaded: LoadedDae, part: DaePart) -> tuple[str, ...]
     return tuple(names)
 
 
+def _index_material_aliases(records):
+    index = defaultdict(list)
+    for record in records:
+        keys = {key for alias in record.aliases for key in _material_alias_lookup_keys(alias)}
+        for key in keys:
+            index[key].append(record)
+    return index
+
+
+def archive_materials_by_alias(archive, *, include_surfaces=False):
+    surfaces = getattr(archive, "surface_materials", ()) if include_surfaces else ()
+    return _archive_index(archive, 'surface_aliases' if surfaces else 'material_aliases',
+                          surfaces or archive.materials, _index_material_aliases)
+
+
+def _index_material_keys(records):
+    index = defaultdict(list)
+    for record in records:
+        index[record.materials_member, record.key].append(record)
+    return index
+
+
+def archive_records_for_binding(archive, binding):
+    index = _archive_index(archive, 'material_keys', getattr(archive, "materials", ()), _index_material_keys)
+    return index.get((binding.materials_member, binding.material_key), ())
+
+
 def archive_texture_choices_for_part(
     archive: VehicleArchive,
     loaded: LoadedDae,
@@ -1397,13 +1326,7 @@ def archive_texture_choices_for_part(
     guessing is used.
     """
     requested_groups = _material_alias_groups_for_part(loaded, part)
-    records_by_alias: dict[str, list[ArchiveMaterialRecord]] = defaultdict(list)
-    for record in archive.materials:
-        record_keys: set[str] = set()
-        for alias in record.aliases:
-            record_keys.update(_material_alias_lookup_keys(alias))
-        for key in record_keys:
-            records_by_alias[key].append(record)
+    records_by_alias = archive_materials_by_alias(archive)
 
     choices: list[ArchiveTextureBinding] = []
     used_members: set[
@@ -1437,10 +1360,11 @@ def archive_texture_choices_for_part(
             )
             candidate_records: list[ArchiveMaterialRecord] = []
             seen_record_keys: set[tuple[str, str]] = set()
+            excluded = getattr(archive, 'preview_skin_exclusions', {}).get(requested_aliases, ())
             for key in requested_keys:
                 for record in records_by_alias.get(key, ()):
                     record_key = (record.materials_member, record.key)
-                    if record_key in seen_record_keys:
+                    if record_key in seen_record_keys or record_key in excluded:
                         continue
                     seen_record_keys.add(record_key)
                     candidate_records.append(record)
@@ -1576,7 +1500,10 @@ def dae_unit_scale(root: ET.Element, namespace: str) -> float:
 
 
 def load_dae(path: Path) -> LoadedDae:
-    tree = ET.parse(path)
+    return load_dae_tree(path, ET.parse(path))
+
+
+def load_dae_tree(path: Path, tree: ET.ElementTree) -> LoadedDae:
     root = tree.getroot()
     namespace = namespace_uri(root)
     geometry_tag = qname(namespace, "geometry")
@@ -1682,7 +1609,7 @@ def source_float_matrix(source: ET.Element, namespace: str) -> np.ndarray:
     )
     if float_array is None or accessor is None:
         return np.empty((0, 3), dtype=float)
-    values = np.asarray(parse_float_list(float_array.text), dtype=float)
+    values = np.asarray((float_array.text or "").split(), dtype=float)
     stride = max(1, int(accessor.get("stride", "1")))
     offset = max(0, int(accessor.get("offset", "0")))
     count = int(accessor.get("count", str(max(0, (len(values) - offset) // stride))))
@@ -1693,10 +1620,10 @@ def source_float_matrix(source: ET.Element, namespace: str) -> np.ndarray:
     return usable.reshape((count, stride)) if count else np.empty((0, stride), dtype=float)
 
 
-def _triangulate_rows(rows: np.ndarray) -> list[np.ndarray]:
-    if len(rows) < 3:
-        return []
-    return [np.stack((rows[0], rows[index], rows[index + 1])) for index in range(1, len(rows) - 1)]
+def _triangle_fan(rows: np.ndarray) -> np.ndarray:
+    if len(rows) == 3:
+        return rows[None, :, :]
+    return np.stack((np.broadcast_to(rows[:1], rows[1:-1].shape), rows[1:-1], rows[2:]), axis=1)
 
 
 def parse_geometry(loaded: LoadedDae, geometry_id: str) -> RawGeometry:
@@ -1722,12 +1649,6 @@ def parse_geometry(loaded: LoadedDae, geometry_id: str) -> RawGeometry:
         for source in mesh.findall(qname(namespace, "source"))
         if source.get("id")
     }
-    position_sources: dict[str, np.ndarray] = {}
-    for source_id, source in sources.items():
-        matrix = source_float_matrix(source, namespace)
-        if matrix.shape[1] >= 3:
-            position_sources[source_id] = matrix[:, :3].copy()
-
     vertices_to_position: dict[str, str] = {}
     for vertices in mesh.findall(qname(namespace, "vertices")):
         vertices_id = vertices.get("id", "")
@@ -1739,15 +1660,9 @@ def parse_geometry(loaded: LoadedDae, geometry_id: str) -> RawGeometry:
 
     source_offsets: dict[str, int] = {}
     combined_vertices: list[np.ndarray] = []
-    combined_triangles: list[tuple[int, int, int]] = []
+    combined_triangles: list[np.ndarray] = []
     primitives: list[PrimitiveTriangles] = []
     face_sources: list[tuple[int, int]] = []
-
-    def ensure_source(source_id: str) -> int:
-        if source_id not in source_offsets:
-            source_offsets[source_id] = sum(len(chunk) for chunk in combined_vertices)
-            combined_vertices.append(position_sources.get(source_id, np.empty((0, 3), dtype=float)))
-        return source_offsets[source_id]
 
     for primitive in list(mesh):
         tag = local_name(primitive.tag)
@@ -1775,24 +1690,32 @@ def parse_geometry(loaded: LoadedDae, geometry_id: str) -> RawGeometry:
                 break
         if position_source_id is None or position_offset is None:
             continue
-        positions = position_sources.get(position_source_id)
-        if positions is None or len(positions) == 0:
-            continue
-        vertex_base = ensure_source(position_source_id)
+        if position_source_id not in source_offsets:
+            source = sources.get(position_source_id)
+            if source is None:
+                continue
+            # 2026-12-01: RawGeometry needs coordinates and primitive indices.
+            # UV/normal values are consumed separately by their own readers.
+            positions = source_float_matrix(source, namespace)
+            if not len(positions) or positions.shape[1] < 3:
+                continue
+            source_offsets[position_source_id] = sum(len(chunk) for chunk in combined_vertices)
+            combined_vertices.append(positions[:, :3])
+        vertex_base = source_offsets[position_source_id]
 
         def rows_from_p(p_element: ET.Element, stride: int = stride) -> np.ndarray:
-            values = np.asarray(parse_int_list(p_element.text), dtype=np.int64)
+            values = np.asarray((p_element.text or "").split(), dtype=np.int64)
             if len(values) < stride:
                 return np.empty((0, stride), dtype=np.int64)
             return values[: len(values) - (len(values) % stride)].reshape((-1, stride))
 
-        triangle_rows: list[np.ndarray] = []
+        triangle_chunks: list[np.ndarray] = []
         if tag == "triangles":
             for p_element in primitive.findall(qname(namespace, "p")):
                 rows = rows_from_p(p_element)
                 count = len(rows) - (len(rows) % 3)
-                for start in range(0, count, 3):
-                    triangle_rows.append(rows[start : start + 3].copy())
+                if count:
+                    triangle_chunks.append(rows[:count].reshape((-1, 3, stride)))
         elif tag == "polylist":
             p_element = primitive.find(qname(namespace, "p"))
             vcount_element = primitive.find(qname(namespace, "vcount"))
@@ -1800,24 +1723,27 @@ def parse_geometry(loaded: LoadedDae, geometry_id: str) -> RawGeometry:
                 rows = rows_from_p(p_element)
                 cursor = 0
                 for count in parse_int_list(vcount_element.text):
-                    triangle_rows.extend(_triangulate_rows(rows[cursor : cursor + count]))
+                    polygon = rows[cursor : cursor + count]
+                    if len(polygon) >= 3:
+                        triangle_chunks.append(_triangle_fan(polygon))
                     cursor += count
         elif tag in {"polygons", "trifans"}:
             for p_element in primitive.findall(qname(namespace, "p")):
-                triangle_rows.extend(_triangulate_rows(rows_from_p(p_element)))
+                rows = rows_from_p(p_element)
+                if len(rows) >= 3:
+                    triangle_chunks.append(_triangle_fan(rows))
         elif tag == "tristrips":
             for p_element in primitive.findall(qname(namespace, "p")):
                 rows = rows_from_p(p_element)
-                for index in range(len(rows) - 2):
-                    if index % 2:
-                        triangle_rows.append(np.stack((rows[index + 1], rows[index], rows[index + 2])))
-                    else:
-                        triangle_rows.append(np.stack((rows[index], rows[index + 1], rows[index + 2])))
+                if len(rows) >= 3:
+                    strip = np.stack((rows[:-2], rows[1:-1], rows[2:]), axis=1)
+                    strip[1::2, :2] = strip[1::2, 1::-1].copy()
+                    triangle_chunks.append(strip)
 
-        if not triangle_rows:
+        if not triangle_chunks:
             continue
         primitive_index = len(primitives)
-        primitive_array = np.asarray(triangle_rows, dtype=np.int64).reshape((-1, 3, stride))
+        primitive_array = triangle_chunks[0] if len(triangle_chunks) == 1 else np.concatenate(triangle_chunks)
         primitives.append(
             PrimitiveTriangles(
                 attributes={key: value for key, value in primitive.attrib.items() if key != "count"},
@@ -1825,18 +1751,18 @@ def parse_geometry(loaded: LoadedDae, geometry_id: str) -> RawGeometry:
                 rows=primitive_array,
             )
         )
-        for local_triangle, rows in enumerate(primitive_array):
-            combined_triangles.append(
-                tuple(int(rows[corner, position_offset]) + vertex_base for corner in range(3))
-            )
-            face_sources.append((primitive_index, local_triangle))
+        indices = primitive_array[:, :, position_offset]
+        if vertex_base and indices.max() > np.iinfo(np.int64).max - vertex_base:
+            raise OverflowError("Geometry vertex index exceeds the signed 64-bit range")
+        combined_triangles.append(indices + vertex_base)
+        face_sources.extend((primitive_index, i) for i in range(len(primitive_array)))
 
     vertices_array = (
         np.concatenate(combined_vertices, axis=0)
         if combined_vertices
         else np.empty((0, 3), dtype=float)
     )
-    triangles_array = np.asarray(combined_triangles, dtype=np.int64).reshape((-1, 3))
+    triangles_array = np.concatenate(combined_triangles) if combined_triangles else np.empty((0, 3), dtype=np.int64)
     result = RawGeometry(vertices_array, triangles_array, tuple(primitives), tuple(face_sources))
     loaded.geometry_cache[geometry_id] = result
     return result
@@ -2818,6 +2744,113 @@ def measure_region_depth_ratio(
     return depth / facade
 
 
+def _point_triangle_squared(p, a, b, c, ab, ac):
+    """Squared distances for corresponding point/face pairs or a broadcast grid."""
+    ap, bp, cp = p - a, p - b, p - c
+    d1 = np.einsum("...k,...k->...", ap, ab)
+    d2 = np.einsum("...k,...k->...", ap, ac)
+    d3 = np.einsum("...k,...k->...", bp, ab)
+    d4 = np.einsum("...k,...k->...", bp, ac)
+    d5 = np.einsum("...k,...k->...", cp, ab)
+    d6 = np.einsum("...k,...k->...", cp, ac)
+    va, vb, vc = d3 * d6 - d5 * d4, d5 * d2 - d1 * d6, d1 * d4 - d3 * d2
+    denom = np.where(va + vb + vc == 0.0, 1e-30, va + vb + vc)
+    # Face interior first, then each vertex and edge region overrides it.
+    v = np.clip(vb / denom, 0.0, 1.0)
+    w = np.clip(vc / denom, 0.0, 1.0)
+    inside = (d1 <= 0) & (d2 <= 0)
+    v, w = np.where(inside, 0.0, v), np.where(inside, 0.0, w)
+    at_b = (d3 >= 0) & (d4 <= d3)
+    v, w = np.where(at_b, 1.0, v), np.where(at_b, 0.0, w)
+    at_c = (d6 >= 0) & (d5 <= d6)
+    v, w = np.where(at_c, 0.0, v), np.where(at_c, 1.0, w)
+    on_ab = (vc <= 0) & (d1 >= 0) & (d3 <= 0)
+    span = np.where(d1 - d3 == 0.0, 1e-30, d1 - d3)
+    v = np.where(on_ab, np.clip(d1 / span, 0.0, 1.0), v)
+    w = np.where(on_ab, 0.0, w)
+    on_ac = (vb <= 0) & (d2 >= 0) & (d6 <= 0)
+    span = np.where(d2 - d6 == 0.0, 1e-30, d2 - d6)
+    v = np.where(on_ac, 0.0, v)
+    w = np.where(on_ac, np.clip(d2 / span, 0.0, 1.0), w)
+    on_bc = (va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0)
+    span = np.where((d4 - d3) + (d5 - d6) == 0.0, 1e-30, (d4 - d3) + (d5 - d6))
+    t = np.clip((d4 - d3) / span, 0.0, 1.0)
+    v = np.where(on_bc, 1.0 - t, v)
+    w = np.where(on_bc, t, w)
+    closest = a + v[..., None] * ab + w[..., None] * ac
+    delta = p - closest
+    return np.einsum("...k,...k->...", delta, delta)
+
+
+def _bounded_triangle_query(points, triangles, nearest, chunk):
+    from scipy.spatial import cKDTree
+
+    # 2026-12-01: Multiple trim meshes can supply the same surrounding face.
+    # Keep its first occurrence, including the authored corner order and bits.
+    corners = np.ascontiguousarray(triangles).reshape(len(triangles), -1)
+    keys = corners.view(np.dtype((np.void, corners.strides[0]))).ravel()
+    face_ids = np.sort(np.unique(keys, return_index=True)[1])
+    a, b, c = triangles[face_ids].transpose(1, 0, 2)
+    ab, ac = b - a, c - a
+    # 2026-12-01: An exact distance to any one face bounds the nearest
+    # distance. Use nearby vertices/centres only to choose that first face.
+    count = len(a)
+    tree = cKDTree(np.concatenate((a, b, c, a + (ab + ac) / 3)))
+    # 2026-12-01: The distance kernel computes a + v*ab + w*ac with both
+    # coefficients in [0,1]. Bound that entire parallelogram, including
+    # for nearly degenerate triangles. A fourth axis tightens the box for
+    # sloping faces; projecting all corners also covers rounded normals.
+    fourth = a + ab + ac
+    low = np.minimum(np.minimum(a, b), np.minimum(c, fourth))
+    high = np.maximum(np.maximum(a, b), np.maximum(c, fourth))
+    normals = np.cross(ab, ac)
+    lengths = np.linalg.norm(normals, axis=1)
+    normals /= np.maximum(lengths[:, None], 1e-30)
+    abs_normals = np.abs(normals)
+    projected = [np.einsum("ij,ij->i", corner, normals) for corner in (a, b, c, fourth)]
+    slab_low = np.minimum.reduce(projected)
+    slab_high = np.maximum.reduce(projected)
+    scale = max(1., np.abs(low).max(), np.abs(high).max(), np.abs(points).max())
+    padding = 64 * np.finfo(float).eps * scale
+    chunk = max(1, min(chunk, 131072 // count))
+    out = np.empty(len(points))
+    for start in range(0, len(points), chunk):
+        block = points[start:start + chunk]
+        first = tree.query(block)[1] % count
+        bound = np.sqrt(_point_triangle_squared(block, a[first], b[first], c[first], ab[first], ac[first]))
+        radius = bound[:, None] + padding
+        # 2026-12-01: All points in a clearance cell are close together.
+        # Discard slabs outside the whole block before testing individual points.
+        box_low = (block - radius).min(axis=0)
+        box_high = (block + radius).max(axis=0)
+        centre = (box_low + box_high) * .5
+        half_size = (box_high - box_low) * .5
+        coord = normals @ centre
+        width = abs_normals @ half_size + padding
+        selected = np.flatnonzero(np.all((low <= box_high) & (high >= box_low), axis=1)
+                                  & (coord + width >= slab_low) & (coord - width <= slab_high))
+        normal_coord = np.einsum("ik,jk->ij", block, normals[selected])
+        possible = (normal_coord >= slab_low[selected] - radius) & (normal_coord <= slab_high[selected] + radius)
+        for axis in range(3):
+            values = block[:, axis, None]
+            possible &= (values >= low[selected, axis] - radius) & (values <= high[selected, axis] + radius)
+        rows, cols = np.nonzero(possible)
+        if len(rows) < possible.size // 2:
+            squared = np.full(possible.shape, np.inf)
+            faces = selected[cols]
+            squared[rows, cols] = _point_triangle_squared(
+                block[rows], a[faces], b[faces], c[faces], ab[faces], ac[faces])
+        else:
+            squared = _point_triangle_squared(
+                block[:, None], a[selected], b[selected], c[selected], ab[selected], ac[selected])
+        # 2026-12-01: Column order preserves the first authored triangle on
+        # a tie, including coincident faces with opposite windings.
+        out[start:start + len(block)] = np.sqrt(squared.min(axis=1))
+        if nearest is not None:
+            nearest[start:start + len(block)] = face_ids[selected[squared.argmin(axis=1)]]
+    return out
+
+
 def _nearest_triangle_distances(
     points: np.ndarray,
     triangles: np.ndarray,
@@ -2835,46 +2868,19 @@ def _nearest_triangle_distances(
 
     ``nearest``, when given, receives the index of each point's nearest triangle.
     """
+    # 2026-12-01: Bound the tree to finite float64 inputs whose quartic
+    # distance intermediates cannot overflow. Small queries cost less directly.
+    if (len(triangles) >= 32 and len(points) * len(triangles) >= 32_768
+            and points.dtype == triangles.dtype == np.float64
+            and np.max(np.abs(points)) < 1e50 and np.max(np.abs(triangles)) < 1e50):
+        return _bounded_triangle_query(points, triangles, nearest, chunk)
     a, b, c = triangles[:, 0, :], triangles[:, 1, :], triangles[:, 2, :]
     ab, ac = b - a, c - a
     out = np.empty(len(points), dtype=float)
     # Chunked so the point x triangle intermediates stay bounded.
     for start in range(0, len(points), chunk):
         p = points[start : start + chunk, None, :]
-        ap, bp, cp = p - a[None], p - b[None], p - c[None]
-        d1 = np.einsum("ijk,jk->ij", ap, ab)
-        d2 = np.einsum("ijk,jk->ij", ap, ac)
-        d3 = np.einsum("ijk,jk->ij", bp, ab)
-        d4 = np.einsum("ijk,jk->ij", bp, ac)
-        d5 = np.einsum("ijk,jk->ij", cp, ab)
-        d6 = np.einsum("ijk,jk->ij", cp, ac)
-        va, vb, vc = d3 * d6 - d5 * d4, d5 * d2 - d1 * d6, d1 * d4 - d3 * d2
-        denom = np.where(va + vb + vc == 0.0, 1e-30, va + vb + vc)
-        # Face interior first, then each vertex and edge region overrides it.
-        v = np.clip(vb / denom, 0.0, 1.0)
-        w = np.clip(vc / denom, 0.0, 1.0)
-        inside = (d1 <= 0) & (d2 <= 0)
-        v, w = np.where(inside, 0.0, v), np.where(inside, 0.0, w)
-        at_b = (d3 >= 0) & (d4 <= d3)
-        v, w = np.where(at_b, 1.0, v), np.where(at_b, 0.0, w)
-        at_c = (d6 >= 0) & (d5 <= d6)
-        v, w = np.where(at_c, 0.0, v), np.where(at_c, 1.0, w)
-        on_ab = (vc <= 0) & (d1 >= 0) & (d3 <= 0)
-        span = np.where(d1 - d3 == 0.0, 1e-30, d1 - d3)
-        v = np.where(on_ab, np.clip(d1 / span, 0.0, 1.0), v)
-        w = np.where(on_ab, 0.0, w)
-        on_ac = (vb <= 0) & (d2 >= 0) & (d6 <= 0)
-        span = np.where(d2 - d6 == 0.0, 1e-30, d2 - d6)
-        v = np.where(on_ac, 0.0, v)
-        w = np.where(on_ac, np.clip(d2 / span, 0.0, 1.0), w)
-        on_bc = (va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0)
-        span = np.where((d4 - d3) + (d5 - d6) == 0.0, 1e-30, (d4 - d3) + (d5 - d6))
-        t = np.clip((d4 - d3) / span, 0.0, 1.0)
-        v = np.where(on_bc, 1.0 - t, v)
-        w = np.where(on_bc, t, w)
-        closest = a[None] + v[:, :, None] * ab[None] + w[:, :, None] * ac[None]
-        delta = p - closest
-        squared = np.einsum("ijk,ijk->ij", delta, delta)
+        squared = _point_triangle_squared(p, a, b, c, ab, ac)
         out[start : start + chunk] = np.sqrt(squared.min(axis=1))
         if nearest is not None:
             nearest[start : start + chunk] = squared.argmin(axis=1)
@@ -3111,9 +3117,9 @@ def measure_rigid_copy_clearance(
                                  cell_candidates, _nearest_triangle_distances)
 
     original = signed(samples)
-    copy = signed(reflected)
     if np.all(np.isnan(original)):
         return math.inf, math.inf
+    copy = signed(reflected)
     orientation = -1.0 if float(np.nanmedian(original)) < 0.0 else 1.0
     original_min = float(np.nanmin(original * orientation))
     copy_min = (

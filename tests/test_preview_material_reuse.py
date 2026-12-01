@@ -123,7 +123,8 @@ def test_composition_reuses_exact_corrected_maps_and_keeps_distinct_ones(tmp_pat
         pixel_overrides=overrides, workers=workers)
     first = next(row for row in result if "a" in row["nodes"])
     latter = next(row for row in result if "b" in row["nodes"])
-    extract.assert_called_once_with(archive, member)
+    extract.assert_called_once()
+    assert extract.call_args.args == (archive, member)
     np.testing.assert_array_equal(cache.cached_pixels(first["key"])[0, 0], [0, 255, 0, 255])
     expected = {"shared": [0, 255, 0, 255], "different": [0, 0, 255, 255], "original": [255, 0, 0, 255]}
     np.testing.assert_array_equal(cache.cached_pixels(latter["key"])[0, 0], expected[second])

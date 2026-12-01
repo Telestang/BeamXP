@@ -7,6 +7,7 @@ from threading import Lock
 
 import numpy as np
 
+from beamxp.core.archive_extraction import ArchiveReaders
 from beamxp.core.texture_cache import PixelReference
 
 
@@ -27,6 +28,7 @@ class MaterialInput:
 class MaterialInputs:
     def __init__(self, archive, cache):
         self.archive, self.cache = archive, cache
+        self.readers = ArchiveReaders()
         self.pending = {}
         self.lock = Lock()
         self.runtime_lock = Lock()
@@ -50,7 +52,7 @@ class MaterialInputs:
         from beamxp.preview_map_specs import normal_encoding
         from mesh_segmentation_transform import beamxp_transform_sym_mesh_POC as assets
 
-        path = assets.extract_archive_member(self.archive, member)
+        path = assets.extract_archive_member(self.archive, member, readers=self.readers)
         return path, normal_encoding(path)
 
     def display(self, spec, check):

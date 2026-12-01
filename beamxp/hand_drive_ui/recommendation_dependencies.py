@@ -4,12 +4,15 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
 from beamxp.jbeam_structure_counterparts import StationaryCounterparts
 from beamxp.jbeam_structures import _rail_mechanisms, _read_graph, _validate_rails
+from beamxp.recommendation_progress import cancel_check
 
+from .recommendation_archives import mesh_archive_stamps, track_shape_reads
 from .recommendation_common import mesh_center
 from .recommendation_geometry import geometry_for_ids, surface_symmetric
 from .recommendation_placement import _mesh_rows
@@ -160,6 +163,8 @@ def _nominate_groups(nodes, rows, root_part, counterparts, mesh_ids, *, seed_gro
 
 def _filter_carrier_consumers(context, nodes, rows, carriers, *, required_meshes=frozenset()):
     """Compare every source vertex with its complete before/after support."""
+    if not carriers and not required_meshes:
+        return (), ()
     from scipy.spatial import cKDTree
 
     from beamxp.core.models import ResolvedMeshPosition
@@ -188,7 +193,8 @@ def _filter_carrier_consumers(context, nodes, rows, carriers, *, required_meshes
             blockers.add(f"Carrier consumer {mesh} has unresolved support.")
             continue
         try:
-            matrix = core.flexbody_row_source_matrix(effective_row_text(row.header, row.effective), (), {})
+            matrix = core.flexbody_row_source_matrix(effective_row_text(row.header, row.effective),
+                                                    source_object=context.objects.get(mesh))
             matrix_key = tuple(tuple(float(value) for value in line) for line in matrix)
             key = mesh, matrix_key
             if key not in cloud_cache:
@@ -375,31 +381,44 @@ def _mount_companions(context, nodes, rows, carriers):
 
 
 def _source_components(context, assembly, configs, center_x):
-    key = (id(assembly), id(context.part_body_index), id(context.preview_by_id), tuple(sorted(configs)), float(center_x))
+    configs = tuple(sorted(configs))
+    key = (id(assembly), id(context.part_body_index), id(context.preview_by_id), mesh_archive_stamps(context),
+           configs, float(center_x))
     cached = getattr(context, "_recommendation_dependency_components", None)
     if cached is not None and cached[0] == key:
         return cached[1]
-    graphs = {}
+    with track_shape_reads() as failures:
+        result = _build_components(context, assembly, configs)
+    if not failures:
+        context._recommendation_dependency_components = key, result
+    return result
+
+
+def _build_components(context, assembly, configs):
     expected_roots = set().union(*assembly.mechanical_steering_sources.values()) if assembly.mechanical_steering_sources else set()
-    for config in sorted(configs):
-        getattr(context, "_recommendation_cancel_check", lambda: None)()
+
+    @lru_cache(maxsize=4)
+    def graph_for(config):
         try:
             selected = core.selected_parts_for_config(context, config)
             positions = core.selected_node_positions_for_config(context, config)
             nodes, rows, documents, repeated, unreadable = _read_graph(core, context, selected, positions)
         except (KeyError, ValueError, TypeError, OSError):
-            continue
+            return None
         if unreadable:
-            continue
+            return None
         # 2026-11-06: Plain Mirror exports x -> -x, independent of the
         # recommender's estimated visual centre. All physical proofs use that
         # exact exported plane; shifted existing Mirrors cannot seed this pass.
-        counterparts = StationaryCounterparts(nodes, rows, excluded_parts={part for part, count in repeated.items() if count != 1}, transform=(-1., 0.))
         roots = {row.part for row in rows if row.section in {"hydros", "torsionHydros"}
                  and row.effective.get("inputSource", "steering") in {"steering", "steering_input"}}
         roots = {root for root in roots & expected_roots if repeated[root] == 1}
         if roots:
-            graphs[config] = nodes, rows, documents, counterparts, roots
+            counterparts = StationaryCounterparts(nodes, rows, excluded_parts={part for part, count in repeated.items() if count != 1}, transform=(-1., 0.))
+            return nodes, rows, documents, counterparts, roots
+
+    completed = {}
+    check = cancel_check(context)
     required = defaultdict(set)
     result = []
     # 2026-11-06: Recommendations are global mesh settings. A carrier needed
@@ -409,15 +428,30 @@ def _source_components(context, assembly, configs, center_x):
     for _iteration in range(16):
         result = []
         discovered = {mesh: set(groups) for mesh, groups in required.items()}
-        for config, (nodes, rows, documents, counterparts, roots) in graphs.items():
-            forced = {mesh for mesh in required if config in assembly.configs(mesh)}
-            source_groups = defaultdict(set)
-            for name, node in nodes.items():
-                for group in node.groups:
-                    source_groups[group].add(name)
+        for config in configs:
+            check()
+            forced = {mesh: frozenset(groups) for mesh, groups in required.items() if config in assembly.configs(mesh)}
+            # 2026-12-01: A new global binding only changes fits that contain
+            # that consumer. Keep their per-root decisions, not a whole JBeam
+            # graph for every trim while waiting for the next consensus pass.
+            previous = completed.get(config)
+            if previous is not None and previous[0] == forced:
+                result.extend(previous[1])
+                continue
+            graph = graph_for(config)
+            if graph is None:
+                completed[config] = forced, ()
+                continue
+            nodes, rows, documents, counterparts, roots = graph
+            start = len(result)
             seed_groups = {group for row in rows if row.section == "flexbodies" and row.effective.get("mesh") in forced
                            for group in core.jbeam_group_names(row.effective.get("[group]:"))
-                           if group in required[row.effective["mesh"]]}
+                           if group in forced[row.effective["mesh"]]} if forced else set()
+            source_groups = defaultdict(set)
+            if seed_groups:
+                for name, node in nodes.items():
+                    for group in node.groups:
+                        source_groups[group].add(name)
             for root in sorted(roots):
                 root_meshes = frozenset(mesh for mesh in assembly.mechanical_steering_meshes
                                         if root in assembly.mechanical_steering_sources.get(mesh, ())
@@ -443,7 +477,7 @@ def _source_components(context, assembly, configs, center_x):
                 dependents = (_shaft_consumers(rows, documents, closure.moving, supported, nodes, counterparts)
                               | _mount_companions(context, nodes, rows, filtered))
                 blockers = tuple(sorted(set(closure.blockers) | set(visual_blockers)))
-                if forced - carriers:
+                if forced.keys() - carriers:
                     blockers += ("Shared carrier lacks complete support in this fitted configuration.",)
                 result.append(DependencyComponent(config, root, root_meshes, carriers, dependents,
                                                    tuple(item.group for item in filtered), closure.moving, blockers))
@@ -453,14 +487,13 @@ def _source_components(context, assembly, configs, center_x):
                 for item in filtered:
                     for mesh in item.meshes:
                         discovered.setdefault(mesh, set()).add(item.group)
+            completed[config] = forced, tuple(result[start:])
         if discovered == required:
             break
         required = defaultdict(set, discovered)
     else:
         result = []
-    value = tuple(result)
-    context._recommendation_dependency_components = key, value
-    return value
+    return tuple(result)
 
 
 def _below_station(context, assembly, mesh, wheel, pedal_heights):

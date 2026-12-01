@@ -158,6 +158,7 @@ class TexturePreparationMixin:
                 # on their neighbours rather than publishing partial results.
                 progressive=False,
                 racing_preview=True,
+                correction_progress=True,
             )
         # 2026-10-26: A queued completion from a cancelled request must not
         # replace a newer attempt, even when both resolve the same sources.
@@ -309,9 +310,17 @@ class TexturePreparationMixin:
                     or getattr(self, 'worker_running', False) or result['source_material_identity'] != _source_identity(scene)):
                 return
             result = {**result, 'source_material_pending': scene.source_material_pending}
-        # 2026-11-08: Do not bind partial originals/corrections or draw progress
-        # from an older progressive request. Only final materials reach the GPU.
+        # 2026-12-01: Progress from the current job only updates text. Partial
+        # material results must not disturb resident GPU maps or the grey mask.
         if result and (result.get("progress_only") or result.get("pending")):
+            if result.get('progress_only') and (event := result.get('correction_progress')) and viewer is not None:
+                from beamxp.build_progress import progress_detail, work_counts
+
+                message = progress_detail(event, *work_counts(event))
+                jobs = result.get('correction_jobs', 1)
+                if jobs > 1:
+                    message = f"Mesh file {result['correction_job'] + 1}/{jobs} · {message}"
+                viewer.set_correction_status(message)
             return
         if result and 'source_material_pending' in result:
             self._preview_pending_meshes = result['source_material_pending'] - getattr(self, '_preview_source_pose_meshes', frozenset())

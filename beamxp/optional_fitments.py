@@ -7,14 +7,16 @@ import hashlib
 import itertools
 import json
 import re
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 from beamxp import transform_helpers
 from beamxp.core import sjson
 from beamxp.optional_cargo_roles import neutral_cargo
 from beamxp.optional_preview_cache import FITMENT_VERSION
+from beamxp.recommendation_progress import cancel_check as recommendation_cancel_check
 
 _VARIABLE = re.compile(r"\$[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 
@@ -121,7 +123,7 @@ def _flatten_components(value, prefix="$components"):
     return result
 
 
-def _source_index(core, context):
+def _source_index(core, context, check=lambda: None):
     key = (3, id(context.part_body_index), len(context.part_body_index),
            tuple((name, variant.pc_path) for name, variant in sorted(context.variants.items())))
     cached = getattr(context, "_optional_fitment_source_index", None)
@@ -129,10 +131,12 @@ def _source_index(core, context):
         return cached[1]
     selected_parts = set()
     for name in sorted(context.variants):
+        check()
         selected_parts.update(_source_selection(core, context, name)[1]["parts"])
     foreign = set()
     if context.source_zip.is_file():
         for path in core.direct_vehicle_files(context.source_zip, context.source_vehicle_id, ".pc"):
+            check()
             if Path(path).stem not in context.variants:
                 pc = normalize_source_pc(core.load_context_pc(context, path))
                 foreign.update(_resolve(core, context, pc)["parts"])
@@ -141,6 +145,7 @@ def _source_index(core, context):
     pending = deque(sorted(selected_parts))
     reachable = set(selected_parts)
     while pending:
+        check()
         part = pending.popleft()
         edges = []
         for slot in core.part_slot_defs_for_context(context, part):
@@ -155,6 +160,7 @@ def _source_index(core, context):
         graph[part] = tuple(edges)
     owners, components, declared = defaultdict(set), {}, {}
     for part in sorted(reachable):
+        check()
         declared[part] = core.part_mesh_names_for_context(context, part)
         found = core.part_body_for_context(context, part)
         raw = transform_helpers.extract_keyed_object(found[0], "components") if found else None
@@ -164,6 +170,7 @@ def _source_index(core, context):
             except (TypeError, ValueError, KeyError):
                 continue
     for part, names in declared.items():
+        check()
         rows = [row for section in ("flexbodies", "props")
                 for row in core.iter_jbeam_table_rows(core.part_named_array_for_context(context, part, section) or "[]")]
         for mesh in names:
@@ -409,9 +416,87 @@ def _can_enable(core, context, selected, owner, wanted, forced, domains):
     return False
 
 
-def _wheel_role_proofs(core, context, index, requested, configs):
+class _FitmentTables:
+    """Read-only source facts shared by trims during one fitment search."""
+
+    def __init__(self, core):
+        # 2026-12-01: Key by the fully resolved table, including slot and
+        # component expressions. Retain only the tables this search consumes.
+        self.owner_dependencies = {}
+        from beamxp.source_analysis_inputs import SourceAnalysisInputs
+        self.inputs = SourceAnalysisInputs(max_entries=512)
+        self.resolved = OrderedDict()
+        rows = self.rows = lru_cache(512)(lambda text: tuple(core.iter_jbeam_table_rows(text)))
+
+        @lru_cache(512)
+        def node_groups(text):
+            return {row["id"]: core.jbeam_group_names(row.get("group")) for row in rows(text)
+                    if isinstance(row.get("id"), str)}
+
+        @lru_cache(512)
+        def requirements(text):
+            groups, nodes = set(), set()
+            for row in rows(text):
+                groups.update(core.jbeam_group_names(row.get("[group]:")))
+                nodes.update(row[field] for field in ("idRef:", "idX:", "idY:") if isinstance(row.get(field), str))
+            return groups, nodes
+
+        self.node_groups = node_groups
+        self.requirements = requirements
+        self.node_variables = lru_cache(512)(_VARIABLE.findall)
+
+        @lru_cache(1024)
+        def matching_nodes(text, groups, nodes):
+            matches = [row for row in rows(text) if row.get("id") in nodes
+                       or groups.intersection(core.jbeam_group_names(row.get("group")))]
+            if matches:
+                # 2026-12-01: Keep every effective field and its table order in
+                # the identity. Identical mounts can span many installation paths.
+                return hashlib.sha256(json.dumps(matches, sort_keys=True, separators=(",", ":"),
+                                                 default=str).encode()).hexdigest()
+
+        self.matching_nodes = matching_nodes
+
+    def resolve(self, core, text, variables):
+        if "$" not in text and "\\" not in text:
+            return text
+        key = text, self.inputs.variable_scope_key(core, (text,), variables)
+        if key in self.resolved:
+            self.resolved.move_to_end(key)
+            return self.resolved[key]
+        resolved = core.resolve_jbeam_row_strings(text, variables)
+        self.resolved[key] = resolved
+        if len(self.resolved) > 512:
+            self.resolved.popitem(last=False)
+        return resolved
+
+
+def _wheel_modifier(core, context, owner):
+    modifiers = core.part_named_array_for_context(context, owner, "pressureWheels")
+    if not modifiers:
+        return False
+    try:
+        table = sjson.decode(modifiers)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(table, list) or not any(isinstance(row, dict) and row for row in table[1:]):
+        return False
+    if any(isinstance(row, list) and row for row in table[1:]):
+        return False
+    found = core.part_body_for_context(context, owner)
+    return not found or not any(transform_helpers.extract_named_array(found[0], section)
+                                for section in ("props", "triggers", "triggers2", "controller", "hydros", "torsionHydros",
+                                                "mirrors", "camerasInternal", "camerasExternal", "cameras"))
+
+
+def _wheel_role_proofs(core, context, index, requested, configs, tables, check):
+    owners = {part for mesh in requested for part in index["owners"].get(mesh, ())}
+    modifiers = sorted(owner for owner in owners if _wheel_modifier(core, context, owner))
+    if not modifiers:
+        return {}
     wheel_groups, wheel_axes, source_rows = set(), set(), defaultdict(set)
     for config in configs:
+        check()
         _pc, selected = _source_selection(core, context, config)
         node_groups, records = {}, []
         for instance in core.selected_part_instances(selected):
@@ -421,12 +506,11 @@ def _wheel_role_proofs(core, context, index, requested, configs):
                 text = core.part_named_array_for_context(context, part, section)
                 if not text:
                     continue
-                text = core.resolve_jbeam_row_strings(text, variables)
-                for row in core.iter_jbeam_table_rows(text):
-                    if section == "nodes" and isinstance(row.get("id"), str):
-                        node_groups[row["id"]] = set(core.jbeam_group_names(row.get("group")))
-                    elif section == "pressureWheels" and isinstance(row.get("name"), str):
-                        records.append((part, row))
+                text = tables.resolve(core, text, variables)
+                if section == "nodes":
+                    node_groups.update(tables.node_groups(text))
+                else:
+                    records.extend((part, row) for row in tables.rows(text) if isinstance(row.get("name"), str))
         for part, row in records:
             axes = {row[key] for key in ("node1:", "node2:") if isinstance(row.get(key), str)}
             if len(axes) != 2 or not axes <= node_groups.keys():
@@ -442,23 +526,7 @@ def _wheel_role_proofs(core, context, index, requested, configs):
     provenance = [{"part": part, "wheel": wheel, "groups": list(groups), "configs": sorted(configs)}
                   for (part, wheel, groups), configs in sorted(source_rows.items())]
     owner_proofs = {}
-    for owner in sorted({part for mesh in requested for part in index["owners"].get(mesh, ())}):
-        modifiers = core.part_named_array_for_context(context, owner, "pressureWheels")
-        if not modifiers:
-            continue
-        try:
-            table = sjson.decode(modifiers)
-        except (ValueError, TypeError):
-            continue
-        if not isinstance(table, list) or len(table) < 2 or not any(isinstance(row, (dict, list)) and row for row in table[1:]):
-            continue
-        if any(isinstance(row, list) and row for row in table[1:]):
-            continue
-        found = core.part_body_for_context(context, owner)
-        if found and any(transform_helpers.extract_named_array(found[0], section)
-                         for section in ("props", "triggers", "triggers2", "controller", "hydros", "torsionHydros",
-                                         "mirrors", "camerasInternal", "camerasExternal", "cameras")):
-            continue
+    for owner in modifiers:
         supported = set(wheel_groups)
         own_nodes = core.part_named_array_for_context(context, owner, "nodes") or "[]"
         for row in core.iter_jbeam_table_rows(own_nodes):
@@ -490,44 +558,41 @@ def _wheel_role_proofs(core, context, index, requested, configs):
     return result
 
 
-def _installation_signature(core, context, selected, owner, route, config, cache):
+def _installation_signature(core, context, selected, owner, route, config, cache, tables, instances, carrier_cache):
     """Only combine source cases whose consulted assembly evidence agrees."""
     location = route[-1][0] if route else "/"
     carrier = location.rstrip("/").rsplit("/", 1)[0] + "/"
     counterpart = core.mirror_lateral_node_id(carrier)
-    instances = core.selected_part_instances(selected)
     selected_paths = selected.get("selected_by_path", {})
     if any(selected_paths.get(path) != part for path, part in route[:-1]):
         return config, tuple(route)
     facts, required_nodes, required_groups = [], set(), set()
-    parent_instances = [instance for instance in instances
-                        if location.startswith(str(instance.get("slot_path") or "/"))]
-    parent_instance = max(parent_instances, key=lambda instance: len(str(instance.get("slot_path") or "/")), default=None)
-    parent_variables = core.part_instance_variable_scope(selected, parent_instance) if parent_instance else {}
-    owner_body = core.part_body_for_context(context, owner)
-    owner_dependencies = set(_VARIABLE.findall(owner_body[0])) if owner_body else set()
+    ancestry = (item for item in instances if location.startswith(item[1]))
+    parent = max(ancestry, key=lambda item: len(item[1]), default=None)
+    parent_variables = parent[3] if parent else {}
+    if owner not in tables.owner_dependencies:
+        owner_body = core.part_body_for_context(context, owner)
+        tables.owner_dependencies[owner] = frozenset(_VARIABLE.findall(owner_body[0])) if owner_body else frozenset()
+    owner_dependencies = tables.owner_dependencies[owner]
     if any(name not in parent_variables and not name.startswith("$components.") for name in owner_dependencies):
         return config, tuple(route)
     owner_fact = ("optional_owner_scope", owner, tuple(sorted((name, parent_variables.get(name)) for name in owner_dependencies)))
     for section in ("flexbodies", "props"):
         text = core.part_named_array_for_context(context, owner, section) or "[]"
-        text = core.resolve_jbeam_row_strings(text, parent_variables)
-        for row in core.iter_jbeam_table_rows(text):
-            required_groups.update(core.jbeam_group_names(row.get("[group]:")))
-            required_nodes.update(value for key, value in row.items()
-                                  if key in {"idRef:", "idX:", "idY:"} and isinstance(value, str))
+        text = tables.resolve(core, text, parent_variables)
+        groups, nodes = tables.requirements(text)
+        required_groups.update(groups)
+        required_nodes.update(nodes)
     if any("$" in value for value in required_groups | required_nodes):
         return config, tuple(route)
-    carrier_key = ("carrier", id(selected), carrier, counterpart,
+    carrier_key = (carrier, counterpart,
                    tuple(sorted(required_groups)), tuple(sorted(required_nodes)))
-    if carrier_key in cache:
-        cached = cache[carrier_key]
+    if carrier_key in carrier_cache:
+        cached = carrier_cache[carrier_key]
         return ((config, tuple(route)) if cached is None else
                 (owner, tuple(route), json.dumps(owner_fact, sort_keys=True, default=str), cached))
-    cache[carrier_key] = None
-    for instance in instances:
-        part = str(instance.get("part_id") or "")
-        path = str(instance.get("slot_path") or "/")
+    carrier_cache[carrier_key] = None
+    for part, path, options, variables in instances:
         if part not in cache:
             found = core.part_body_for_context(context, part)
             body = found[0] if found else ""
@@ -542,36 +607,27 @@ def _installation_signature(core, context, selected, owner, route, config, cache
                     or counterpart and path.startswith(counterpart) or controls)
         if not relevant:
             continue
-        variables = core.part_instance_variable_scope(selected, instance)
         if any(name not in variables and not name.startswith("$components.") for name in dependencies):
             return config, tuple(route)
-        facts.append((path, part, core.part_instance_options(instance),
-                      tuple(sorted((name, variables.get(name)) for name in dependencies))))
+        facts.append((path, part, options, tuple(sorted((name, variables.get(name)) for name in dependencies))))
         for section in ("flexbodies", "props", "triggers2", "triggers"):
             text = core.part_named_array_for_context(context, part, section) or "[]"
-            text = core.resolve_jbeam_row_strings(text, variables)
-            for row in core.iter_jbeam_table_rows(text):
-                required_groups.update(core.jbeam_group_names(row.get("[group]:")))
-                required_nodes.update(value for key, value in row.items()
-                                      if key in {"idRef:", "idX:", "idY:"} and isinstance(value, str))
+            text = tables.resolve(core, text, variables)
+            groups, nodes = tables.requirements(text)
+            required_groups.update(groups)
+            required_nodes.update(nodes)
     # 2026-11-05: A frame or shared group can be owned outside the declaring
     # subtree. Keep its actual source owner and variable scope in the key too.
-    for instance in instances:
-        part = str(instance.get("part_id") or "")
-        variables = core.part_instance_variable_scope(selected, instance)
+    required_nodes, required_groups = frozenset(required_nodes), frozenset(required_groups)
+    for part, path, options, variables in instances:
         text = core.part_named_array_for_context(context, part, "nodes") or "[]"
-        resolved = core.resolve_jbeam_row_strings(text, variables)
-        matches = []
-        for row in core.iter_jbeam_table_rows(resolved):
-            if (row.get("id") in required_nodes
-                    or required_groups.intersection(core.jbeam_group_names(row.get("group")))):
-                matches.append(row)
+        resolved = tables.resolve(core, text, variables)
+        matches = tables.matching_nodes(resolved, required_groups, required_nodes)
         if matches:
-            dependencies = _VARIABLE.findall(text)
-            facts.append((str(instance.get("slot_path") or "/"), part,
-                          core.part_instance_options(instance), tuple(sorted((name, variables.get(name)) for name in dependencies)), matches))
-    encoded = json.dumps(facts, sort_keys=True, separators=(",", ":"), default=str)
-    cache[carrier_key] = encoded
+            dependencies = tables.node_variables(text)
+            facts.append((path, part, options, tuple(sorted((name, variables.get(name)) for name in dependencies)), matches))
+    encoded = hashlib.sha256(json.dumps(facts, sort_keys=True, separators=(",", ":"), default=str).encode()).digest()
+    carrier_cache[carrier_key] = encoded
     return owner, tuple(route), json.dumps(owner_fact, sort_keys=True, default=str), encoded
 
 
@@ -648,7 +704,7 @@ def optional_fitments(core, context, meshes, config_names=(), *, max_attempts=10
     """
     requested = frozenset(str(mesh) for mesh in meshes if mesh in context.objects)
     configs = tuple(sorted(set(config_names) or set(context.variants)))
-    check = cancel_check or getattr(context, "_recommendation_cancel_check", lambda: None)
+    check = cancel_check or recommendation_cancel_check(context)
     check()
     key = fitment_inventory_key(context, requested, configs, max_attempts=max_attempts, max_routes=max_routes,
                                 representative=representative)
@@ -668,10 +724,11 @@ def optional_fitments(core, context, meshes, config_names=(), *, max_attempts=10
             check()
             setattr(context, cache_attr, (key, result))
             return result
-    index = _source_index(core, context)
+    index = _source_index(core, context, check)
     # 2026-11-18: Inactive needs one real placement, including neutral hardware.
     # Recommendation still requires consensus and keeps its role-based exclusions.
-    excluded_roles = {} if representative else _wheel_role_proofs(core, context, index, requested, configs)
+    tables = _FitmentTables(core)
+    excluded_roles = {} if representative else _wheel_role_proofs(core, context, index, requested, configs, tables, check)
     if not representative:
         excluded_roles.update(neutral_cargo(core, context, index, requested - excluded_roles.keys()))
     requested = requested - excluded_roles.keys()
@@ -702,6 +759,14 @@ def optional_fitments(core, context, meshes, config_names=(), *, max_attempts=10
         if representative and requested <= represented:
             break
         source, source_selected = _source_selection(core, context, config)
+        instances = core.selected_part_instances(source_selected)
+        instance_facts = [(str(i.get("part_id") or ""), str(i.get("slot_path") or "/"),
+                           core.part_instance_options(i), core.part_instance_variable_scope(source_selected, i))
+                          for i in instances]
+        paths_by_part = defaultdict(list)
+        for instance in instances:
+            paths_by_part[instance.get("part_id")].append(str(instance.get("slot_path") or "/"))
+        carrier_cache = {}
         base = _canonical_pc(core, context, source, source_selected)
         base_key = json.dumps({key: base.get(key) for key in ("mainPartName", "parts", "vars")},
                               sort_keys=True, separators=(",", ":"))
@@ -732,10 +797,9 @@ def optional_fitments(core, context, meshes, config_names=(), *, max_attempts=10
                     if name in domains and not isinstance(value, (list, dict)) and value not in domains[name]:
                         domains[name].append(value)
 
-            def routes(part, source_selected=source_selected, root=root, wanted=wanted, base=base):
-                existing = [str(instance.get("slot_path") or "/")
-                            for instance in core.selected_part_instances(source_selected)
-                            if instance.get("part_id") == part]
+            def routes(part, source_selected=source_selected, root=root, wanted=wanted, base=base,
+                       paths_by_part=paths_by_part):
+                existing = paths_by_part.get(part)
                 if existing:
                     selected_paths = source_selected.get("selected_by_path", {})
                     return [tuple(sorted(((path, choice) for path, choice in selected_paths.items()
@@ -770,7 +834,8 @@ def optional_fitments(core, context, meshes, config_names=(), *, max_attempts=10
                 [(part, route) for part in sorted(providers) for route in routes(part)])
             fresh_routes = []
             for route in owner_routes:
-                signature = (_installation_signature(core, context, source_selected, owner, route, config, installation_cache),
+                signature = (_installation_signature(core, context, source_selected, owner, route, config, installation_cache,
+                                                     tables, instance_facts, carrier_cache),
                              tuple(sorted(wanted)))
                 if signature not in installations:
                     installations[signature] = config
@@ -786,14 +851,14 @@ def optional_fitments(core, context, meshes, config_names=(), *, max_attempts=10
                 if signature in visited:
                     continue
                 visited.add(signature)
-                pc = _patched_pc(base, overrides)
-                trial_key = json.dumps({key: pc.get(key) for key in ("mainPartName", "parts", "vars")},
-                                       sort_keys=True, separators=(",", ":"))
+                trial_key = json.dumps({"mainPartName": base.get("mainPartName"), "vars": base.get("vars"),
+                                        "parts": base["parts"] | overrides}, sort_keys=True, separators=(",", ":"))
                 trial = trial_cache.get(trial_key)
+                if trial is None and trial_key != base_key and config_attempts >= config_budget:
+                    incomplete.update(wanted)
+                    continue
+                pc = _patched_pc(base, overrides)
                 if trial is None:
-                    if trial_key != base_key and config_attempts >= config_budget:
-                        incomplete.update(wanted)
-                        continue
                     if trial_key == base_key:
                         selected = source_selected
                     else:

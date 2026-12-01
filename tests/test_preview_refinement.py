@@ -11,8 +11,26 @@ import pytest
 from beamxp import hand_drive_core as core
 from beamxp.hand_drive_ui.build_and_preview import BuildAndPreviewMixin
 from beamxp.hand_drive_ui.texture_preparation import TexturePreparationMixin
+from beamxp.hand_drive_ui.worker_handlers import WorkerHandlersMixin
 from beamxp.preview_refinement import prepare_scene
 from beamxp.texture_preparation import LatestTexturePreparation
+
+
+def test_mesh_planning_status_stops_at_layout_handoff_or_a_new_edit():
+    app = WorkerHandlersMixin()
+    app.viewer = Mock()
+    app.mesh_scene_seq = 7
+    app.mesh_scene_running = True
+    app._preview_update_key = (1, 'edit')
+    event = (7, app._preview_update_key, 'Resolving mesh and texture dependencies')
+    app._handle_worker_message('mesh_scene_stage', event)
+    app.viewer.set_correction_status.assert_called_once_with(event[2])
+    app._texture_layout_seq = 7
+    app._handle_worker_message('mesh_scene_stage', event)
+    app._texture_layout_seq = None
+    app._preview_update_key = (1, 'new edit')
+    app._handle_worker_message('mesh_scene_stage', event)
+    assert app.viewer.set_correction_status.call_count == 1
 
 
 @pytest.mark.parametrize('accepted', [False, True])

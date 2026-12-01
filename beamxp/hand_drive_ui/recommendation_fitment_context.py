@@ -15,6 +15,12 @@ from beamxp import mesh_preview, prop_origin_repair
 from beamxp.core import sjson
 from beamxp.optional_fitments import unresolved_placement as _unresolved_placement
 
+from .recommendation_archives import (
+    archive_stamp,
+    retry_shape_error,
+    source_archive_session,
+    track_shape_reads,
+)
 from .recommendation_geometry import NS, _appearance_faces
 from .triggers_workflow import TriggersWorkflowMixin
 
@@ -124,14 +130,6 @@ def _source_nodes_and_groups(core, context, selected, cache):
     return nodes, groups
 
 
-def _file_stamp(path):
-    try:
-        stat = path.stat()
-        return str(path), stat.st_mtime_ns, stat.st_size
-    except OSError:
-        return str(path), None, None
-
-
 def _raw_dae(core, context, obj, source_stamp):
     source = obj.dae_source_zip or context.source_zip
     key = source_stamp, obj.dae_path
@@ -140,9 +138,8 @@ def _raw_dae(core, context, obj, source_stamp):
         cache = context._recommendation_fitment_raw = {}
     if key in cache:
         return cache[key]
-    reader = getattr(context, "_recommendation_dae_reader", None)
-    root = (reader(source, obj.dae_path, source_stamp) if reader is not None
-            else core.parse_dae(source, obj.dae_path)).getroot()
+    with source_archive_session(context) as read:
+        root = read(source, obj.dae_path, source_stamp).getroot()
     # 2026-11-05: Bounds need source vertices only. Keep source sections lazy;
     # optional fitments must not decode UVs/triangles for the whole vehicle.
     geometries = {geometry.get("id"): {"element": geometry}
@@ -309,6 +306,7 @@ def _part_geometry(core, context, arrays, options, variables, nodes, groups, ori
     if key in contributions:
         return contributions[key]
     records, unresolved = [], {}
+    cacheable = True
     for kind, row, mesh, fields, _frame, _bound in specs:
         obj = context.objects.get(mesh)
         if obj is None or not obj.dae_path:
@@ -320,7 +318,7 @@ def _part_geometry(core, context, arrays, options, variables, nodes, groups, ori
         if kind == "flex":
             if not core.flexbody_row_is_bound(row, groups):
                 continue
-            world = core.flexbody_row_source_matrix(row, options, variables)
+            world = core.flexbody_row_source_matrix(row, options, variables, source_object=obj)
         else:
             if not core.prop_row_nodes_present(row, nodes):
                 continue
@@ -345,7 +343,9 @@ def _part_geometry(core, context, arrays, options, variables, nodes, groups, ori
         try:
             geometry = _placed_geometry(core, context, mesh, obj, world, kind, overrides,
                                         stamps[obj.dae_source_zip or context.source_zip])
-        except (OSError, ValueError, KeyError, ParseError, BadZipFile, np.linalg.LinAlgError):
+        except (OSError, ValueError, KeyError, ParseError, BadZipFile, np.linalg.LinAlgError) as exc:
+            if retry_shape_error(exc, obj.dae_source_zip or context.source_zip, obj.dae_path):
+                cacheable = False
             geometry = None
         if geometry is None:
             unresolved[mesh] = "enabled row has no readable placed surface"
@@ -353,8 +353,10 @@ def _part_geometry(core, context, arrays, options, variables, nodes, groups, ori
         record = {"mesh": mesh, "kind": kind, "matrix": world.tolist(), "bounds": geometry["_fitment_preview"]["bounds"]}
         signature = kind, tuple(np.round(world, 10).reshape(-1)), tuple(sorted(overrides.items()))
         records.append((record, signature, geometry))
-    contributions[key] = tuple(records), unresolved
-    return contributions[key]
+    result = tuple(records), unresolved
+    if cacheable:
+        contributions[key] = result
+    return result
 
 
 def _private_context(core, context, witness):
@@ -407,7 +409,7 @@ def _private_context(core, context, witness):
 def fitment_context(core, context, witness):
     """Resolve a witness without any conversion recipe, build or texture work."""
     sources = {obj.dae_source_zip or context.source_zip for obj in context.objects.values()}
-    stamps = {path: _file_stamp(path) for path in sources}
+    stamps = {path: archive_stamp(path) for path in sources}
     stamp = (id(context.objects), id(context.part_body_index),
              tuple(sorted(stamps.values())), str(witness.id), tuple(sorted(witness.targets)))
     cache = getattr(context, "_recommendation_fitment_contexts", None)
@@ -416,6 +418,17 @@ def fitment_context(core, context, witness):
     if stamp in cache:
         cache.move_to_end(stamp)
         return cache[stamp]
+    with track_shape_reads() as failures:
+        result = _build_fitment(core, context, witness, stamps)
+    # 2026-12-01: A temporary read failure must be retried by the next run.
+    if not failures:
+        cache[stamp] = result
+        while len(cache) > 4:
+            cache.popitem(last=False)
+    return result
+
+
+def _build_fitment(core, context, witness, stamps):
     private, config = _private_context(core, context, witness)
     selected = private.selected_parts_cache[config]
     sections = getattr(context, "_recommendation_fitment_sections", None)
@@ -463,11 +476,4 @@ def fitment_context(core, context, witness):
     for mesh in targets - by_mesh.keys():
         unresolved.setdefault(mesh, "no enabled, bound and renderable row in this fitment")
     boxes = tuple(TriggersWorkflowMixin._collect_trigger_boxes(private, (config,)))
-    result = ResolvedFitment(private, config, frozenset(private.preview_by_id), boxes, tuple(instances), unresolved)
-    cache[stamp] = result
-    # 2026-11-05: Raw source data is shared across all witnesses; retain only a
-    # few fully placed contexts so a large optional inventory cannot retain a
-    # separate copy of every whole vehicle at once.
-    while len(cache) > 4:
-        cache.popitem(last=False)
-    return result
+    return ResolvedFitment(private, config, frozenset(private.preview_by_id), boxes, tuple(instances), unresolved)

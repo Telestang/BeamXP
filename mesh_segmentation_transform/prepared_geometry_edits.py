@@ -8,16 +8,17 @@ import numpy as np
 from beamxp.core.temporary_work import temporary_directory
 
 
-def _proposals(sweeps, parts, forced, props, mirrored_children=()):
+def _proposals(sweeps, parts, forced, config, mirrored_children=()):
     from mesh_segmentation_transform.mesh_adoption import propose
 
     selected = {part.key: sweeps[part.key] for part in parts}
-    proposals = propose(selected, forced, props, mirrored_children)
+    proposals = propose(selected, forced, config.adoptable_prop_meshes, mirrored_children,
+                        mesh_part_owners=config.mesh_part_owners, mesh_owner_slots=config.mesh_owner_slots)
     return {child: (host, candidate.candidate_id, np.asarray(transform).tobytes())
             for child, (host, candidate, transform) in proposals.items()}
 
 
-def adapt_geometry(prepared, archive, loaded, parts, texture_parts, config, forced, check, log):
+def adapt_geometry(prepared, archive, loaded, parts, texture_parts, config, forced, check, log, source_digest=None):
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
     from mesh_segmentation_transform.correction_work_cache import SweepCache
     from mesh_segmentation_transform.dae_workers import export_daes
@@ -63,7 +64,7 @@ def adapt_geometry(prepared, archive, loaded, parts, texture_parts, config, forc
     # 2026-11-24: Geometry-only members supply no glyph evidence to the
     # exporter. Their sweeps can still change which host carries a control,
     # including by introducing a competing host. Check both complete graphs.
-    sweeps = SweepCache(loaded)
+    sweeps = SweepCache(loaded, source_digest)
     protected = result.report.get("recipe_material_symbols", {})
     whole = set(result.report.get("recipe_whole_mirrors", ()))
     from mesh_segmentation_transform import racing_texture_export as racing
@@ -75,8 +76,8 @@ def adapt_geometry(prepared, archive, loaded, parts, texture_parts, config, forc
         else:
             rhd.sweep_part(loaded, by_key[key], config, sweeps)
     racing.protect_faces(loaded, sweeps, protected)
-    before = _proposals(sweeps, old_parts, forced, config.adoptable_prop_meshes, protected)
-    after = _proposals(sweeps, parts, forced, config.adoptable_prop_meshes, protected)
+    before = _proposals(sweeps, old_parts, forced, config, protected)
+    after = _proposals(sweeps, parts, forced, config, protected)
     if before != after:
         return None
     kept_files = {Path(row['dae_path']).name for row in kept.values()}

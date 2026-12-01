@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from concurrent.futures import CancelledError, wait
+
+from beamxp.recommendation_progress import recommendation_run
+from beamxp.translation_offsets import finite_offset
+
 from .managed_occupants import is_managed_recommendation
 from .recommendation_engine import build_mode_recommendations
 from .shared import *
@@ -187,7 +192,7 @@ class RecommendationsUIMixin:
         select_all_button.grid(row=0, column=0, sticky="w")
         clear_all_button.grid(row=0, column=1, sticky="w", padx=(6, 0))
         self.apply_recommendations_button.grid(row=0, column=2, sticky="w", padx=(12, 0))
-        ttk.Button(top, text="Close", command=modal.destroy).grid(row=0, column=4, sticky="e")
+        ttk.Button(top, text="Close", command=self._close_recommendations_modal).grid(row=0, column=4, sticky="e")
 
         self.recommendation_status_var = tk.StringVar(value="Finding recommendations...")
         ttk.Label(modal, textvariable=self.recommendation_status_var, padding=(10, 0, 10, 4)).grid(
@@ -256,33 +261,46 @@ class RecommendationsUIMixin:
         self.recommendation_select_all_button = select_all_button
         self.recommendation_clear_all_button = clear_all_button
 
-        def closed() -> None:
-            self.recommendation_seq += 1
-            self.recommendation_modal = None
-            self._tree_sort.pop(tree, None)
-            self._tree_heading_text.pop(tree, None)
-            self.recommendation_tree = None
-            self.recommendation_rows = {}
-            modal.destroy()
-
-        modal.protocol("WM_DELETE_WINDOW", closed)
-        modal.bind("<Escape>", lambda _event: closed())
+        modal.protocol("WM_DELETE_WINDOW", self._close_recommendations_modal)
+        modal.bind("<Escape>", lambda _event: self._close_recommendations_modal())
         self._place_modal_on_app_monitor(modal)
 
-        # 2026-09-15: Reuse completed boxes; a still-pending scan is performed
-        # by the recommendation worker rather than silently omitting triggers.
         config_names = tuple(self._selected_variant_names())
+        scope = (id(self.context), config_names)
         cached = self._trigger_box_cache
-        boxes = ([dict(box) for box in cached[1]]
-                 if cached is not None and cached[0] == (id(self.context), config_names) else None)
-        worker = threading.Thread(
-            target=self._recommendations_worker,
-            args=(seq, self.context, object_ids, config_names, boxes),
-            daemon=True,
-        )
-        worker.start()
+        boxes = cached[1] if cached is not None and cached[0] == scope else None
+        if boxes is None:
+            self._ensure_trigger_data()
+        pending = getattr(self, "_trigger_data_future", None)
+        trigger_scan = pending[1] if boxes is None and pending is not None and pending[0] == scope else None
+        self._start_recommendation_scan(seq, self.context, object_ids, config_names, boxes, trigger_scan)
         modal.grab_set()
         modal.focus_set()
+
+    def _start_recommendation_scan(self, *args):
+        # 2026-12-01: A reopened review waits for its cancelled predecessor to
+        # release shared geometry and fitment workers before starting another.
+        pool = getattr(self, "_recommendation_executor", None)
+        if pool is None:
+            pool = self._recommendation_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recommendations")
+        jobs = [job for job in getattr(self, "_recommendation_jobs", ()) if not job.done()]
+        jobs.append(pool.submit(self._recommendations_worker, *args))
+        self._recommendation_jobs = jobs
+
+    def _close_recommendations_modal(self):
+        self.recommendation_seq += 1
+        for job in getattr(self, "_recommendation_jobs", ()):
+            job.cancel()
+        if writer := getattr(self, "_recommendation_rows_writer", None):
+            writer.cancel()
+        tree = self.recommendation_tree
+        self._tree_sort.pop(tree, None)
+        self._tree_heading_text.pop(tree, None)
+        if self.recommendation_modal is not None and self.recommendation_modal.winfo_exists():
+            self.recommendation_modal.destroy()
+        self.recommendation_modal = None
+        self.recommendation_tree = None
+        self.recommendation_rows = {}
 
     def _recommendations_worker(
         self,
@@ -291,14 +309,35 @@ class RecommendationsUIMixin:
         object_ids: list[str],
         config_names: tuple[str, ...] = (),
         trigger_boxes: list[dict[str, object]] | None = None,
+        trigger_scan=None,
     ) -> None:
+        def check():
+            if (seq != self.recommendation_seq or context is not self.context
+                    or getattr(self, "_closing", False) or getattr(self, "model_load_busy", False)):
+                raise CancelledError()
+
+        def progress(message):
+            check()
+            self.worker_queue.put(("recommendations_progress", (seq, message)))
+
         try:
-            if trigger_boxes is None:
-                trigger_boxes = self._collect_trigger_boxes(context, config_names)
-            recommendations = build_mode_recommendations(
-                context, object_ids, config_names, trigger_boxes
-            )
+            with recommendation_run(check, progress):
+                check()
+                if trigger_boxes is None:
+                    progress("Resolving fitted trigger boxes...")
+                    if trigger_scan is not None:
+                        while not trigger_scan.done():
+                            check()
+                            wait((trigger_scan,), timeout=.1)
+                        trigger_boxes = trigger_scan.result()[0]
+                    else:
+                        trigger_boxes = self._collect_trigger_boxes(context, config_names)
+                progress("Checking fitted meshes and transforms...")
+                recommendations = build_mode_recommendations(context, object_ids, config_names, trigger_boxes)
+                check()
             self.worker_queue.put(("recommendations_success", (seq, context, recommendations)))
+        except CancelledError:
+            return
         except Exception as exc:
             self.worker_queue.put(("recommendations_error", (seq, exc)))
 
@@ -325,17 +364,28 @@ class RecommendationsUIMixin:
         trigger_modes = core.trigger_mode_map(self.conversion)
         for index, recommendation in enumerate(recommendations):
             row_id = f"rec_{index}"
-            self.recommendation_rows[row_id] = recommendation
             object_id = recommendation["object_id"]
             source_id = recommendation.get("source_id", "")
             kind = str(recommendation.get("kind") or "single")
             current = self._recommendation_current_label(recommendation, trigger_modes=trigger_modes)
             offset = recommendation.get("offset")
+            offset_label = "" if offset is None else f"{float(offset):+.3f}"
+            if (recommendation.get("wheel_station_auto") and recommendation["mode"] == core.MODE_TRANSLATE
+                    and offset is None and self._get_part_setting(object_id, "mode", None) == core.MODE_TRANSLATE):
+                stored = finite_offset(self._get_part_setting(object_id, "translateOffset", None))
+                if stored < 0:
+                    # 2026-11-30: Only an accepted dialog row may reset a saved
+                    # wheel offset. Automatic application also uses the source rows.
+                    recommendation = dict(recommendation, reset_move_x=True, reason=(
+                        "The saved offset moves the fitted wheel outward. Auto follows the steering displacement."))
+                    current = f"{current} ({stored:+.3f})"
+                    offset_label = "Auto"
+            self.recommendation_rows[row_id] = recommendation
             # A row the evidence could only half answer is offered rather than
             # applied: Select All still takes it, but Apply Selected on a fresh
             # modal does not.
             selected = ("—" if kind == "seat_review" else
-                        "N" if recommendation.get("confidence") == "low" else "Y")
+                        "N" if recommendation.get("confidence") == "low" or recommendation.get("reset_move_x") else "Y")
             label = (
                 str(object_id)
                 if kind == "trigger"
@@ -350,7 +400,7 @@ class RecommendationsUIMixin:
                     label,
                     labels[source_id] if source_id else "",
                     "Y" if recommendation.get("equivalent") else "N",
-                    "" if offset is None else f"{float(offset):+.3f}",
+                    offset_label,
                     current,
                     recommendation.get("reason", ""),
                 )
@@ -473,7 +523,6 @@ class RecommendationsUIMixin:
 
         summary = self._apply_recommendations(selected_rows)
 
-        self._invalidate_trigger_cache()
         self._refresh_parts()
         self._refresh_slots()
         self._refresh_triggers()
@@ -481,14 +530,7 @@ class RecommendationsUIMixin:
         self._refresh_variants()
         self._schedule_variant_detection()
         self._update_detail()
-        if self.recommendation_modal is not None and self.recommendation_modal.winfo_exists():
-            self.recommendation_modal.destroy()
-        self.recommendation_modal = None
-        if self.recommendation_tree is not None:
-            self._tree_sort.pop(self.recommendation_tree, None)
-            self._tree_heading_text.pop(self.recommendation_tree, None)
-        self.recommendation_tree = None
-        self.recommendation_rows = {}
+        self._close_recommendations_modal()
         self.status_var.set(summary)
 
     def _apply_recommendations(self, selected_rows: list[dict[str, object]]) -> str:
@@ -589,6 +631,8 @@ class RecommendationsUIMixin:
                 self._apply_single_part_mode(object_id, mode)
                 applied += 1
             if mode in {core.MODE_TRANSLATE, core.MODE_MIRROR}:
+                if recommendation.get("reset_move_x"):
+                    self._part_settings(object_id)["translateOffset"] = None
                 for axis in ("X", "Y", "Z"):
                     offset = recommendation.get("offset" if axis == "X" else "offset" + axis)
                     if offset is not None:

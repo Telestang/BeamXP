@@ -135,14 +135,7 @@ class RuntimeDisplayUvFlipTests(unittest.TestCase):
             ("ardente_gauges_screen-material",),
         )
 
-    def test_one_binding_walks_the_document_once(self) -> None:
-        """2026-09-04: it walked it per call, and the callers ask constantly.
-
-        ``material_symbols_for_binding`` iterates every element in the DAE.
-        The export asks once per binding per texture job -- profiled at 903
-        calls for 13 distinct answers on the ardente -- so the answer is held
-        on ``loaded``, whose tree is read-only for its lifetime.
-        """
+    def test_all_material_bindings_share_one_document_walk(self) -> None:
         loaded, _sweep = _screens_fixture()
         binding = SimpleNamespace(
             dae_material="ardente_gps_screen",
@@ -167,9 +160,17 @@ class RuntimeDisplayUvFlipTests(unittest.TestCase):
                     material_key="ardente_gauges_screen",
                 ),
             )
+            fallback = rhd.material_symbols_for_binding(
+                loaded, SimpleNamespace(dae_material="missing", material_key="ardente_gauges_screen"),
+            )
+            missing = rhd.material_symbols_for_binding(
+                loaded, SimpleNamespace(dae_material="", material_key="missing"),
+            )
         self.assertEqual(first, ("ardente_gps_screen-material",))
         self.assertEqual(second, first)
         self.assertEqual(third, first)
+        self.assertEqual(fallback, ("ardente_gauges_screen-material",))
+        self.assertEqual(missing, ())
         self.assertEqual(len(walks), 1, "the document was walked more than once")
 
     def test_a_different_binding_is_not_served_from_the_cache(self) -> None:

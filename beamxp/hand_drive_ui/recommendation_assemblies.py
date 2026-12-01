@@ -11,10 +11,12 @@ import json
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
+from itertools import combinations
 
 import numpy as np
 
 from beamxp.core import sjson
+from beamxp.recommendation_progress import cancel_check
 
 from .recommendation_common import mesh_center, prop_func_role
 from .recommendation_geometry import (
@@ -214,7 +216,9 @@ def assembly_evidence(context, config_names=()):
     part_configs, meshes_by_part = defaultdict(set), defaultdict(set)
     panels, remote_parts, mechanical_roots = {}, set(), defaultdict(set)
     console_mounts = {}
+    check = cancel_check(context)
     for config in configs or ("",):
+        check()
         if config:
             try:
                 selected = core.selected_parts_for_config(context, config)
@@ -519,47 +523,71 @@ def _refine_controls(evidence, available, rows, target_ids=None):
         })}
 
 
+def _fitted_visual_groups(declarations):
+    # 2026-12-01: A part's declaration can vary by trim. Reuse a support
+    # decision only for configurations with exactly the same fitted rows.
+    common = declarations[0].configs
+    if all(fact.configs == common for fact in declarations):
+        if common:
+            yield declarations, common
+        return
+    fitted = defaultdict(list)
+    for index, fact in enumerate(declarations):
+        for config in fact.configs:
+            fitted[config].append(index)
+    groups = defaultdict(set)
+    for config, indices in fitted.items():
+        groups[tuple(indices)].add(config)
+    for indices, configs in groups.items():
+        yield [declarations[i] for i in indices], configs
+
+
 def _assembly_edges(evidence, available, rows):
     edges = defaultdict(set)
     single = {mesh for mesh in available if _single_instance(evidence, mesh)}
-    for config, declarations in _scoped_declarations(evidence, available).items():
-        owners = defaultdict(list)
-        for fact in declarations:
+    owners = defaultdict(list)
+    moving_configs = defaultdict(set)
+    for mesh in available:
+        moving = rows.get(mesh, {}).get("mode", core.MODE_SKIP) != core.MODE_SKIP
+        for fact in evidence.declarations_by_mesh.get(mesh, ()):
             owners[fact.part].append(fact)
-        moving_nodes = set().union(*(fact.owned_nodes for fact in declarations
-                                    if rows.get(fact.mesh, {}).get("mode", core.MODE_SKIP) != core.MODE_SKIP))
-        for part, visuals in owners.items():
+            if moving:
+                for node in fact.owned_nodes:
+                    moving_configs[node].add(fact.configs)
+    for part, declarations in owners.items():
+        for visuals, configs in _fitted_visual_groups(declarations):
             if any(d.repeated_owner or d.unresolved for d in visuals):
                 continue
             flexes = [d for d in visuals if d.section == "flexbodies"]
-            for host in flexes:
-                if not 3 <= len(host.nodes) <= 32 or host.nodes != host.owned_nodes:
-                    continue
-                same = [d for d in flexes if d.nodes == host.nodes]
+            supports = {d.nodes for d in flexes if 3 <= len(d.nodes) <= 32 and d.nodes == d.owned_nodes}
+            for support in supports:
+                same = [d for d in flexes if d.nodes == support]
                 if len({d.mesh for d in same}) > 8:
                     continue
-                if len(host.nodes) <= 8:
-                    same.extend(d for d in visuals if d.section == "props" and len(d.nodes) == 3 and d.nodes <= host.nodes)
-                _connect(edges, [d for d in same if d.mesh in single], config, "complete_owned_support", part)
+                if len(support) <= 8:
+                    same.extend(d for d in visuals if d.section == "props" and len(d.nodes) == 3 and d.nodes <= support)
+                _connect(edges, [d for d in same if d.mesh in single], configs, "complete_owned_support", part)
             signatures = {(d.nodes, d.owned_nodes) for d in visuals}
             if (2 <= len({d.mesh for d in visuals}) <= 8 and len(flexes) == len(visuals)
                     and len(signatures) == 1):
                 support, owned = next(iter(signatures))
                 parent = support - owned
-                if 3 <= len(owned) <= 32 and parent and not parent & moving_nodes:
-                    _connect(edges, [d for d in visuals if d.mesh in single], config, "owned_support_with_stationary_parent", part)
+                if 3 <= len(owned) <= 32 and parent:
+                    stationary = set(configs)
+                    for node in parent:
+                        for moving_scope in moving_configs.get(node, ()):
+                            stationary.difference_update(moving_scope)
+                    if stationary:
+                        _connect(edges, [d for d in visuals if d.mesh in single], stationary,
+                                 "owned_support_with_stationary_parent", part)
     return edges
 
 
-def _connect(edges, declarations, config, rule, owner):
-    for left in declarations:
-        for right in declarations:
-            if left.mesh >= right.mesh:
-                continue
-            roles = {prop_func_role(frozenset({d.func})) for d in (left, right)} - {""}
-            if len(roles) > 1:
-                continue
-            edges[(left.mesh, right.mesh, rule, owner)].add(config)
+def _connect(edges, declarations, configs, rule, owner):
+    roles = sorted((d.mesh, prop_func_role(frozenset({d.func}))) for d in declarations)
+    for (left, left_role), (right, right_role) in combinations(roles, 2):
+        if left != right and not (left_role and right_role and left_role != right_role):
+            edges[(left, right, rule, owner)].update(configs)
 
 
 def _propagate(evidence, available, rows, target_ids=None):

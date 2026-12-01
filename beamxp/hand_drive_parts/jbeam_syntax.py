@@ -580,10 +580,12 @@ def prop_row_position(
     node_positions: dict[str, tuple[float, float, float]],
     inherited_options: Iterable[str] = (),
 ) -> tuple[float, float, float] | None:
-    global_translation = vector_from_row(row, "baseTranslationGlobal")
-    if global_translation is not None:
-        return pos_after_node_transforms(row, global_translation, inherited_options)
+    anchor = prop_row_pivot_position(row, node_positions, None, inherited_options)
+    if anchor is not None:
+        return anchor
 
+    # 2026-11-30: Meshless inventory entries have no authored pivot. Retain
+    # the reference-node fallback when no explicit placement can be resolved.
     strings = re.findall(r'"((?:[^"\\]|\\.)*)"', row)
     if len(strings) < 5:
         return None
@@ -594,27 +596,7 @@ def prop_row_position(
     if ref_pos is None:
         return None
     local_translation = vector_from_row(row, "baseTranslation") or (0.0, 0.0, 0.0)
-    if len(strings) < 5:
-        return ref_pos
-    id_x, id_y = strings[3], strings[4]
-    x_pos = node_positions.get(id_x)
-    y_pos = node_positions.get(id_y)
-    if x_pos is None or y_pos is None:
-        position = (
-            ref_pos[0] + local_translation[0],
-            ref_pos[1] + local_translation[1],
-            ref_pos[2] + local_translation[2],
-        )
-        return pos_after_node_transforms(row, position, inherited_options)
-
-    axis_x = vector_subtract(x_pos, ref_pos)
-    axis_y = vector_subtract(y_pos, ref_pos)
-    axis_z = normalize_vector(cross_product(axis_y, axis_x))
-    position = (
-        ref_pos[0] + axis_x[0] * local_translation[0] + axis_y[0] * local_translation[1] + axis_z[0] * local_translation[2],
-        ref_pos[1] + axis_x[1] * local_translation[0] + axis_y[1] * local_translation[1] + axis_z[1] * local_translation[2],
-        ref_pos[2] + axis_x[2] * local_translation[0] + axis_y[2] * local_translation[1] + axis_z[2] * local_translation[2],
-    )
+    position = tuple(ref_pos[i] + local_translation[i] for i in range(3))
     return pos_after_node_transforms(row, position, inherited_options)
 
 
@@ -984,6 +966,7 @@ def resolve_jbeam_value(value: str, variables: dict[str, object] | None = None) 
 
 
 _JBEAM_STRING_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
+_JBEAM_KEY_SUFFIX_RE = re.compile(r"\s*:")
 
 
 def resolve_jbeam_row_strings(
@@ -991,13 +974,19 @@ def resolve_jbeam_row_strings(
     variables: dict[str, object] | None = None,
 ) -> str:
     """Resolve dynamic strings/numbers inside one JBeam table row."""
+    # 2026-12-01: Only a value whose decoded first character is '$' can
+    # resolve. Static node and mesh tables are shared by many configurations.
+    if '"$' not in row and r'"\u0024' not in row:
+        return row
     variables = variables or {}
 
     def replace(match: re.Match[str]) -> str:
         raw = match.group(0)
+        if not raw.startswith(('"$', r'"\u0024')):
+            return raw
         # A quoted token followed by a colon is an object key, not a value.
         # Slot-variable names such as "$prefix" must remain keys.
-        if re.match(r"\s*:", row[match.end():]):
+        if _JBEAM_KEY_SUFFIX_RE.match(row, match.end()):
             return raw
         try:
             decoded = json.loads(raw)
@@ -1140,12 +1129,14 @@ def indexed_resolved_rows(array_text, variables=None):
                 yield index, resolved
 
 
+@lru_cache(maxsize=512)
 def _section_node_transform_rows(array_text: str) -> dict[int, str]:
     # 2026-11-16: common/jbeam/tableSchema.lua/processJbeamTableRow copies
     # section options into each row, then shallow-merges inline options.
     # meshs.lua/process and nodeBeam.lua/processNodes consume those transforms.
     # Dropping the standalone dict lost the Percheron rear spare's 5.1 m offset.
-    if not NODE_TRANSFORM_KEY_RE.search(array_text):
+    flex_pose_fields = ("pos", "rot", "scale") if '"[group]:"' in array_text else ()
+    if not NODE_TRANSFORM_KEY_RE.search(array_text) and not any(f'"{key}"' in array_text for key in flex_pose_fields):
         return {}
     transformed: dict[int, str] = {}
     defaults: dict[str, object] = {}
@@ -1153,10 +1144,10 @@ def _section_node_transform_rows(array_text: str) -> dict[int, str]:
     for start, end in _active_top_level_spans(array_text, modifiers=True):
         entry = array_text[start:end]
         if entry.startswith("{"):
-            if NODE_TRANSFORM_KEY_RE.search(entry):
+            if NODE_TRANSFORM_KEY_RE.search(entry) or any(f'"{key}"' in entry for key in flex_pose_fields):
                 options = parse_beamng_json(entry, label="section node transforms")
                 defaults.update({key: value for key, value in options.items()
-                                 if node_transform_kind(key) is not None})
+                                 if node_transform_kind(key) is not None or key in flex_pose_fields})
             continue
         if header_size is None:
             header_size = len(sjson.decode(entry))
@@ -1877,14 +1868,16 @@ def prop_frame_axes(
     y_pos = node_positions.get(strings[4])
     if ref_pos is None or x_pos is None or y_pos is None:
         return None
-    axis_x = normalize_vector(vector_subtract(x_pos, ref_pos))
-    seed = normalize_vector(vector_subtract(y_pos, ref_pos))
-    axis_z = normalize_vector(cross_product(seed, axis_x))
-    if axis_x == (0.0, 0.0, 0.0) or axis_z == (0.0, 0.0, 0.0):
+    # 2026-11-30: meshs.lua/translationWorldToPropAxis preserves the two
+    # original node directions. Native getBaseTranslationGlobal() uses metre
+    # axes for mesh props and proportional X/Y axes for light props.
+    axis_x = vector_subtract(x_pos, ref_pos)
+    axis_y = vector_subtract(y_pos, ref_pos)
+    axis_z = normalize_vector(cross_product(axis_y, axis_x))
+    if axis_z == (0.0, 0.0, 0.0):
         return None
-    axis_y = normalize_vector(cross_product(axis_x, axis_z))
-    if axis_y == (0.0, 0.0, 0.0):
-        return None
+    if strings[1] not in {"SPOTLIGHT", "POINTLIGHT"}:
+        axis_x, axis_y = normalize_vector(axis_x), normalize_vector(axis_y)
     return ref_pos, axis_x, axis_y, axis_z
 
 
@@ -1900,7 +1893,7 @@ def prop_row_pivot_position(
     Engine rule, verified against an in-game dump of getBaseTranslationGlobal()
     for every prop of the stock sunburst2 rally config:
       1. row has baseTranslationGlobal -> that value verbatim;
-      2. row has baseTranslation      -> refNode + normalizedFrame * baseTranslation
+      2. row has baseTranslation      -> refNode + translationAxes * baseTranslation
                                          (the mesh pivot contributes nothing);
       3. neither                      -> the mesh's authored DAE pivot (identity rest).
     Hand conversion must mirror/translate this position.
@@ -2006,13 +1999,65 @@ def flexbody_row_matrix(
     return matrix
 
 
+# 2026-12-01: meshs.lua/processFlexbodies tests ~= nil before selecting its
+# zero position/rotation or unit scale when the supplied field is false.
+_FLEXBODY_POSE = re.compile(r'"(?:pos|rot|scale)"\s*:\s*(?:\{|false\b)')
+
+
 def flexbody_row_source_matrix(
     row: str,
     inherited_options: Iterable[str] = (),
     variables: dict[str, float] | None = None,
+    source_object: DaeObject | None = None,
 ) -> list[list[float]]:
-    matrix = flexbody_row_matrix(row, variables)
+    inherited_options = tuple(inherited_options)
+    row = _flexbody_slot_pose(row, inherited_options)
     ops = node_transform_ops(node_transform_source_texts(row, inherited_options), variables)
+    rest = getattr(source_object, "flexbody_bind_frames", None)
+    initialized = bool(ops) or bool(_FLEXBODY_POSE.search(row))
+    if not initialized:
+        return [list(line) for line in rest[0]] if rest is not None else identity_matrix()
+    matrix = _flexbody_node_placement(flexbody_row_matrix(row, variables), row, variables, ops)
+    if rest is not None:
+        # 2026-11-30: meshs.lua/processFlexbodies calls setInitialTransformation
+        # only when pos, rot or scale exists (including explicit zero). Native
+        # rest vertices from a 30-row probe give S*v for bare rows; setting any
+        # field gives J*inverse(A)*S*v, with A the rigid shape pose and S its
+        # baked scale. Our input clouds and scene nodes already include A.
+        return multiply_matrix(matrix, rest[1])
+    return matrix
+
+
+def _flexbody_slot_pose(row, inherited_options):
+    # 2026-11-30: slotSystem.unifyParts inserts the fitted slot options as
+    # section defaults. Closer slots override their ancestors, then the row
+    # overrides the slot, including empty-string resets.
+    defaults = _inherited_flexbody_pose(inherited_options)
+    if not defaults:
+        return row
+    values = sjson.decode(row)
+    inline = values[-1] if values and isinstance(values[-1], dict) else {}
+    defaults = {**defaults, **inline}
+    if values and isinstance(values[-1], dict):
+        values[-1] = defaults
+    else:
+        values.append(defaults)
+    return encode_beamng_json(values)
+
+
+@lru_cache(maxsize=512)
+def _inherited_flexbody_pose(inherited_options):
+    keys = ("pos", "rot", "scale")
+    defaults = {}
+    for option in inherited_options:
+        if any(f'"{key}"' in option for key in keys):
+            parsed = sjson.decode(option)
+            if isinstance(parsed, dict):
+                defaults.update({key: parsed[key] for key in keys if key in parsed})
+    return defaults
+
+
+def _flexbody_node_placement(matrix, row, variables, ops):
     if not ops:
         return matrix
     if not has_node_rotations(ops):
@@ -2039,4 +2084,4 @@ def flexbody_row_source_matrix(
         composed = multiply_matrix(composed, next_matrix)
     return composed
 
-__all__ = ['_active_top_level_spans', '_section_node_transform_rows', 'load_resolver_inputs', 'load_common_jbeam_texts', 'slot_demand_types', 'reachable_common_part_index', 'extract_node_positions_from_array', 'build_node_position_index', 'build_part_body_index', 'TOP_LEVEL_STRING_RE', 'iter_top_level_rows', 'iter_active_top_level_rows', 'split_top_level_values', 'quoted_string_value', 'trailing_options_object', 'extract_slot_defs', 'part_fits_slot', 'vector_from_row', 'prop_row_position', 'part_information_name', 'collect_prop_only_objects', 'flexbody_row_mesh', 'NODE_TRANSFORM_KEY_RE', 'approximate_expression_number', '_EXPR_NAMESPACE', '_EXPR_VAR_RE', '_lua_truthy', '_split_top_level_lua_concat', '_safe_jbeam_ast_eval', '_evaluate_lua_expression', 'resolve_jbeam_value', '_JBEAM_STRING_TOKEN_RE', 'resolve_jbeam_row_strings', 'expression_alternatives', 'resolve_jbeam_row_alternatives', 'iter_resolved_rows', 'indexed_resolved_rows', 'drop_disabled_rows', 'evaluate_jbeam_expression', 'expression_number', 'parse_part_variable_defs', 'parse_slot_variable_overrides', '_deep_merge_into', 'collect_components', 'flatten_component_values', 'build_part_variable_scopes', 'build_part_instance_variable_scopes', 'object_number_property', 'node_transform_kind', 'node_transform_ops', 'node_op_indices', 'node_rotate_matrix3', 'has_node_rotations', 'node_translation_offset', 'matrix4_from_matrix3', 'inverse_affine_matrix', 'node_transform_matrix', 'node_transform_source_texts', 'pos_after_node_transforms', 'pos_before_node_transforms', 'pos_rot_before_node_transforms', 'prop_row_global_rotation_matrix', 'mirrored_prop_global_rotation', 'prop_frame_axes', 'prop_row_pivot_position', 'prop_display_anchor', 'matrix4_with_rotation_translation', 'prop_row_source_matrix', 'flexbody_row_matrix', 'flexbody_row_source_matrix']
+__all__ = ['_flexbody_slot_pose', '_active_top_level_spans', '_section_node_transform_rows', 'load_resolver_inputs', 'load_common_jbeam_texts', 'slot_demand_types', 'reachable_common_part_index', 'extract_node_positions_from_array', 'build_node_position_index', 'build_part_body_index', 'TOP_LEVEL_STRING_RE', 'iter_top_level_rows', 'iter_active_top_level_rows', 'split_top_level_values', 'quoted_string_value', 'trailing_options_object', 'extract_slot_defs', 'part_fits_slot', 'vector_from_row', 'prop_row_position', 'part_information_name', 'collect_prop_only_objects', 'flexbody_row_mesh', 'NODE_TRANSFORM_KEY_RE', 'approximate_expression_number', '_EXPR_NAMESPACE', '_EXPR_VAR_RE', '_lua_truthy', '_split_top_level_lua_concat', '_safe_jbeam_ast_eval', '_evaluate_lua_expression', 'resolve_jbeam_value', '_JBEAM_STRING_TOKEN_RE', 'resolve_jbeam_row_strings', 'expression_alternatives', 'resolve_jbeam_row_alternatives', 'iter_resolved_rows', 'indexed_resolved_rows', 'drop_disabled_rows', 'evaluate_jbeam_expression', 'expression_number', 'parse_part_variable_defs', 'parse_slot_variable_overrides', '_deep_merge_into', 'collect_components', 'flatten_component_values', 'build_part_variable_scopes', 'build_part_instance_variable_scopes', 'object_number_property', 'node_transform_kind', 'node_transform_ops', 'node_op_indices', 'node_rotate_matrix3', 'has_node_rotations', 'node_translation_offset', 'matrix4_from_matrix3', 'inverse_affine_matrix', 'node_transform_matrix', 'node_transform_source_texts', 'pos_after_node_transforms', 'pos_before_node_transforms', 'pos_rot_before_node_transforms', 'prop_row_global_rotation_matrix', 'mirrored_prop_global_rotation', 'prop_frame_axes', 'prop_row_pivot_position', 'prop_display_anchor', 'matrix4_with_rotation_translation', 'prop_row_source_matrix', 'flexbody_row_matrix', 'flexbody_row_source_matrix']

@@ -17,6 +17,13 @@ settings; inference never reads the user's saved transform recipe.
 
 from __future__ import annotations
 
+from copy import deepcopy
+
+from beamxp.core.work_cache import WorkCache
+from beamxp.optional_preview_cache import FITMENT_VERSION, INVENTORY_VERSION, record_key
+from beamxp.recommendation_progress import cancel_check, report
+
+from .recommendation_cache import recommendation_source_key
 from .recommendation_common import (
     ASSEMBLY_GAP,
     ASSEMBLY_MESH_LIMIT,
@@ -88,6 +95,8 @@ def _driver_side(context: core.VehicleContext, steering_ids: set[str], center_x:
     """
     offsets = []
     for object_id in steering_ids:
+        if not context.objects[object_id].dae_path:
+            continue
         center = mesh_center(context, object_id)
         if center is not None:
             offsets.append(center[0] - center_x)
@@ -199,6 +208,8 @@ def _steering_reference(
     """
     rims: list[tuple[float, str]] = []
     for object_id in steering_ids:
+        if not context.objects[object_id].dae_path:
+            continue
         bounds = mesh_bounds_x(context, object_id)
         if bounds is not None:
             rims.append((abs(bounds[1] - bounds[0]), object_id))
@@ -328,6 +339,8 @@ def _move_offset(
     center_x: float,
     side: int,
     delta: float,
+    *,
+    wheel_station: bool = False,
 ) -> float | None:
     """The Move X this mesh wants, or None to inherit the shared delta.
 
@@ -389,12 +402,34 @@ def _move_offset(
     high -= center_x
     # low + high is twice the assembly's centre, signed in world space; the
     # side flips it into the conversion's own direction.
-    signed = (low + high) * side
+    # 2026-11-30: A fitted wheel defines its own driver's side. Its travel
+    # toward the opposite station is positive in either source layout.
+    signed = abs(low + high) if wheel_station else (low + high) * side
     if signed * delta <= 0.0:
         return round(signed, 3)  # the shared delta points the wrong way
     if abs(signed - delta) > max(OFFSET_SIGNIFICANCE, abs(delta) * 0.5):
         return round(signed, 3)
     return None
+
+
+def _fitted_wheel_station(context, evidence, steering_ids, configs_by_mesh):
+    """Steering props sharing their fitted wheel's reference frame in every fitment."""
+    by_config = {}
+    for mesh in steering_ids:
+        if "steering" in evidence.funcs(mesh) and context.objects[mesh].dae_path:
+            fitments = configs_by_mesh.get(mesh, ()) if configs_by_mesh is not None else (None,)
+            for config in fitments:
+                by_config.setdefault(config, set()).add(mesh)
+    station, elsewhere = set(), set()
+    for fitted in {frozenset(meshes) for meshes in by_config.values()}:
+        rim = _steering_reference(context, fitted)
+        frames = evidence.prop_frames.get(rim)
+        for mesh in fitted:
+            if mesh == rim or (frames and frames == evidence.prop_frames.get(mesh)):
+                station.add(mesh)
+            else:
+                elsewhere.add(mesh)
+    return station - elsewhere
 
 
 def build_mode_recommendations(
@@ -406,11 +441,40 @@ def build_mode_recommendations(
     """2026-11-05: Evaluate selected and optional parts in valid source fitments."""
     from beamxp.source_analysis_inputs import source_analysis_inputs
 
+    from .recommendation_archives import source_archive_session, track_shape_reads
     from .recommendation_optional import include_optional_recommendations
+
+    check = cancel_check(context)
+    check()
+    source = recommendation_source_key(context)
+    cache = None
+    if source:
+        # 2026-12-01: Bump the rule version when the inference changes.
+        # Review selections, existing transforms and display labels are read
+        # from the live project after the source recommendations return.
+        key = record_key("recommendations", 1, FITMENT_VERSION, INVENTORY_VERSION, source,
+                         sorted(set(object_ids)), config_names, trigger_boxes or [])
+        cache = WorkCache(context.project_dir / "prepared" / "recommendations", max_bytes=32 * 1024**2)
+        previous = getattr(context, "_completed_recommendations", None)
+        saved = previous[1] if previous and previous[0] == key else cache.load(key)
+        if isinstance(saved, tuple) and len(saved) == 3:
+            check()
+            rows, context._recommendation_optional_summary, repairs = deepcopy(saved)
+            if repairs is not None:
+                context._prop_origin_automatic_repairs = repairs
+            context._completed_recommendations = key, saved
+            return rows
     source_analysis_inputs(context)
-    getattr(context, "_recommendation_cancel_check", lambda: None)()
-    return include_optional_recommendations(
-        core, context, object_ids, config_names, trigger_boxes, _build_fitted_recommendations)
+    with track_shape_reads() as unreadable, source_archive_session(context):
+        rows = include_optional_recommendations(
+            core, context, object_ids, config_names, trigger_boxes, _build_fitted_recommendations)
+    check()
+    if cache is not None and not unreadable and recommendation_source_key(context) == source:
+        saved = deepcopy((rows, getattr(context, "_recommendation_optional_summary", {}),
+                          getattr(context, "_prop_origin_automatic_repairs", None)))
+        cache.store(key, saved)
+        context._completed_recommendations = key, saved
+    return rows
 
 
 def _build_fitted_recommendations(
@@ -425,7 +489,7 @@ def _build_fitted_recommendations(
 ) -> list[dict[str, object]]:
     """2026-11-05: Seed candidates, solve assembly constraints, then place triggers."""
     from .recommendation_placement import source_context
-    check = getattr(context, "_recommendation_cancel_check", lambda: None)
+    check = cancel_check(context)
     check()
     context = source_context(context)
     available = sorted(
@@ -438,7 +502,6 @@ def _build_fitted_recommendations(
     # 2026-11-05: Optional fitments reuse accepted source-layout choices only
     # while their actual meshes coexist. Missing pair halves are never seeds.
     # Copies isolate the active result from per-fitment refinement and caches.
-    from copy import deepcopy
     seeds = []
     if targets is not None:
         for row in seed_rows or ():
@@ -463,6 +526,8 @@ def _build_fitted_recommendations(
     candidates = available if targets is None else sorted(targets)
     refinement_options = {} if targets is None else {"target_ids": targets}
 
+    if targets is None:
+        report("Checking selected parts and their fitted controls…")
     evidence = vehicle_evidence(context, tuple(config_names))
     configs_by_mesh = None
     if config_names:
@@ -713,13 +778,17 @@ def _build_fitted_recommendations(
             "keep_reflection": shift_light or recommendation_matches(text, NITROUS_BOTTLE_PATTERNS),
         })
 
+    if targets is None:
+        report("Checking mesh shapes and symmetry…")
     refine_shapes(context, recommendations, center_x, text_by_id, evidence)
     check()
     _suppress_symmetric_reflections(context, recommendations, center_x, evidence)
     check()
     recommendations[:0] = seeds
     _add_move_offsets(
-        context, evidence, recommendations, center_x, side, delta, configs_by_mesh, **refinement_options
+        context, evidence, recommendations, center_x, side, delta, configs_by_mesh,
+        wheel_station=_fitted_wheel_station(context, evidence, steering_ids, configs_by_mesh),
+        **refinement_options,
     )
     skip_trim_with_selector(context, evidence, recommendations, **refinement_options)
     # 2026-11-05: Names/slots nominate candidates; resolved JBeam ownership
@@ -739,6 +808,8 @@ def _build_fitted_recommendations(
     )
     from .recommendation_station import refine_station_housings
     check()
+    if targets is None:
+        report("Checking steering assemblies and mesh attachments…")
     refine_assembly_recommendations(context, available, config_names, recommendations, **refinement_options)
     refine_mechanical_steering(context, available, recommendations, assemblies, reference, center_x, **refinement_options)
     refine_mechanical_dependencies(context, available, recommendations, assemblies, reference, center_x, **refinement_options)
@@ -757,6 +828,9 @@ def _build_fitted_recommendations(
     _add_texture_rows(recommendations, text_by_id, **refinement_options)
     _add_steering_row(reference, recommendations)
     if trigger_boxes:
+        if targets is None:
+            report("Checking trigger positions against fitted meshes…")
+        check()
         wheel_y = min(
             (c[1] for c in (mesh_center(context, m) for m in steering_ids) if c is not None),
             default=None,
@@ -839,22 +913,25 @@ def _add_move_offsets(
     side: int,
     delta: float,
     configs_by_mesh: dict[str, frozenset[str]] | None = None,
-    *, target_ids=None,
+    *, target_ids=None, wheel_station=frozenset(),
 ) -> None:
     """Attach a Move X to the Move rows whose own landing point is not the delta."""
     if delta <= 0.0:
         return
+    # 2026-11-30: collect_prop_only_objects draws a fixed-size placeholder
+    # when a shape is missing. Only measured meshes can supply distances.
     moving = {
         str(item["object_id"])
         for item in recommendations
         if item.get("mode") == core.MODE_TRANSLATE
+        and context.objects[str(item["object_id"])].dae_path
     }
 
     footrests = []
 
     for item in recommendations:
         if (
-            item.get("mode") == core.MODE_TRANSLATE
+            item.get("object_id") in moving
             and item.get("pedal_companion")
         ):
             mesh = str(item["object_id"])
@@ -873,7 +950,7 @@ def _add_move_offsets(
     )
 
     for item in recommendations:
-        if item.get("mode") != core.MODE_TRANSLATE:
+        if item.get("mode") != core.MODE_TRANSLATE or item.get("object_id") not in moving:
             continue
         if target_ids is not None and item.get("object_id") not in target_ids:
             continue
@@ -899,10 +976,17 @@ def _add_move_offsets(
                 )
 
             continue
-        offset = _move_offset(
-            context, evidence, str(item["object_id"]), moving, center_x, side, delta
-        )
+        at_wheel = object_id in wheel_station
+        # 2026-11-30: Multiple fitted poses share a single saved mesh setting.
+        # A representative wheel position cannot establish one fixed distance.
+        if (at_wheel and configs_by_mesh and len(configs_by_mesh.get(object_id, ())) > 1
+                and object_id in context.variant_dependent_meshes):
+            item["wheel_station_auto"] = True
+            continue
+        offset = _move_offset(context, evidence, object_id, moving, center_x, side, delta, wheel_station=at_wheel)
         if offset is None:
+            if at_wheel:
+                item["wheel_station_auto"] = True
             continue
         if offset == 0:
             item["mode"] = core.MODE_SKIP

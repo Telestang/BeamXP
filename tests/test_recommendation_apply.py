@@ -26,6 +26,30 @@ def trigger(mode=core.MODE_TRANSLATE, **extras):
     return {"kind": "trigger", "object_id": "switch", "trigger_key": ("switch", AT), "mode": mode, **extras}
 
 
+def test_outward_wheel_offset_reset_requires_explicit_dialog_selection():
+    from tests.test_table_updates import RecommendationHarness
+
+    saved = {"0": {"mode": core.MODE_TRANSLATE, "translateOffset": -.68, "translateOffsetY": .02},
+             "1": {"mode": core.MODE_TRANSLATE, "translateOffset": -.3},
+             "2": {"mode": core.MODE_TRANSLATE, "translateOffset": .5}}
+    ui = app(saved)
+    rows = [{"object_id": mesh, "mode": core.MODE_TRANSLATE, "wheel_station_auto": mesh != "1"} for mesh in saved]
+    RecommendationsUIMixin._apply_recommendations(ui, rows)
+    assert saved["0"]["translateOffset"] == -.68
+    dialog = RecommendationHarness()
+    dialog._get_part_setting = ui._get_part_setting
+    dialog._handle_recommendations_success((1, dialog.context, rows))
+    proposal = dialog.recommendation_rows["rec_0"]
+    values = dialog._recommendation_row_values["rec_0"]
+    assert (values[0], values[6], values[7]) == ("N", "Auto", "Move (-0.680)")
+    assert "reset_move_x" not in rows[0]
+    assert all("reset_move_x" not in dialog.recommendation_rows[i] for i in ("rec_1", "rec_2"))
+    assert saved["0"]["translateOffset"] == -.68
+    RecommendationsUIMixin._apply_recommendations(ui, [proposal])
+    assert saved["0"] == {"mode": core.MODE_TRANSLATE, "translateOffset": None, "translateOffsetY": .02}
+    assert saved["1"]["translateOffset"] == -.3 and saved["2"]["translateOffset"] == .5
+
+
 def test_follow_saves_attachment_without_freezing_host_offsets():
     ui = app({'control': {'mode': core.MODE_MIRROR, 'translateOffset': .4}})
     RecommendationsUIMixin._apply_recommendations(ui, [trigger(core.MODE_FOLLOW, host_id='control')])

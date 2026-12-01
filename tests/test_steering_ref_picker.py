@@ -92,6 +92,7 @@ def test_applying_reviewed_steering_recommendation_refreshes_hands_only_on_chang
     app._invalidate_trigger_cache, app._refresh_slots, app._refresh_triggers = Mock(), Mock(), Mock()
     app.recommendation_tree = Mock(get_children=lambda: ("ref",))
     app.recommendation_modal = None
+    app.recommendation_seq = 1
     app._tree_sort, app._tree_heading_text = {}, {}
     app.recommendation_rows = {"ref": {"kind": "steering", "object_id": reference, "mode": core.MODE_TRANSLATE}}
     app._recommendation_row_values = {"ref": ("Y",)}

@@ -31,9 +31,8 @@ class EvidenceStorageTests(unittest.TestCase):
     def test_old_config_record_preserves_encoder_and_output_options(self):
         config = replace(rhd.DEFAULT_RHD_CONFIG, bc7_profile="fast", write_preview_png=False,
                          reuse_unchanged_dds_blocks=False)
-        old_state = [getattr(config, name) for name in config.__dataclass_fields__
-                     if name not in {"enable_glyph_evidence_cache", "enable_decoded_texture_cache",
-                                     "enable_correction_work_cache", "steering_columns", "adoptable_prop_meshes"}]
+        original_fields = list(config.__dataclass_fields__)
+        old_state = [getattr(config, name) for name in original_fields[:original_fields.index("enable_glyph_evidence_cache")]]
         restored = rhd.RhdTextureConfig.__new__(rhd.RhdTextureConfig)
         restored.__setstate__(old_state)
         self.assertEqual(restored, config)
@@ -160,6 +159,14 @@ class EvidenceIdentityTests(unittest.TestCase):
                 patch.object(rhd, "authoritative_visibility_masks_for_layer_bindings", return_value=(rhd.CompanionMap("opacity", "opacityMap", "scalar"),)),
             ):
                 original = key()
+                source = caching.EvidenceRecipe(context)
+                def source_key(size, parts):
+                    return source.key((task,), source_domains=[(size, parts)])
+                domain = source_key((8, 8), (part,))
+                self.assertNotEqual(domain, original)
+                self.assertNotEqual(domain, source_key((4, 8), (part,)))
+                extra = replace(part, key="extra")
+                self.assertNotEqual(source_key((8, 8), (part, extra)), source_key((8, 8), (extra, part)))
                 context["config"] = replace(context["config"], texture_job_workers=4,
                                              write_preview_png=False, write_debug_overlays=False,
                                              bc7_profile="fast", reuse_unchanged_dds_blocks=False)
@@ -194,7 +201,10 @@ class PersistentPreparationTests(unittest.TestCase):
     def test_partial_detection_failure_is_not_saved_as_complete(self):
         self.check_preparation(partial=True)
 
-    def check_preparation(self, *, partial=False):
+    def test_partial_mask_retries_even_when_every_source_returned_evidence(self):
+        self.check_preparation(missing_part=True)
+
+    def check_preparation(self, *, partial=False, missing_part=False):
         from PIL import Image
 
         part = SimpleNamespace(key="panel")
@@ -209,12 +219,13 @@ class PersistentPreparationTests(unittest.TestCase):
             root = Path(directory)
             Image.new("RGBA", (16, 16)).save(root / "source.png")
             cache = caching.GlyphEvidenceCache(root / "cache")
-            recipe = SimpleNamespace(key=lambda _: "a" * 64)
+            recipe = SimpleNamespace(key=lambda _, **kwargs: "a" * 64)
             with (
                 patch.object(surgery, "cache_for_context", return_value=(cache, recipe)),
                 patch.object(rhd, "extract_archive_member", return_value=root / "source.png"),
                 patch.object(rhd, "correction_jobs_for_texture", return_value=[job]),
-                patch.object(rhd, "build_domain_masks", return_value=object()),
+                patch.object(rhd, "build_domain_masks",
+                             return_value=SimpleNamespace(parts_analysed=int(not missing_part))) as masks,
                 # 2026-11-22: This cache fixture has no DAE; absence checks
                 # still run and conservatively reject an unknown UV domain.
                 patch.object(rhd, "uv_triangles_by_source", return_value={}),
@@ -227,7 +238,8 @@ class PersistentPreparationTests(unittest.TestCase):
                     context["config"] = replace(context["config"], texture_job_workers=4)
                 events = []
                 result = surgery.prepare_surgery_glyphs(bindings, context, root, {}, lambda _: None, events.append)
-                self.assertEqual(detect.call_count, 2 if partial else 1)
+                self.assertEqual(detect.call_count, 2 if partial or missing_part else 1)
+                self.assertEqual(masks.call_count, 2 if partial or missing_part else 1)
                 self.assertEqual(gate.call_count, 2)
                 self.assertEqual(len(result), len(values))
                 completed = [e for e in events if e["phase"] == "detect_surgery_glyphs" and e["event"] == "end"]

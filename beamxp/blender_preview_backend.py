@@ -213,18 +213,8 @@ def main() -> None:
         # node's rotation (baseRotationGlobal supplies the rest rotation),
         # keeps translation (pivot) and scale.
         #
-        # Flexbodies keep the node's rotation/scale, and whether the world
-        # translation applies depends on whether this row authors its own pos
-        # elsewhere (see flexbody_row_needs_node_translation in core.py). A row
-        # that does is a reusable template the row itself positions --
-        # pickup_common.DAE's gooseneck hitch is one row's pos:{y:0.325} away
-        # from another's pos:{y:-0.03} -- so the node's translation is a real,
-        # additional contribution and must be applied. A BARE row (mesh +
-        # material groups, nothing else) means the vertices are already
-        # authored at their final position and the node's translation is a
-        # leftover export artefact the game ignores; applying it anyway sinks
-        # the astra's fog light below the road and puts etk800's manual
-        # shifter on the passenger side. Mirrors mesh_preview.build_scene.
+        # 2026-11-30: The payload supplies the flexbody row's effective
+        # bind frame. Match mesh_preview for fallback entries as well.
         rebase = Matrix.Identity(4)
         if base is not None:
             node_matrix = base.matrix_world

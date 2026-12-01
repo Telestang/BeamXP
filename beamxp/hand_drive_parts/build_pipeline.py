@@ -384,6 +384,8 @@ def split_authored_hand_drive_targets(
     conversion: dict[str, object],
     variant_targets: dict[str, str],
     source_hands: dict[str, str] | None = None,
+    *,
+    check=lambda: None,
 ) -> tuple[dict[str, str], dict[str, dict[str, object]]]:
     """Resolve authored LHD/RHD swaps, keeping every variant in the build.
 
@@ -394,7 +396,7 @@ def split_authored_hand_drive_targets(
     """
     from beamxp import hand_drive_core as core
     from beamxp.build_preparation import prepared_authored_groups
-    return dict(variant_targets), prepared_authored_groups(core, context, conversion, variant_targets, source_hands)
+    return dict(variant_targets), prepared_authored_groups(core, context, conversion, variant_targets, source_hands, check)
 
 
 def generated_mesh_scope(
@@ -484,10 +486,13 @@ def _texture_correction_output_stem(source_zip: Path, dae_path: str) -> str:
     return safe_project_segment(stem) or "texture_correction"
 
 
-def _matching_loaded_dae_parts(loaded: object, mesh_ids: Iterable[str]) -> tuple[list[object], list[str]]:
+def _matching_loaded_dae_parts(
+    loaded: object, mesh_ids: Iterable[str], dependency_ids: Iterable[str],
+) -> tuple[list[object], list[str], dict[str, list[object]]]:
     wanted = {str(mesh_id) for mesh_id in mesh_ids}
     matched: list[object] = []
     matched_ids: set[str] = set()
+    dependencies = {mesh_id: [] for mesh_id in dependency_ids}
     for part in getattr(loaded, "parts", ()) or ():
         aliases = {
             str(getattr(part, "key", "") or ""),
@@ -496,11 +501,15 @@ def _matching_loaded_dae_parts(loaded: object, mesh_ids: Iterable[str]) -> tuple
         }
         aliases.discard("")
         hits = aliases & wanted
-        if not hits:
-            continue
-        matched.append(part)
-        matched_ids.update(hits)
-    return matched, sorted(wanted - matched_ids)
+        if hits:
+            matched.append(part)
+            matched_ids.update(hits)
+        # 2026-12-01: Walk the scene once even when every other mesh must be
+        # checked for shared atlases. Preserve scene order within each alias.
+        for alias in aliases:
+            if alias in dependencies:
+                dependencies[alias].append(part)
+    return matched, sorted(wanted - matched_ids), dependencies
 
 
 def texture_correction_asset_archives(context: VehicleContext) -> list[Path]:
@@ -631,6 +640,8 @@ def export_texture_correction_artifacts(
     prepared_export=None,
     asset_archives=None,
     extraction_root: Path | None = None,
+    preview_skins=None,
+    part_owners_by_source=None,
 ) -> dict[str, object]:
     """Run the standalone atlas-correction exporter for marked meshes.
 
@@ -711,6 +722,9 @@ def export_texture_correction_artifacts(
         source_zip = obj.dae_source_zip or context.source_zip
         by_source.setdefault((source_zip, obj.dae_path), []).append(mesh_id)
     dependency_targets = shared_atlas_dependency_targets or {}
+    if part_owners_by_source is None:
+        part_owners_by_source = texture_correction_owners_by_source(
+            context, {(str(path), member) for path, member in by_source}, check)
     forced_dependency_ids = force_mirrored_dependency_ids or set()
     # Whole-mesh mirrors force the sweep the same way a structural pair does,
     # but unlike one they have no reason to be deferred into their own export:
@@ -754,9 +768,12 @@ def export_texture_correction_artifacts(
                     source_zip,
                     archive_workspace,
                     asset_archives=source_assets,
+                    cancel_check=check,
                 )
                 archive_cache[source_zip] = archive
-            loaded = load_dae(extract_archive_member(archive, dae_member))
+            loaded = load_dae(extract_archive_member(
+                archive, dae_member, private_shape=extraction_root is not None, cancel_check=check
+            ))
         except CancelledError:
             raise
         except Exception as exc:
@@ -783,7 +800,9 @@ def export_texture_correction_artifacts(
         def log(line: object = "") -> None:
             log_lines.append(str(line))
 
-        parts, missing = _matching_loaded_dae_parts(loaded, wanted_meshes)
+        parts, missing, dependencies = _matching_loaded_dae_parts(
+            loaded, wanted_meshes, dependencies_by_source.get((source_zip, dae_member), ())
+        )
         if missing:
             report["missing"].append(
                 {
@@ -794,6 +813,10 @@ def export_texture_correction_artifacts(
             )
         if not parts:
             continue
+        if preview_skins is not None:
+            from mesh_segmentation_transform.preview_skin_materials import fitted_skin_archive
+            neighbours = [part for group in dependencies.values() for part in group]
+            archive = fitted_skin_archive(archive, loaded, [*parts, *neighbours], preview_skins)
         texture_parts = list(parts)
         texture_part_keys = {part.key for part in texture_parts}
         forced_texture_part_keys: set[str] = set()
@@ -803,12 +826,8 @@ def export_texture_correction_artifacts(
         requested_member_scope = scoped_members_by_source.get((source_zip, dae_member))
         if requested_member_scope is not None:
             selected_texture_members.intersection_update(requested_member_scope)
-        for dependency_mesh in sorted(
-            dependencies_by_source.get((source_zip, dae_member), ())
-        ):
-            dependency_parts, _dependency_missing = _matching_loaded_dae_parts(
-                loaded, (dependency_mesh,)
-            )
+        for dependency_mesh, dependency_parts in sorted(dependencies.items()):
+            check()
             if not dependency_parts:
                 continue
             dependency_members = set(
@@ -852,15 +871,31 @@ def export_texture_correction_artifacts(
                 f"{len(parts)} mesh(es) from {Path(dae_member).name}..."
             )
 
+        fitment = part_owners_by_source.get((str(source_zip), dae_member), {})
+        declarations = fitment.get("part_owners", {})
+        slot_by_owner = fitment.get("owner_slots", {})
+        # 2026-12-01: Qualify DAE keys using every JBeam name for the node.
+        # Keeping the whole shape's declarations also permits warm geometry-only edits.
+        owners_by_key = []
+        slots_by_key = []
+        if declarations:
+            for part in loaded.parts:
+                owners = {owner for alias in (part.key, part.node_id, part.node_name)
+                          for owner in declarations.get(alias, ())}
+                if owners:
+                    owners_by_key.append((part.key, tuple(sorted(owners))))
+                    slots = {slot_by_owner.get(owner) for owner in owners}
+                    if len(slots) == 1 and None not in slots:
+                        slots_by_key.append((part.key, slots.pop()))
         try:
             preview = (prepared_export or export_prepared_parts)(
                 archive,
                 loaded,
                 parts,
                 job_dir,
-                replace(texture_config, adoptable_prop_meshes=tuple(sorted(
-                    whole_mesh_mirror_ids - forced_dependency_ids
-                ))),
+                replace(texture_config, mesh_part_owners=tuple(owners_by_key),
+                        mesh_owner_slots=tuple(slots_by_key),
+                        adoptable_prop_meshes=tuple(sorted(whole_mesh_mirror_ids - forced_dependency_ids))),
                 DEFAULT_MSER_CONFIG,
                 bake=False,
                 relief_mser_config=DEFAULT_RELIEF_DETECTION_CONFIG,
@@ -1004,6 +1039,8 @@ def export_texture_correction_artifacts(
             prepared_export=prepared_export,
             asset_archives=asset_archives,
             extraction_root=extraction_root,
+            preview_skins=preview_skins,
+            part_owners_by_source=part_owners_by_source,
         )
         for key in ("jobs", "missing", "failures"):
             values = forced_report.get(key, [])

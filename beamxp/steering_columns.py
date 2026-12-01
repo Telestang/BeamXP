@@ -75,30 +75,32 @@ def _steering_reference(core, context, conversion, wheels, positions):
 
 
 def references_for_config(core, context, conversion, config_name):
-    from beamxp.jbeam_structure_visuals import effective_row_text
     from beamxp.source_structure_cache import source_visual_rows_for_config
 
     modes = core.active_part_modes(conversion)
-    correct = set(core.active_texture_correction_mesh_ids(conversion))
-    if not correct:
+    corrected = {mesh for mesh in core.active_texture_correction_mesh_ids(conversion)
+                 if modes.get(mesh) == core.MODE_MIRROR}
+    if not corrected:
         return ()
     positions, (rows, errors) = source_visual_rows_for_config(core, context, config_name)
     if errors:
         return ()
+    return _references_for_rows(core, context, conversion, config_name, modes, corrected, positions, rows)
+
+
+def _references_for_rows(core, context, conversion, config_name, modes, corrected, positions, rows):
+    from beamxp.jbeam_structure_visuals import effective_row_text
+
     wheels = [r for r in rows if r.section == "props" and r.effective.get("func") == "steering"
               and modes.get(r.effective.get("mesh")) == core.MODE_TRANSLATE]
     selected = set(core.selected_steering_refs(conversion))
     if (selected.intersection(r.effective.get("mesh") for r in rows)
             and not selected.intersection(r.effective.get("mesh") for r in wheels)):
         return ()
-    reference = _steering_reference(core, context, conversion, wheels, positions)
-    if reference is None:
-        return ()
-    reference = reference[:3]
     targets = set()
     for row in rows:
         target = row.effective.get("mesh")
-        if row.section != "flexbodies" or target not in correct or modes.get(target) != core.MODE_MIRROR:
+        if row.section != "flexbodies" or target not in corrected:
             continue
         if abs(core.part_translate_magnitude(context, conversion, target, core.MODE_MIRROR)) > 1e-9:
             continue
@@ -107,9 +109,16 @@ def references_for_config(core, context, conversion, config_name):
         # 2026-11-02: The atlas exporter operates in authored DAE coordinates.
         # Non-identity flexbody placement needs an inverse frame, not a guessed
         # node-group centroid; leave those meshes on the existing pipeline.
-        matrix = core.flexbody_row_source_matrix(effective_row_text(row.header, row.effective), (), {})
+        matrix = core.flexbody_row_source_matrix(effective_row_text(row.header, row.effective),
+                                                (), {}, context.objects.get(target))
         if np.allclose(matrix, np.eye(4), atol=1e-9, rtol=0):
             targets.add(target)
+    if not targets:
+        return ()
+    reference = _steering_reference(core, context, conversion, wheels, positions)
+    if reference is None:
+        return ()
+    reference = reference[:3]
     active = []
     hand = core.variant_target_hand(context, conversion, config_name)
     if hand is None:
@@ -129,7 +138,7 @@ def references_for_config(core, context, conversion, config_name):
             world = core.prop_row_world_matrix(text, positions, context.mesh_pivots.get(mesh), rotation_override=rotation)
             kind = "prop"
         else:
-            world = core.flexbody_row_source_matrix(text, (), {})
+            world = core.flexbody_row_source_matrix(text, (), {}, context.objects[mesh])
             kind = "flex" if core.flexbody_row_needs_node_translation(context, mesh) else "flex_local"
         if world is None:
             continue
@@ -149,6 +158,8 @@ def references_for_config(core, context, conversion, config_name):
                 # a swapped prop reflects in its local frame; flexbodies use
                 # the twin geometry under the reflected row placement.
                 converted = world @ mirror if kind == "prop" else mirror @ world
+                if kind != "prop" and target != mesh:
+                    converted = mirror @ core.flexbody_row_source_matrix(text, (), {}, context.objects[target])
         elif mode in {core.MODE_MIRROR, core.MODE_TRANSLATE}:
             if mode == core.MODE_MIRROR:
                 converted = mirror @ world
@@ -165,15 +176,71 @@ def references_for_config(core, context, conversion, config_name):
 
 def references_for_configs(core, context, conversion, configs):
     """2026-11-02: Shared DAE output requires the same reference in every trim."""
+    modes = core.active_part_modes(conversion)
+    if not any(modes.get(mesh) == core.MODE_MIRROR for mesh in core.active_texture_correction_mesh_ids(conversion)):
+        return ()
+    return column_plan(core, context, conversion, configs)[0]
+
+
+def column_plan(core, context, conversion, configs, check=lambda: None):
+    import hashlib
+    import pickle
+
+    from beamxp.jbeam_preparation import _atomic_write
+    from beamxp.prepared_build import _build_keys, prune_records
+
+    configs = tuple(configs)
+    modes = core.active_part_modes(conversion)
+    marked = core.active_texture_correction_mesh_ids(conversion)
+    candidates = {mesh for mesh, mode in modes.items() if mode == core.MODE_MIRROR}
+    if len(configs) < 2 or not getattr(context, "project_dir", None):
+        return _collect_columns(core, context, conversion, configs, modes, candidates & marked, check)
+    # 2026-12-01: The checkbox selects column hosts. Every fitted wheel,
+    # surrounding mesh, effective transform and config still comes from the
+    # same source/build topology. Persist one complete plan across workers.
+    topology = _build_keys(context, conversion)[1]
+    key = hashlib.sha256(pickle.dumps((1, topology, configs), protocol=5)).hexdigest()
+    saved = getattr(context, "_column_plan", None)
+    if saved is None or saved[0] != key:
+        directory = context.project_dir / "prepared" / "steering_columns"
+        path = directory / f"{key}.pickle"
+        try:
+            stored, columns, steering = pickle.loads(path.read_bytes())
+            if stored != key or not isinstance(columns, tuple) or not isinstance(steering, (frozenset, type(None))):
+                raise ValueError("Different column plan")
+        except (OSError, EOFError, TypeError, ValueError, pickle.UnpicklingError):
+            columns, steering = _collect_columns(core, context, conversion, configs, modes, candidates, check)
+            check()
+            if topology != _build_keys(context, conversion)[1]:
+                raise RuntimeError("Vehicle source changed during column planning; reload the vehicle")
+            _atomic_write(path, pickle.dumps((key, columns, steering), protocol=5))
+            prune_records(directory, key, 4)
+        saved = context._column_plan = key, columns, steering
+    check()
+    return tuple(ref for ref in saved[1] if ref[0] in marked), saved[2]
+
+
+def _collect_columns(core, context, conversion, configs, modes, candidates, check):
+    from beamxp.source_structure_cache import source_visual_rows_for_config
+
     by_mesh = {}
     unsupported = set()
-    modes = core.active_part_modes(conversion)
-    corrected = {mesh for mesh in core.active_texture_correction_mesh_ids(conversion)
-                 if modes.get(mesh) == core.MODE_MIRROR}
+    steering = set()
     for name in configs:
-        references = references_for_config(core, context, conversion, name)
+        check()
+        positions, (rows, errors) = source_visual_rows_for_config(core, context, name)
+        if errors:
+            steering = None
+        elif steering is not None:
+            steering.update(row.effective.get('mesh') for row in rows if row.section == 'props'
+                            and (row.effective.get('func') == 'steering'
+                                 or str(row.effective.get('func', '')).startswith('$')))
+        if not candidates:
+            continue
+        references = (() if errors else _references_for_rows(
+            core, context, conversion, name, modes, candidates - unsupported, positions, rows))
         flex, _, _ = core.selected_mesh_roles(context, [name])
-        unsupported.update((set(flex) & corrected) - {r[0] for r in references})
+        unsupported.update((set(flex) & candidates) - {r[0] for r in references})
         for mesh, centre, axis, radius, active in references:
             frames, surrounding = by_mesh.setdefault(mesh, (set(), set()))
             frames.add((centre, axis, radius))
@@ -190,4 +257,4 @@ def references_for_configs(core, context, conversion, configs):
         # around the identical mounting frame. Use their common smaller search
         # envelope; do not disable a shared dashboard because of rim styling.
         result.append((mesh, centre, axis, min(r for _, _, r in refs), tuple(sorted(active))))
-    return tuple(result)
+    return tuple(result), None if steering is None else frozenset(steering)

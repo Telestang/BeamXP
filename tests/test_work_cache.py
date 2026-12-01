@@ -1,6 +1,8 @@
 """2026-11-07: Compact shared graphs remain typed, safe and atomically persisted."""
 
 import json
+import struct
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -49,6 +51,19 @@ def test_shared_graph_roundtrip_preserves_identity_and_types(tmp_path):
     assert restored["pixels"].dtype == pixels.dtype
     with np.load(cache.path(KEY), allow_pickle=False) as stored:
         assert set(stored.files) == {"manifest", "a0"}
+
+
+def test_corrupted_compressed_array_is_a_cache_miss(tmp_path):
+    cache = WorkCache(tmp_path)
+    assert cache.store(KEY, np.zeros((40, 40), dtype=np.uint16), compressed=True)
+    path = cache.path(KEY)
+    with zipfile.ZipFile(path) as archive:
+        header = archive.getinfo("a0.npy").header_offset
+    data = bytearray(path.read_bytes())
+    name_length, extra_length = struct.unpack_from("<HH", data, header + 26)
+    data[header + 30 + name_length + extra_length] = 0xff
+    path.write_bytes(data)
+    assert cache.load(KEY) is None
 
 
 def test_equal_independent_objects_stay_independent(tmp_path):

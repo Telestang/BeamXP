@@ -131,11 +131,12 @@ class ConversionPreparationMixin:
                 or not self.variant_detection_complete):
             self._conversion_preparation_key = None
             return
-        # 2026-11-07: Let the focused scene/table finish their initial source
-        # work before speculative all-config preparation competes for CPU/IO.
-        # Build's explicit adoption bypasses this delay.
+        # 2026-12-01: The scene can finish before its active material/geometry
+        # corrections. Give those workers priority over speculative all-config
+        # JBeam and texture work. An explicit Build bypasses this delay.
         if (getattr(self, "mesh_scene_running", False) or getattr(self, "mesh_scene_pending", False)
-                or getattr(self, "part_table_running", False) or getattr(self, "mesh_scene_after", None)):
+                or getattr(self, "part_table_running", False) or getattr(self, "mesh_scene_after", None)
+                or getattr(getattr(self, "_texture_preparer", None), "busy", False)):
             self._conversion_preparation_after = self.after(150, self._start_conversion_preparation)
             return
         self._conversion_preparation_key = snapshot_key(self.context, self.conversion)

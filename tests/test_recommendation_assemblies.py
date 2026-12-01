@@ -10,6 +10,9 @@ import numpy as np
 
 from beamxp import hand_drive_core as core
 from beamxp.hand_drive_ui.recommendation_assemblies import (
+    AssemblyDeclaration,
+    AssemblyEvidence,
+    _assembly_edges,
     assembly_evidence,
     dedicated_control_groups,
     preserve_supported_pedal_placement,
@@ -162,6 +165,28 @@ def test_moving_parent_prevents_mixed_support_adoption():
                   ("parent_mesh", "box", "button"))
     result = refined(ctx, [recommendation("box"), recommendation("parent_mesh", "translate", .8)])
     assert "button" not in result
+
+
+def test_fitted_support_groups_keep_trim_specific_parent_motion_extra_rows_and_invalid_mounts():
+    configs = frozenset(("road", "road_copy", "sport", "moving", "invalid"))
+    owned = frozenset(("a", "b", "c"))
+    inherited = frozenset(("parent_node",))
+
+    def declaration(mesh, scope, *, part="controls", unresolved=False):
+        nodes = owned | inherited if part == "controls" else inherited
+        return (AssemblyDeclaration(mesh, part, "flexbodies", 0, nodes=nodes,
+                                    owned_nodes=owned if part == "controls" else inherited,
+                                    configs=frozenset(scope), unresolved=unresolved),)
+
+    facts = {"housing": declaration("housing", configs), "knob": declaration("knob", configs),
+             "switch": declaration("switch", ("sport",)), "unresolved": declaration("unresolved", ("invalid",), unresolved=True),
+             "parent": declaration("parent", ("moving",), part="bracket")}
+    evidence = AssemblyEvidence(declarations_by_mesh=facts)
+    key = ("owned_support_with_stationary_parent", "controls")
+    assert _assembly_edges(evidence, facts, {"parent": recommendation("parent")}) == {
+        ("housing", "knob", *key): {"road", "road_copy", "sport"},
+        ("housing", "switch", *key): {"sport"}, ("knob", "switch", *key): {"sport"},
+    }
 
 
 def test_dedicated_steering_mount_overrides_heuristic_reflection():

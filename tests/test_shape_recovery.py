@@ -64,6 +64,36 @@ def isolated_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(shape_source, 'CACHE_DIR', tmp_path / 'cache')
 
 
+@pytest.mark.parametrize('can_link', [True, False])
+def test_private_uv_worker_uses_prepared_shape_after_binary_discovery(tmp_path, monkeypatch, can_link):
+    from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (
+        extract_archive_member,
+        scan_vehicle_archive,
+    )
+
+    source = tmp_path / 'vehicle.zip'
+    member = MEMBER[:-4] + '.cached.dts'
+    with zipfile.ZipFile(source, 'w') as archive:
+        archive.writestr(member, compiled_shape())
+    parse_dae(source, member)
+    prepared, = shape_source.CACHE_DIR.glob('*.dae')
+    expected = prepared.read_bytes()
+    monkeypatch.setattr(shape_source, '_decode_compiled', Mock(side_effect=AssertionError('decoded twice')))
+    if not can_link:
+        monkeypatch.setattr(os, 'link', Mock(side_effect=OSError('different volume')))
+
+    archive = scan_vehicle_archive(source, tmp_path / 'private')
+    path = extract_archive_member(archive, member, private_shape=True)
+    assert path.samefile(prepared) == can_link
+    assert extract_archive_member(archive, member, private_shape=True) == path
+    editable = extract_archive_member(archive, member)
+    assert not editable.samefile(prepared)
+    if can_link:
+        editable.write_bytes(b'edited separately')
+    prepared.unlink()
+    assert path.read_bytes() == expected
+
+
 @pytest.mark.parametrize('compress,damage_crc', [(False, False), (True, True)])
 def test_recovery_keeps_geometry_and_attributes_for_load_and_extraction(tmp_path, compress, damage_crc):
     path = tmp_path / 'source.zip'
@@ -133,6 +163,51 @@ def test_shared_compiled_meshes_decode_only_matching_shapes_and_reuse_geometry(t
     assert [args.args[1] for args in decode.call_args_list] == [member]
 
 
+def test_prepared_mesh_lookup_reuses_collada_after_restart_and_invalidates_on_replacement(tmp_path, monkeypatch):
+    archive = tmp_path / 'vehicle.zip'
+    member = 'vehicles/common/wheel.cached.dts'
+
+    def publish(name):
+        with zipfile.ZipFile(archive, 'w') as z:
+            z.writestr(member, compiled_shape(name=name))
+            z.writestr(MEMBER, b'<COLLADA/>')
+
+    publish('wheel')
+    with zipfile.ZipFile(archive) as z:
+        with shape_source.open_prepared_member(z, MEMBER) as authored:
+            assert authored is None
+        with shape_source.open_prepared_member(z, member) as prepared:
+            first_path = Path(prepared.name)
+            assert b'wheel' in prepared.read()
+    shape_source._member_state.cache_clear()
+    with zipfile.ZipFile(archive) as z, monkeypatch.context() as patch:
+        patch.setattr(z, 'open', Mock(side_effect=AssertionError('reopened compiled member')))
+        assert shape_source.compiled_alias_candidates(z, member) is None
+        assert shape_source.parse_member(z, member).find('.//{*}node[@name="wheel"]') is not None
+        assert 'wheel' in shape_source.compiled_alias_candidates(z, member)
+        with shape_source.open_prepared_member(z, member) as reopened:
+            assert Path(reopened.name) == first_path
+    publish('replacement')
+    with zipfile.ZipFile(archive) as z:
+        candidates = shape_source.compiled_alias_candidates(z, member)
+        assert 'replacement' in candidates and 'wheel' not in candidates
+        with shape_source.open_prepared_member(z, member) as replaced:
+            assert Path(replaced.name) != first_path
+
+
+def test_repeated_shared_query_skips_previously_rejected_compiled_mesh_without_decoding(tmp_path, monkeypatch):
+    archive = tmp_path / 'vehicle.zip'
+    member = 'vehicles/common/wheel.cached.dts'
+    with zipfile.ZipFile(archive, 'w') as z:
+        z.writestr(member, compiled_shape(name='wheel'))
+    with zipfile.ZipFile(archive) as z:
+        assert 'other' not in shape_source.compiled_alias_candidates(z, member)
+    with zipfile.ZipFile(archive) as z:
+        monkeypatch.setattr(z, 'open', Mock(side_effect=AssertionError('repeated name probe')))
+        assert 'wheel' in shape_source.compiled_alias_candidates(z, member)
+    assert not list(shape_source.CACHE_DIR.glob('*.dae'))
+
+
 @pytest.mark.parametrize('compiled,error', [(b'bad', 'Incomplete CDAE'), (compiled_shape(sequences=1), 'Animated')])
 def test_unreadable_compiled_only_member_identifies_shape_without_importing_binary(tmp_path, monkeypatch, compiled, error):
     member = 'vehicles/car/cab.CDAE'
@@ -192,6 +267,31 @@ def test_concurrent_loads_share_recovery_and_replacement_invalidates_it(tmp_path
     write_archive(path, b'<broken', compiled_shape(name='replacement'))
     assert parse_dae(path, MEMBER).find('.//{*}node[@name="replacement"]') is not None
     assert write.call_count == 2
+
+
+def test_companion_replacement_with_unchanged_archive_stamp_changes_tree_identity(tmp_path, monkeypatch):
+    path = tmp_path / 'model.zip'
+    companion = (MEMBER[:-4] + '.cdae').upper().replace('/', '\\')
+
+    def publish(name):
+        with zipfile.ZipFile(path, 'w') as archive:
+            archive.writestr(MEMBER, b'<broken')
+            archive.writestr(companion, compiled_shape(name=name))
+
+    publish('first')
+    stamp = path.stat()
+    monkeypatch.setattr(shape_source.os, 'fstat', lambda _fd: stamp)
+    keys = []
+    for name in ('first', 'other'):
+        if keys:
+            publish(name)
+        with zipfile.ZipFile(path) as archive:
+            key = shape_source.member_identity(archive, MEMBER)
+            tree = shape_source.parse_member(archive, MEMBER)
+            assert tree.shape_source_identity == key
+            assert tree.find(f'.//{{*}}node[@name="{name}"]') is not None
+            keys.append(key)
+    assert keys[0] != keys[1]
 
 
 def test_failure_identifies_member_and_preserves_previous_extraction(tmp_path, monkeypatch):

@@ -145,6 +145,8 @@ def add_baked_shared_mesh(
     placement_matrix: list[list[float]],
     bake_transform_into_dae: bool,
     is_prop: bool = False,
+    flexbody_geometry_frame: list[list[float]] | None = None,
+    force_copy: bool = False,
 ) -> str | None:
     source_mesh = bake_context.structural_sources.get(mesh, mesh)
     mode = bake_context.object_modes.get(mesh)
@@ -157,7 +159,7 @@ def add_baked_shared_mesh(
     correction = bake_context.translation_offsets.get(mesh, (0.0, 0.0, 0.0))
     # 2026-11-04: Y/Z edits use a per-row bake even for vehicle-local art,
     # so the correction stays in vehicle space under each row's placement.
-    if not any(correction) and not is_shared_dae_object(bake_context.context, source_mesh) and not (
+    if not force_copy and flexbody_geometry_frame is None and not any(correction) and not is_shared_dae_object(bake_context.context, source_mesh) and not (
         is_prop and mode == MODE_MIRROR
     ):
         return None
@@ -182,6 +184,7 @@ def add_baked_shared_mesh(
             bake_transform_into_dae=bake_transform_into_dae,
             is_prop=is_prop,
             translation_offset=correction,
+            flexbody_geometry_frame=flexbody_geometry_frame,
         )
     )
     return output_mesh
@@ -345,6 +348,7 @@ def moved_object(obj: DaeObject, position: tuple[float, float, float]) -> DaeObj
         z=position[2],
         geometry_ids=obj.geometry_ids,
         dae_source_zip=obj.dae_source_zip,
+        flexbody_bind_frames=obj.flexbody_bind_frames,
     )
 
 
@@ -427,7 +431,7 @@ def apply_resolved_mesh_positions(
             continue
         if entry.matrices:
             preview = transform_preview_points(preview, list(entry.matrices))
-            if mesh not in positioned:
+            if obj.flexbody_bind_frames is None and mesh not in positioned:
                 pivot = (mesh_pivots or {}).get(mesh)
                 if pivot is not None and max(abs(value) for value in pivot) > 1e-9:
                     preview = translate_preview_points(

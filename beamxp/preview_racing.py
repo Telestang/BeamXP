@@ -170,6 +170,7 @@ class RacingPreview:
         return maps
 
     def from_prepared(self, sources, prepared, assets):
+        from beamxp.shape_materials import load_shape_geometry
         from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
 
         indexed = defaultdict(set)
@@ -192,7 +193,7 @@ class RacingPreview:
                         Path(source.source_zip), Path(root) / str(len(archives)), assets,
                         cancel_check=self.check, include_surface_materials=True)
                 archive = archives[source.source_zip]
-                loaded = rhd.load_dae(rhd.extract_archive_member(archive, source.dae_member))
+                loaded = load_shape_geometry(archive, source.dae_member, self.check)
                 parts = [p for p in loaded.parts if not names.isdisjoint((p.key, p.node_id, p.node_name))]
                 self.prepare(archive, loaded, rhd.texture_bindings_for_parts(archive, loaded, parts), source,
                              originals=prepared['render_materials'])

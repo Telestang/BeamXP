@@ -274,9 +274,20 @@ def load_context_info(context: VehicleContext, info_path: str) -> dict[str, obje
     return copy.deepcopy(cached)
 
 
+def _selection_slot_types(part, body, cache):
+    if cache is None:
+        return transform_helpers.extract_part_slot_types(body)
+    saved = cache.get(part)
+    if saved is None or saved[0] != body:
+        saved = cache[part] = body, tuple(transform_helpers.extract_part_slot_types(body))
+    return saved[1]
+
+
 def vehicle_namespace_main_part(
     vehicle_id: str,
     part_body_index: dict[str, tuple[str, str]] | None,
+    *,
+    slot_type_cache=None,
 ) -> str | None:
     """The part with slotType ``main`` declared in the vehicle's own namespace,
     mirroring jbeam ``io.getMainPartName``.
@@ -292,12 +303,9 @@ def vehicle_namespace_main_part(
     if not part_body_index:
         return None
     prefix = f"vehicles/{vehicle_id}/"
-    candidates = [
-        part_id
-        for part_id, (body, filename) in part_body_index.items()
-        if filename.replace("\\", "/").startswith(prefix)
-        and "main" in transform_helpers.extract_part_slot_types(body)
-    ]
+    candidates = [part for part, (body, filename) in part_body_index.items()
+                  if filename.replace("\\", "/").startswith(prefix)
+                  and "main" in _selection_slot_types(part, body, slot_type_cache)]
     return min(candidates) if candidates else None
 
 
@@ -307,6 +315,7 @@ def resolve_selected_parts(
     *,
     vehicle_id: str,
     part_body_index: dict[str, tuple[str, str]] | None = None,
+    slot_type_cache=None,
 ) -> dict[str, object]:
     explicit_parts = {
         str(slot_type): ("" if str(part_id) == "none" else str(part_id))
@@ -314,7 +323,7 @@ def resolve_selected_parts(
     }
     main_part = str(
         pc.get("mainPartName")
-        or vehicle_namespace_main_part(vehicle_id, part_body_index)
+        or vehicle_namespace_main_part(vehicle_id, part_body_index, slot_type_cache=slot_type_cache)
         or vehicle_id
     )
 
@@ -373,9 +382,9 @@ def resolve_selected_parts(
             }
         )
 
-        selected.add(part_id)
-        if part_id not in parts_order:
+        if part_id not in selected:
             parts_order.append(part_id)
+            selected.add(part_id)
         part_slot_options.setdefault(part_id, inherited_options)
 
         if found is None:
@@ -394,7 +403,7 @@ def resolve_selected_parts(
                 chosen = user_choice
                 picked = lookup(chosen)
                 if picked is None or not part_fits_slot(
-                    transform_helpers.extract_part_slot_types(picked[0]), slot_def
+                    _selection_slot_types(chosen, picked[0], slot_type_cache), slot_def
                 ):
                     chosen = slot_def.default_part
             else:
@@ -458,11 +467,14 @@ def selected_parts_for_config(context: VehicleContext, config_name: str) -> dict
         return cached
     variant = context.variants[config_name]
     pc = load_context_pc(context, variant.pc_path)
+    if not hasattr(context, "_selection_slot_types"):
+        context._selection_slot_types = {}
     selected = resolve_selected_parts(
         pc,
         context.jbeam_texts,
         vehicle_id=context.source_vehicle_id,
         part_body_index=context.part_body_index,
+        slot_type_cache=context._selection_slot_types,
     )
     context.selected_parts_cache[config_name] = selected
     return selected
@@ -605,6 +617,14 @@ def _hand_authored_counterpart(
     return ranked[0][1]
 
 
+def hand_authored_counterpart_lookup(context):
+    # 2026-12-01: Counterparts depend on source part, slot and both hands.
+    # Share the search within one source snapshot across its generated trims.
+    from functools import lru_cache, partial
+
+    return lru_cache(maxsize=16384)(partial(_hand_authored_counterpart, context))
+
+
 def _sideless_counterpart(
     context: VehicleContext,
     source_part_id: str,
@@ -712,12 +732,10 @@ class _PairStrategy:
     carries_across: Callable[[str, str], bool]
 
 
-def _hand_pair_strategy(source_hand: str, target_hand: str) -> _PairStrategy:
+def _hand_pair_strategy(source_hand: str, target_hand: str, lookup) -> _PairStrategy:
     return _PairStrategy(
         identity=_handless_identity,
-        counterpart=lambda context, part_id, slot: _hand_authored_counterpart(
-            context, part_id, slot, source_hand, target_hand
-        ),
+        counterpart=lambda _context, part_id, slot: lookup(part_id, slot, source_hand, target_hand),
         # A part with no hand of its own, or one already authored for the
         # target hand, is reused verbatim in the swapped subtree.
         carries_across=lambda part_id, body: _part_hand_hint(part_id, body) != source_hand,
@@ -834,6 +852,9 @@ def find_hand_authored_opposite_group(
     config_name: str,
     source_hand: str,
     target_hand: str,
+    *,
+    counterpart_lookup=None,
+    selected=None,
 ) -> dict[str, object] | None:
     """Find a selected authored LHD/RHD subtree and its opposite root.
 
@@ -848,7 +869,10 @@ def find_hand_authored_opposite_group(
     if target_hand not in {HAND_LHD, HAND_RHD} or target_hand == source_hand:
         return None
 
-    selected = selected_parts_for_config(context, config_name)
+    if counterpart_lookup is None:
+        counterpart_lookup = hand_authored_counterpart_lookup(context)
+    if selected is None:
+        selected = selected_parts_for_config(context, config_name)
     instances = selected_part_instances(selected)
     roots: list[tuple[tuple[int, int, int, int], dict[str, object], str]] = []
 
@@ -859,8 +883,7 @@ def find_hand_authored_opposite_group(
         if not source_part_id or not slot_id or not slot_path:
             continue
         target_slot = SlotDef(slot_id, "", allow_types=(slot_id,))
-        counterpart = _hand_authored_counterpart(
-            context,
+        counterpart = counterpart_lookup(
             source_part_id,
             target_slot,
             source_hand,
@@ -923,7 +946,7 @@ def find_hand_authored_opposite_group(
         target_root,
         root_path,
         root_path,
-        _hand_pair_strategy(source_hand, target_hand),
+        _hand_pair_strategy(source_hand, target_hand, counterpart_lookup),
         selections,
         clears,
         covered,
@@ -1132,7 +1155,7 @@ def _side_pair_names_part(ref: object, instance: dict[str, object]) -> bool:
 _MESH_OWNER_INDEX_ATTR = "_mesh_owner_part_index"
 
 
-def _mesh_owner_part_index(context: VehicleContext) -> dict[str, tuple[str, ...]]:
+def _mesh_owner_part_index(context: VehicleContext, check=lambda: None) -> dict[str, tuple[str, ...]]:
     """Parts grouped by the meshes they declare.
 
     The Equivalent Parts table is filled from the Parts Used rows, which are
@@ -1148,6 +1171,7 @@ def _mesh_owner_part_index(context: VehicleContext) -> dict[str, tuple[str, ...]
 
     grouped: dict[str, list[str]] = {}
     for part_id in part_index:
+        check()
         for mesh in part_mesh_names_for_context(context, part_id):
             grouped.setdefault(mesh, []).append(part_id)
     owners = {mesh: tuple(sorted(ids)) for mesh, ids in grouped.items()}
@@ -1158,6 +1182,30 @@ def _mesh_owner_part_index(context: VehicleContext) -> dict[str, tuple[str, ...]
 def mesh_owner_parts(context: VehicleContext, mesh: str) -> tuple[str, ...]:
     """Every part that declares this mesh, in id order."""
     return _mesh_owner_part_index(context).get(mesh, ())
+
+
+def texture_correction_owners_by_source(context, sources, check):
+    """JBeam declarations indexed by source shape and authored mesh name."""
+    if not sources or not getattr(context, "part_body_index", None):
+        return {}
+    declarations = _mesh_owner_part_index(context, check)
+    _, slot_types = _slot_type_part_index(context)
+    physical_names = getattr(context, "_instance_mesh_sources", {})
+    by_source = {}
+    for name, obj in context.objects.items():
+        source = str(obj.dae_source_zip or context.source_zip), obj.dae_path
+        if source in sources and (owners := declarations.get(name)):
+            names = by_source.setdefault(source, {})
+            names.setdefault(physical_names.get(name, name), set()).update(owners)
+    result = {}
+    for source, names in by_source.items():
+        owners = {owner for ids in names.values() for owner in ids}
+        result[source] = {
+            "part_owners": {name: sorted(ids) for name, ids in names.items()},
+            "owner_slots": {owner: next(iter(types)) for owner in owners
+                            if len(types := slot_types.get(owner, ())) == 1},
+        }
+    return result
 
 
 def _side_pair_matches_ref(
@@ -1205,12 +1253,32 @@ def _refs_answered_by_part_name(
         for side in ("left", "right")
     }
     refs.discard("")
-    instances = list(instances)
-    return {
-        ref
-        for ref in refs
-        if any(_side_pair_names_part(ref, instance) for instance in instances)
-    }
+    slots_by_part = {}
+    for instance in instances:
+        slots_by_part.setdefault(str(instance.get("part_id") or ""), set()).add(str(instance.get("slot_id") or ""))
+    return {ref for ref in refs
+            if (slots := slots_by_part.get(_side_pair_base_ref(ref)))
+            and (not (ref_slot := _side_pair_ref_slot(ref)) or ref_slot in slots)}
+
+
+def _side_pair_row_candidates(context, pairs):
+    # 2026-12-01: A row can only match an instance naming its part or one
+    # of its declared meshes. Preserve the saved order for the normal
+    # slot-qualified, part-before-mesh decision on those remaining rows.
+    rows = [pair for pair in pairs if pair.get("kind") != "seat_slot"]
+    by_name = {}
+    for index, pair in enumerate(rows):
+        for side in ("left", "right"):
+            by_name.setdefault(_side_pair_base_ref(pair[side]), set()).add(index)
+
+    @cache
+    def candidates(part):
+        indices = set(by_name.get(part, ()))
+        for mesh in part_mesh_names_for_context(context, part):
+            indices.update(by_name.get(mesh, ()))
+        return [rows[index] for index in sorted(indices)]
+
+    return candidates
 
 
 def _side_pair_counterpart_ref(
@@ -1276,8 +1344,7 @@ def _side_pair_counterpart_part(
     part_id = _side_pair_base_ref(ref)
     if not part_id:
         return ""
-    named_part = part_body_for_context(context, part_id) is not None
-    if named_part and not by_mesh:
+    if not by_mesh and part_body_for_context(context, part_id) is not None:
         return part_id
 
     owners = _mesh_owner_part_index(context).get(part_id, ())
@@ -1305,7 +1372,9 @@ def _side_pair_counterpart_part(
             return source_part
         twin = _sideless_counterpart(context, source_part, target_slot_def)
         return twin if twin in fitting else None
-    if named_part and part_id in candidates:
+    # 2026-12-01: Every owner came from the part-body index, so membership
+    # here also establishes that the mesh name is an actual part ID.
+    if part_id in candidates:
         return part_id
     return candidates[0]
 
@@ -1438,6 +1507,8 @@ def resolve_side_pair_plan(
     context: VehicleContext,
     config_name: str,
     side_pairs: Iterable[dict[str, object]],
+    *,
+    row_candidates=None,
 ) -> dict[str, object] | None:
     """Turn Equivalent Parts rows into trim-specific slot updates.
 
@@ -1459,6 +1530,8 @@ def resolve_side_pair_plan(
 
     single_seats = {(p["left"], p["right"]) for p in normalized if p.get("kind") == "seat_slot"}
     normalized = [p for p in normalized if p.get("kind") != "seat_slot"]
+    if row_candidates is None:
+        row_candidates = _side_pair_row_candidates(context, normalized)
     selected = selected_parts_for_config(context, config_name)
     usage = slot_usage_for_configs(context, [config_name])
     instances = selected_part_instances(selected)
@@ -1477,7 +1550,7 @@ def resolve_side_pair_plan(
         if not source_part or not source_slot or not source_path:
             continue
         counterpart_ref, carries_the_mesh = _side_pair_counterpart_ref(
-            context, normalized, instance, answered_refs
+            context, row_candidates(source_part) if normalized else (), instance, answered_refs
         )
         if not counterpart_ref:
             continue
@@ -1661,6 +1734,8 @@ def slot_pair_plans_for_variants(
     context: VehicleContext,
     conversion: dict[str, object],
     config_names: Iterable[str],
+    *,
+    check=lambda: None,
 ) -> dict[str, dict[str, object]]:
     slot_pairs = active_slot_pairs(conversion)
     side_pairs = normalized_side_pairs(conversion.get("sidePairs"))
@@ -1670,10 +1745,12 @@ def slot_pair_plans_for_variants(
                       or not {_side_pair_ref_slot(p["left"]), p["right"].removeprefix("slot:")} & assigned_slots]
     if not slot_pairs and not side_pairs:
         return {}
+    row_candidates = _side_pair_row_candidates(context, side_pairs)
     plans: dict[str, dict[str, object]] = {}
     for config_name in config_names:
+        check()
         slot_plan = resolve_slot_pair_plan(context, config_name, slot_pairs)
-        side_plan = resolve_side_pair_plan(context, config_name, side_pairs)
+        side_plan = resolve_side_pair_plan(context, config_name, side_pairs, row_candidates=row_candidates)
         if slot_plan is None:
             plan = side_plan
         elif side_plan is None:
@@ -2407,4 +2484,4 @@ def auto_delta_source_refs(context: VehicleContext, conversion: dict[str, object
 
 STEERING_PROP_STR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
 
-__all__ = ['find_part_body', 'part_body_for_context', 'part_named_array_for_context', 'part_mesh_names_for_context', 'authored_mirror_rows', 'mirror_rows_for_parts', 'mesh_owner_parts', 'part_slot_defs_for_context', 'parts_fitting_slot', 'load_context_pc', 'load_context_info', 'vehicle_namespace_main_part', 'resolve_selected_parts', 'selected_parts_for_config', 'find_hand_authored_opposite_group', 'resolve_slot_pair_plan', 'resolve_side_pair_plan', 'slot_pair_plans_for_variants', 'slot_pair_plan_relocations', 'authored_group_source_parts', 'authored_group_meshes', 'part_variable_scope', '_NODE_ROW_RE', 'selected_part_instances', 'part_instance_options', 'part_instance_variable_scope', 'iter_node_rows', 'jbeam_group_names', 'iter_jbeam_table_rows', 'node_group_names', 'vehicle_node_group_names', 'wheel_group_names', 'flexbody_row_groups', 'populated_node_groups', 'node_groups_for_selection', 'flexbody_row_is_bound', 'selected_parts_in_merge_order', 'selected_node_positions_for_config', 'selected_node_positions_for_parts', 'prop_row_mesh', 'prop_row_nodes_present', 'selected_prop_mesh_positions', 'mesh_roles_for_config', 'selected_mesh_roles', 'active_part_modes', 'TEXTURE_CORRECTION_MODES', 'texture_correction_applies', 'active_texture_correction_mesh_ids', 'texture_correction_atlas_dependencies', 'whole_mesh_mirror_correction_ids', 'texture_flip_mesh_ids', 'structural_mirror_source_for_settings', 'structural_mirror_sources', 'fallback_structural_part_modes', 'selected_steering_refs', 'auto_delta_source_refs', 'STEERING_PROP_STR_RE']
+__all__ = ['find_part_body', 'part_body_for_context', 'part_named_array_for_context', 'part_mesh_names_for_context', 'authored_mirror_rows', 'mirror_rows_for_parts', 'mesh_owner_parts', 'texture_correction_owners_by_source', 'part_slot_defs_for_context', 'parts_fitting_slot', 'load_context_pc', 'load_context_info', 'vehicle_namespace_main_part', 'resolve_selected_parts', 'selected_parts_for_config', 'hand_authored_counterpart_lookup', 'find_hand_authored_opposite_group', 'resolve_slot_pair_plan', 'resolve_side_pair_plan', 'slot_pair_plans_for_variants', 'slot_pair_plan_relocations', 'authored_group_source_parts', 'authored_group_meshes', 'part_variable_scope', '_NODE_ROW_RE', 'selected_part_instances', 'part_instance_options', 'part_instance_variable_scope', 'iter_node_rows', 'jbeam_group_names', 'iter_jbeam_table_rows', 'node_group_names', 'vehicle_node_group_names', 'wheel_group_names', 'flexbody_row_groups', 'populated_node_groups', 'node_groups_for_selection', 'flexbody_row_is_bound', 'selected_parts_in_merge_order', 'selected_node_positions_for_config', 'selected_node_positions_for_parts', 'prop_row_mesh', 'prop_row_nodes_present', 'selected_prop_mesh_positions', 'mesh_roles_for_config', 'selected_mesh_roles', 'active_part_modes', 'TEXTURE_CORRECTION_MODES', 'texture_correction_applies', 'active_texture_correction_mesh_ids', 'texture_correction_atlas_dependencies', 'whole_mesh_mirror_correction_ids', 'texture_flip_mesh_ids', 'structural_mirror_source_for_settings', 'structural_mirror_sources', 'fallback_structural_part_modes', 'selected_steering_refs', 'auto_delta_source_refs', 'STEERING_PROP_STR_RE']

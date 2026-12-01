@@ -82,6 +82,8 @@ def job_signature(job, prepared):
         identity.append(job["steering_columns"])
     if job.get('adoptable_props'):
         identity.append({'adoptable_props': job['adoptable_props']})
+    if 'preview_skins' in job:
+        identity.append({'preview_skins': job['preview_skins']})
     return json.dumps(identity, sort_keys=True)
 
 

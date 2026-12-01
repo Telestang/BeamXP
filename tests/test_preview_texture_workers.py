@@ -8,7 +8,7 @@ import time
 import zipfile
 from concurrent.futures import CancelledError, ProcessPoolExecutor
 from pathlib import Path
-from threading import Event
+from threading import Event, Timer
 
 import pytest
 
@@ -54,24 +54,29 @@ def test_preview_pool_lifecycle_and_cancellation(tmp_path, monkeypatch, cancel):
     cancelled = Event()
     workspaces = []
     previous = {child.pid for child in multiprocessing.active_children()}
+    timer = None
+    accepted_at = None
+
     def progress(event):
+        nonlocal accepted_at, timer
         if "workspace" in event:
             workspaces.append(Path(event["workspace"]))
+            if cancel:
+                # 2026-12-01: Count cancellation latency after the runner
+                # starts. A loaded Windows process can take seconds to import.
+                accepted_at = time.monotonic()
+                timer = Timer(2, cancelled.set)
+                timer.start()
         if cancel and workspaces and len(list(workspaces[-1].iterdir())) == 2:
             cancelled.set()
     # 2026-11-12: Cancel while the tasks run, after the parent accepted the
     # request. The callback above also verifies regular progress forwarding.
-    from threading import Timer
-    timer = Timer(2, cancelled.set) if cancel else None
-    if timer:
-        timer.start()
-    started = time.monotonic()
     try:
         job = {"source": {"source_zip": str(archive)}, "slow": cancel}
         if cancel:
             with pytest.raises(CancelledError):
                 corrected_preview.correction_bundle(job, [], cancelled, progress)
-            assert time.monotonic() - started < 8
+            assert accepted_at is not None and time.monotonic() - accepted_at < 8
             assert not list((constants.USER_DATA_DIR / "cache/corrected_preview").iterdir())
         else:
             result = corrected_preview.correction_bundle(job, [], cancelled, progress)

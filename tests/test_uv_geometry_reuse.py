@@ -45,6 +45,23 @@ def test_extent_matches_tile_walk_at_wrap_boundaries_and_rounding_ties(size):
         assert paths._island_extent_px(triangles, *size) == scalar_extent(triangles, *size)
 
 
+def test_extent_clips_only_faces_spanning_tiles_in_a_wrapped_chart():
+    faces = [
+        [(-2.75, .125), (-2.25, .625), (-2.75, .625)],
+        [(3.5, -2.), (3.5, -2.), (3.5, -2.)],
+    ]
+    crossing = [(3.75, -.75), (4.125, -.5), (3.875, -.5)]
+    expected = scalar_extent(faces + [crossing], 65, 33)
+    with patch.object(paths, "_clip_to_unit_tile", wraps=paths._clip_to_unit_tile) as clip:
+        assert paths._island_extent_px(faces + [crossing], 65, 33) == expected
+        assert clip.call_count == 2
+
+
+def test_wrapped_extent_respects_input_precision_at_a_half_pixel():
+    faces = np.array([[(1., .75), (1.5004884, .75), (1., .25)]], dtype=np.float32)
+    assert paths._island_extent_px(faces, 4096, 8) == scalar_extent(faces, 4096, 8)
+
+
 @pytest.mark.parametrize("dtype", [np.float64, np.float32, np.int32])
 def test_in_tile_clip_preserves_values_dtype_and_output_ownership(dtype):
     polygon = np.array([[0., 0.], [1., 0.], [.5, 1.]], dtype=dtype)

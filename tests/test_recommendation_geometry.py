@@ -13,6 +13,7 @@ from zipfile import ZipFile
 
 import numpy as np
 
+from beamxp.core import shape_source
 from beamxp.hand_drive_ui.recommendation_controls import (
     driver_footrest,
     pedal_offsets,
@@ -20,7 +21,11 @@ from beamxp.hand_drive_ui.recommendation_controls import (
     trigger_hosts,
 )
 from beamxp.hand_drive_ui.recommendation_engine import (
+    _add_move_offsets,
     _add_trigger_rows,
+    _driver_side,
+    _fitted_wheel_station,
+    _steering_reference,
     _suppress_symmetric_reflections,
     _warning_cluster,
 )
@@ -92,7 +97,7 @@ class SymmetryTests(unittest.TestCase):
         scene.append(twin)
         context.objects["other"] = replace(context.objects["panel"], id="other", name="other")
         context.preview_by_id["other"] = {"center": (3, 0, 0)}
-        with TemporaryDirectory() as directory, patch("beamxp.hand_drive_ui.recommendation_archives.parse", wraps=ET.parse) as read:
+        with TemporaryDirectory() as directory, patch.object(shape_source, "parse_member", wraps=shape_source.parse_member) as read:
             context.source_zip = Path(directory) / "vehicle.zip"
             with ZipFile(context.source_zip, "w") as archive:
                 archive.writestr(context.objects["panel"].dae_path, ET.tostring(tree.getroot()))
@@ -100,7 +105,8 @@ class SymmetryTests(unittest.TestCase):
             self.assertAlmostEqual(np.ptp(result["points"][:, 0]), 2.)
             self.assertIs(result, geometry_for_ids(context, ["panel"])["panel"])
             self.assertEqual(read.call_count, 1)
-            geometry_for_ids(context, ["panel"], appearance=True)
+            triangles = result["triangles"]
+            self.assertIs(geometry_for_ids(context, ["panel"], appearance=True)["panel"]["triangles"], triangles)
             self.assertEqual(read.call_count, 1)
             # 2026-11-11: A later mesh batch reuses the same read-only source
             # index, while its fitted centre still controls its placement.
@@ -154,6 +160,29 @@ class SymmetryTests(unittest.TestCase):
 
 
 class ControlTests(unittest.TestCase):
+    def test_wheel_moves_across_either_fitted_station_and_missing_shapes_cannot_set_offsets(self):
+        centers = {"left_rim": (.4, 0, 1), "right_rim": (-.12, 0, 1), "shared": (-.12, 0, 1),
+                   "missing": (-.8, 0, 1), "passenger": (-.3, 0, .3)}
+        steering = set(centers) - {"passenger"}
+        parts = {mesh: part_body(mesh, props=(("steering", mesh),)) for mesh in steering}
+        context = mesh_context(centers, parts=parts)
+        context.objects["missing"] = replace(context.objects["missing"], dae_path="")
+        context.preview_by_id["missing"]["bounds"] = ((-1, 0, 0), (-.5, 0, 0))
+        context.variant_dependent_meshes.add("shared")
+        evidence = vehicle_evidence(context)
+        fitments = {"left_rim": {"LHD"}, "right_rim": {"RHD"}, "shared": {"LHD", "RHD"},
+                    "missing": {"RHD"}, "passenger": {"LHD"}}
+        station = _fitted_wheel_station(context, evidence, steering, fitments)
+        self.assertEqual(station, steering - {"missing"})
+        self.assertNotEqual(_steering_reference(context, steering), "missing")
+        self.assertEqual(_driver_side(context, steering, 0), 1)
+        rows = [{"object_id": mesh, "mode": "translate", "reason": "test"} for mesh in centers]
+        _add_move_offsets(context, evidence, rows, 0., 1, .8, fitments, wheel_station=station)
+        offsets = {row["object_id"]: row.get("offset") for row in rows}
+        self.assertEqual(offsets, {"left_rim": None, "right_rim": .24, "shared": None,
+                                   "missing": None, "passenger": -.6})
+        self.assertEqual({row["object_id"] for row in rows if row.get("wheel_station_auto")}, {"left_rim", "shared"})
+
     def test_footrest_requires_a_nearby_pedal_on_the_driver_side(self):
         centers = {"brake": (.4, -.8, .4), "footrest": (.6, -.8, .35),
                    "rear_footrest": (.6, 1., .35), "passenger_footrest": (-.6, -.8, .35)}

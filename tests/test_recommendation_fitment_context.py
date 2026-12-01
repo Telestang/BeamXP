@@ -7,8 +7,8 @@ import zipfile
 from contextlib import nullcontext
 from dataclasses import fields
 from types import SimpleNamespace
-from unittest.mock import patch
-from xml.etree.ElementTree import ParseError, tostring
+from unittest.mock import Mock, patch
+from xml.etree.ElementTree import tostring
 
 import numpy as np
 import pytest
@@ -123,9 +123,8 @@ def test_archive_session_reads_multiple_daes_once_and_reopens_changed_source(tmp
 
     monkeypatch.setattr(archive_module, "ZipFile", open_archive)
     context = SimpleNamespace()
-    with archive_module.source_archive_session(context):
-        read = context._recommendation_dae_reader
-        stamp = fitment_module._file_stamp(source)
+    with archive_module.source_archive_session(context) as read:
+        stamp = fitment_module.archive_stamp(source)
         for path in ("first.dae", "second.dae"):
             assert tostring(read(source, path, stamp).getroot()) == tostring(core.parse_dae(source, path).getroot())
         assert len(opened) == 1 and opened[0].fp is not None
@@ -137,6 +136,8 @@ def test_archive_session_reads_multiple_daes_once_and_reopens_changed_source(tmp
 
 
 def test_archive_session_limits_handles_and_cleans_up_after_bad_xml(tmp_path, monkeypatch):
+    monkeypatch.setattr(archive_module.shape_source, 'CACHE_DIR', tmp_path / 'recovered')
+    monkeypatch.setattr(archive_module.shape_source, '_game_executable', Mock(side_effect=ValueError("No game")))
     sources = [tmp_path / f"source-{i}.zip" for i in range(5)]
     for source in sources:
         with zipfile.ZipFile(source, "w") as archive:
@@ -150,16 +151,15 @@ def test_archive_session_limits_handles_and_cleans_up_after_bad_xml(tmp_path, mo
         return archive
 
     monkeypatch.setattr(archive_module, "ZipFile", open_archive)
-    previous = object()
-    context = SimpleNamespace(_recommendation_dae_reader=previous)
-    with pytest.raises(ParseError), archive_module.source_archive_session(context):
-        read = context._recommendation_dae_reader
+    context = SimpleNamespace()
+    with pytest.raises(ValueError, match="Shape recovery failed"), archive_module.source_archive_session(context) as read:
         for source in sources:
-            read(source, "valid.dae", fitment_module._file_stamp(source))
+            read(source, "valid.dae", fitment_module.archive_stamp(source))
         assert opened[0].fp is None
         assert sum(archive.fp is not None for archive in opened) == 4
-        read(sources[-1], "broken.dae", fitment_module._file_stamp(sources[-1]))
-    assert context._recommendation_dae_reader is previous
+        read(sources[-1], "broken.dae", fitment_module.archive_stamp(sources[-1]))
+    with archive_module.source_archive_session(context) as new_reader:
+        assert new_reader is not read
     assert all(archive.fp is None for archive in opened)
 
 
@@ -301,7 +301,7 @@ def test_cached_part_contributions_equal_uncached_geometry(tmp_path):
     with patch.object(core, "iter_node_rows", wraps=core.iter_node_rows) as node_rows, \
             patch.object(core, "prop_row_world_matrix", wraps=core.prop_row_world_matrix) as matrices, \
             patch.object(fitment_module, "_placed_geometry", wraps=fitment_module._placed_geometry) as placements, \
-            patch.object(fitment_module, "_file_stamp", wraps=fitment_module._file_stamp) as stamps:
+            patch.object(fitment_module, "archive_stamp", wraps=fitment_module.archive_stamp) as stamps:
         second = fitment_context(core, ctx, second_witness)
     assert node_rows.call_count == 0
     assert matrices.call_count == placements.call_count == 0
@@ -376,6 +376,24 @@ def test_source_archive_change_invalidates_same_witness_and_part_geometry(tmp_pa
     assert first is not second
     assert not np.allclose(before, after)
     assert before == pytest.approx(geometry_for_ids(first.context, ["control"])["control"]["triangles"])
+
+
+def test_unavailable_source_is_retried_through_optional_fitment_and_part_caches(tmp_path, monkeypatch):
+    from beamxp.hand_drive_ui.recommendation_optional import evaluate_fitment
+
+    ctx, witness, _dae = fixture(tmp_path)
+    def evaluate():
+        return evaluate_fitment(core, ctx, witness, {"control"}, set(), [], set(), lambda *_args, **_kwargs: [])
+
+    with monkeypatch.context() as unavailable, archive_module.track_shape_reads() as errors:
+        unavailable.setattr(archive_module.shape_source, "parse_member", Mock(side_effect=OSError("busy")))
+        _missing, fitment, usable, *_ = evaluate()
+        assert not usable
+        assert set(fitment["_unreadable_shapes"]) == errors == {(str(ctx.objects["control"].dae_source_zip), "common.dae")}
+    assert not ctx._recommendation_fitment_contexts
+    _missing, fitment, usable, *_ = evaluate()
+    assert usable == {"control"}
+    assert "_unreadable_shapes" not in fitment
 
 
 @pytest.mark.parametrize("change", ["component", "slot_option"])

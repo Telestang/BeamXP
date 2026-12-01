@@ -168,6 +168,8 @@ class PreviewProcess:
                 if trigger_actions_ready is not None:
                     # 2026-11-24: Only completion needs the trigger table. A
                     # config switch or shutdown can cancel even if Tk is gone.
+                    if on_progress is not None and not trigger_actions_ready.done():
+                        on_progress('Resolving trigger placements')
                     while not trigger_actions_ready.done():
                         if cancelled.wait(.05):
                             raise CancelledError()
@@ -190,6 +192,8 @@ class PreviewProcess:
 
                 if request['kind'] == 'scene' and on_preview is not None:
                     completion = {**completion, 'publish_texture_layout': True}
+                    if on_progress is not None:
+                        on_progress('Resolving mesh and texture dependencies for the selected build configurations')
                 result = process(context, completion, cancelled, progress)
                 if cancelled.is_set():
                     raise CancelledError()

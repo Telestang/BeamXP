@@ -57,6 +57,30 @@ def test_scope_keeps_optional_texture_settings_and_rejects_incompatible_parts(op
     assert json.dumps(core.load_context_pc(ctx, ctx.variants['base'].pc_path), sort_keys=True) == before
 
 
+def test_build_worker_reuses_saved_roles_only_for_source_meshes(optional_context, monkeypatch):
+    ctx = fitted_context(optional_context)
+    ctx.variants["second"] = replace(ctx.variants["base"], name="second")
+    conversion = recipe()
+    conversion["variants"]["second"] = dict(conversion["variants"]["base"])
+    names = tuple(ctx.variants)
+    known = {name: core.mesh_roles_for_config(ctx, name) for name in names}
+    core.save_cached_mesh_roles(ctx, known)
+    ctx.mesh_roles_cache.clear()
+
+    read_roles = core.selected_mesh_roles
+    def checked(context, configs):
+        assert all((name in context.mesh_roles_cache) == (not hasattr(context, "_instance_mesh_sources"))
+                   for name in configs)
+        return read_roles(context, configs)
+
+    monkeypatch.setattr(core, "selected_mesh_roles", checked)
+    expected = prepare_build_inputs(core, ctx, conversion, resolve_fallback=False)
+    ctx._instance_mesh_sources = {}
+    ctx.mesh_roles_cache.clear()
+    projected = prepare_build_inputs(core, ctx, conversion, resolve_fallback=False)
+    assert projected.texture_correction_source_ids == expected.texture_correction_source_ids == {"accessory"}
+
+
 @pytest.mark.parametrize('unit', [1, .01])
 def test_optional_clone_and_geometry_match_equipped_mirrored_preview(optional_context, tmp_path, unit):
     ctx = fitted_context(optional_context)

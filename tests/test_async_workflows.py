@@ -63,7 +63,7 @@ def test_vehicle_load_migrates_legacy_designs_off_thread(monkeypatch, tmp_path):
     conversion = {"plate": {"mode": "custom", "config": config}, "variants": {}}
     monkeypatch.setenv("BEAMXP_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(core, "load_vehicle_context", lambda *_args, **_kwargs: context)
-    monkeypatch.setattr(core, "load_or_create_conversion", lambda _context: (conversion, True))
+    monkeypatch.setattr(core, "load_or_create_conversion", lambda _context, *, cancel_check: (conversion, True))
     monkeypatch.setattr(core, "load_cached_variant_hands", lambda *_args: {})
     monkeypatch.setattr(plates, "prepare_native_plate_designs", lambda *_args: None)
     monkeypatch.setattr(variant_metadata, "prepare_plate_choices", lambda *_args: None)

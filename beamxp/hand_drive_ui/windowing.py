@@ -35,6 +35,8 @@ class WindowingMixin:
         close_files(self)
         close(self)
         close_preview(self)
+        if pool := getattr(self, "_recommendation_executor", None):
+            pool.shutdown(wait=False, cancel_futures=True)
         if close_preparation := getattr(self, "_close_conversion_preparation", None):
             close_preparation()
         if getattr(self, "_texture_preparer", None) is not None:
@@ -56,7 +58,8 @@ class WindowingMixin:
             texture_thread = getattr(getattr(self, "_texture_preparer", None), "_thread", None)
             loading = any(thread.is_alive() for thread in getattr(self, "_vehicle_load_threads", ()))
             building = any(thread.is_alive() for thread in getattr(self, "_build_threads", ()))
-            if not prepared or not preview_closed(self) or loading or building or (texture_thread is not None and texture_thread.is_alive()):
+            reviewing = any(not job.done() for job in getattr(self, "_recommendation_jobs", ()))
+            if not prepared or not preview_closed(self) or loading or building or reviewing or (texture_thread is not None and texture_thread.is_alive()):
                 # 2026-11-08: Never join workers on Tk. Let their cancellation
                 # finish before mainloop exits and multiprocessing atexit joins
                 # the same children; closing handles concurrently races there.

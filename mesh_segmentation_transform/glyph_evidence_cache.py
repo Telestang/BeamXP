@@ -22,7 +22,7 @@ from beamxp.core.xml_cache import xml_cache_digest
 # changing detection/domain rules, so their version remains valid.
 # 2026-11-18: Preserve per-mesh opacity fallback alongside ordinary evidence;
 # invalidate prepared pixels and preview bundles that used atlas-wide suppression.
-CACHE_VERSION = 5  # 2026-11-30: Preserve disjoint marks on single-layer visibility decals.
+CACHE_VERSION = 6  # 2026-12-01: Discard glyphs shared across different detection resolutions and UV seams.
 DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 
 
@@ -61,7 +61,8 @@ class EvidenceRecipe:
         loaded = context["loaded"]
         # 2026-10-26: Use the parsed tree, including in-memory edits; extraction
         # paths and timestamps change between builds without changing geometry.
-        dae = xml_cache_digest(loaded.tree.getroot())
+        source_digest = context.get("source_digest")
+        dae = source_digest() if source_digest is not None else xml_cache_digest(loaded.tree.getroot())
         # 2026-11-08: Steering references affect the upstream surgery sweep,
         # not detection/correction with supplied DomainMasks. Original-face
         # evidence force-mirrors its topology; final pixel work hashes the
@@ -69,7 +70,7 @@ class EvidenceRecipe:
         # in sweep_record and preparation_key, where they still affect geometry.
         ignored = {"texture_job_workers", "write_preview_png", "write_debug_overlays",
                    "enable_glyph_evidence_cache", "enable_decoded_texture_cache", "enable_correction_work_cache",
-                   "steering_columns"}
+                   "steering_columns", "mesh_part_owners", "mesh_owner_slots"}
         config = {f.name: getattr(context["config"], f.name)
                   for f in fields(context["config"]) if f.name not in ignored}
         # 2026-10-29: Encoder choices cannot affect glyphs. Canonical values
@@ -89,12 +90,12 @@ class EvidenceRecipe:
                 self.files[member] = hashlib.file_digest(stream, "sha256").hexdigest()
         return self.files[member]
 
-    def key(self, tasks):
+    def key(self, tasks, *, source_domains=None):
         from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
 
         archive, loaded = self.context["archive"], self.context["loaded"]
         layers = []
-        for task in tasks:
+        for index, task in enumerate(tasks):
             candidates = [
                 (part, binding) for part, binding in rhd.scoped_parts_using_material(
                     archive, loaded, task.member, list(task.part_scope))
@@ -109,7 +110,12 @@ class EvidenceRecipe:
             scope = {(b.materials_member, b.material_key) for _, b in candidates}
             records = [r for r in archive.materials if (r.materials_member, r.key) in scope]
             masks = task.masks
-            if id(masks) not in self.domains:
+            if source_domains is not None:
+                # 2026-12-01: Original-face detection force-mirrors every part.
+                # The source XML, units, config, symbols and bindings are already
+                # pinned. Include the exact raster size and ordered part records.
+                domain = ("original-face-mask-v1", *source_domains[index])
+            elif id(masks) not in self.domains:
                 # 2026-10-26: Derived island/plan caches mutate during detection;
                 # only the authored inputs belong in a persistent identity.
                 self.domains[id(masks)] = _digest((
@@ -117,9 +123,11 @@ class EvidenceRecipe:
                     masks.axis_map, masks.mirrored_uv, masks.mirrored_xyz,
                     masks.island_triangle_groups,
                 ))
+            if source_domains is None:
+                domain = self.domains[id(masks)]
             layers.append((task.member, task.material, task.material_layer_scope,
                            task.part_scope, task.symbols, task.detection_size, task.detect,
-                           self.domains[id(masks)], candidates, records, normals, opacity,
+                           domain, candidates, records, normals, opacity,
                            [(member, self.member_digest(member)) for member in members]))
         return _digest((self.base, layers))
 

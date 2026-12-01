@@ -1,7 +1,9 @@
 """2026-11-11: Shared trigger evidence follows exact source rows and frames."""
 
 import json
+from concurrent.futures import CancelledError
 from unittest.mock import Mock
+from zipfile import ZipFile
 
 import pytest
 
@@ -78,6 +80,71 @@ def test_returned_table_rows_are_independent_of_reused_evidence():
     fresh = TriggersWorkflowMixin._collect_trigger_boxes(context, ("road", "raised"))
     assert {row["at"] for row in fresh} == {(1.2, .3, -.4), (1.2, 2.3, -.4)}
     assert all(row["parts"] == ["controls"] for row in fresh)
+
+
+def test_reopened_trigger_inventory_reuses_complete_source_and_exact_trim_order(tmp_path, monkeypatch):
+    archive = tmp_path / "acme.zip"
+    fixture = scoped_context()
+    with ZipFile(archive, "w") as package:
+        for member, value in fixture.jbeam_texts.items():
+            package.writestr(member, value)
+        for path, pc in fixture.pc_cache.items():
+            package.writestr(path, json.dumps(pc))
+
+    def reopen():
+        context = scoped_context()
+        context.project_dir, context.source_zip = tmp_path, archive
+        return context
+
+    collect = TriggersWorkflowMixin._collect_trigger_boxes
+    selected = Mock(wraps=core.selected_parts_for_config)
+    monkeypatch.setattr(core, "selected_parts_for_config", selected)
+    requested = ("road", "raised")
+    expected = collect(reopen(), requested)
+    assert len(expected) == 2 and selected.called
+    selected.reset_mock()
+    reused = collect(reopen(), requested)
+    assert reused == expected
+    reused[0]["parts"].append("modified")
+    assert collect(reopen(), requested) == expected
+    assert isinstance(reused[0]["key"][1], tuple)
+    selected.assert_not_called()
+    assert len(collect(reopen(), ("raised",))) == 1 and selected.called
+    selected.reset_mock()
+    assert collect(reopen(), tuple(reversed(requested))) == expected and selected.called
+    selected.reset_mock()
+    with ZipFile(archive, "a") as package:
+        package.writestr("updated.txt", "changed package")
+    assert collect(reopen(), requested) == expected and selected.called
+
+
+def test_failed_cancelled_or_synthetic_fitments_never_publish_partial_trigger_inventories(tmp_path, monkeypatch):
+    from beamxp.hand_drive_ui import recommendation_cache
+
+    source_key = Mock(return_value="source")
+    monkeypatch.setattr(recommendation_cache, "recommendation_source_key", source_key)
+    context = scoped_context()
+    context.project_dir = tmp_path
+    collect = TriggersWorkflowMixin._collect_trigger_boxes
+    real_select = core.selected_parts_for_config
+
+    def select(ctx, name):
+        if name == "raised":
+            raise RuntimeError("unavailable")
+        return real_select(ctx, name)
+
+    monkeypatch.setattr(core, "selected_parts_for_config", select)
+    assert len(collect(context, ("road", "raised"))) == 1
+    monkeypatch.setattr(core, "selected_parts_for_config", real_select)
+    context._recommendation_cancel_check = Mock(side_effect=[None, None, CancelledError()])
+    with pytest.raises(CancelledError):
+        collect(context, ("road", "raised"))
+    del context._recommendation_cancel_check
+    source_key.reset_mock()
+    context._recommendation_fitment_source = True
+    assert len(collect(context, ("road", "raised"))) == 2
+    source_key.assert_not_called()
+    assert not list(tmp_path.rglob("*.npz"))
 
 
 def test_instance_view_reuse_tracks_variables_disable_and_inherited_options(monkeypatch):

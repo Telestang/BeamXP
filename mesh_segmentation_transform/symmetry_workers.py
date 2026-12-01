@@ -12,7 +12,7 @@ from beamxp.texture_workers import texture_executor
 _SOURCE = None
 
 
-def _initialise(path, config):
+def _initialise(path, config, source_digest=None):
     from mesh_segmentation_transform.correction_work_cache import SweepCache
 
     global _SOURCE
@@ -20,7 +20,7 @@ def _initialise(path, config):
     # including in-memory edits; reopening loaded.path could read stale art.
     with Path(path).open("rb") as stream:
         loaded = pickle.load(stream)
-    _SOURCE = loaded, config, SweepCache(loaded)
+    _SOURCE = loaded, config, SweepCache(loaded, source_digest)
 
 
 def _sweep(part):
@@ -46,14 +46,14 @@ class SweepBatch:
 
         self.parts, self.cache, self.progress = parts, cache, progress
         self.completed, self.pending, self.lock = set(), [], Lock()
-        digest = None
+        self.source_digest = None
         for index, part in enumerate(parts):
             rhd.emit_progress(progress, "begin", "sweep_parts", f"Analysing mesh symmetry for {part.label}",
                               current=len(self.completed), total=len(parts))
             if part.key not in cache:
-                if digest is None and config.enable_correction_work_cache:
-                    digest = cache.source_digest()
-                _, _, result = sweep_record(loaded, part, config, digest)
+                if self.source_digest is None and config.enable_correction_work_cache:
+                    self.source_digest = cache.source_digest()
+                _, _, result = sweep_record(loaded, part, config, self.source_digest)
                 if result is not None:
                     cache[part.key] = result
             if part.key in cache:
@@ -111,7 +111,7 @@ def prepare_sweeps(loaded, parts, config, cache, log, progress):
             with snapshot.open("wb") as stream:
                 pickle.dump(loaded, stream, protocol=5)
             with texture_executor(ProcessPoolExecutor, temporary_directory=temporary, max_workers=workers,
-                                  initializer=_initialise, initargs=(snapshot, config)) as pool:
+                                  initializer=_initialise, initargs=(snapshot, config, batch.source_digest)) as pool:
                 futures = [(index, part, pool.submit(_sweep, part)) for index, part in pending]
                 for index, _, future in futures:
                     future.add_done_callback(partial(_done, index, report))

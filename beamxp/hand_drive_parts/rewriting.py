@@ -73,6 +73,7 @@ from beamxp.core.files import (
 )
 from beamxp.core.geometry import (
     euler_yxz_from_matrix3,
+    identity_matrix,
     matrix3_from_matrix4,
     mirror_rotation_matrix_x,
     mirrored_base_rotation_global,
@@ -398,6 +399,8 @@ def rewrite_flexbody_meshes_with_transforms(
     if not spans:
         return rewrite_flexbody_meshes(array_text, mesh_map)
 
+    inherited_options = tuple(inherited_options)
+    section_rows = _section_node_transform_rows(array_text)
     out: list[str] = []
     cursor = 0
     for start, end, row in spans:
@@ -406,6 +409,9 @@ def rewrite_flexbody_meshes_with_transforms(
         new_row = row
         baked_mesh = None
         row_transform: tuple[str, float] | None = row_transforms.get(mesh) if mesh else None
+        if row_transform is not None:
+            row = _flexbody_slot_pose(section_rows.get(start, row), inherited_options)
+            new_row = row
         bake_transform_into_dae = True
         if row_transform is not None:
             bake_transform_into_dae = not flexbody_row_can_carry_transform(
@@ -416,11 +422,32 @@ def rewrite_flexbody_meshes_with_transforms(
             # retain their original COLLADA origin instead of baking a second
             # placement into it, which the engine interprets differently.
         if mesh and mesh in mesh_map and shared_bake is not None:
+            geometry_frame = None
+            force_copy = False
+            if row_transform is not None and row_transform[0] == "translate":
+                source = shared_bake.structural_sources.get(mesh, mesh)
+                obj = shared_bake.context.objects.get(source)
+                # 2026-11-30: A bare mounting keeps the shape's local vertices,
+                # even when another mounting gives the same mesh an explicit pos.
+                # Put the displacement into this mounting's geometry in its
+                # actual vehicle frame. Its original node and row stay paired.
+                indexed_pos = mesh in shared_bake.context.jbeam_positioned_flexbodies
+                if bake_transform_into_dae and obj:
+                    frame = flexbody_row_source_matrix(row, inherited_options, source_object=obj)
+                    if (indexed_pos or frame != identity_matrix() or is_shared_dae_object(shared_bake.context, source)
+                            or any(shared_bake.translation_offsets.get(mesh, ()))):
+                        geometry_frame = frame
+                elif not indexed_pos:
+                    # 2026-11-30: A section or slot can supply pos only on
+                    # this mounting. Its JBeam row carries the entire move.
+                    force_copy = True
             baked_mesh = add_baked_shared_mesh(
                 shared_bake,
                 mesh,
                 flexbody_row_source_matrix(row, inherited_options),
                 bake_transform_into_dae,
+                flexbody_geometry_frame=geometry_frame,
+                force_copy=force_copy,
             )
         if row_transform is not None and (baked_mesh is None or not bake_transform_into_dae):
             action, delta_x = row_transform

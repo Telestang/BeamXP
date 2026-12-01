@@ -18,8 +18,8 @@ def test_revision_reuses_portable_key_but_observes_nested_edits(tmp_path, monkey
 
     context, conversion = example(tmp_path)
     context.preview_by_id = {"panel": {"positions": [1.0, 2.0, 3.0]}}
-    encoder = Mock(wraps=prepared_build.identity)
-    monkeypatch.setattr(prepared_build, "identity", encoder)
+    encoder = Mock(wraps=prepared_build._identity_bytes)
+    monkeypatch.setattr(prepared_build, "_identity_bytes", encoder)
     first = revision_key(context, conversion)
     assert revision_key(context, conversion) == first
     assert encoder.call_count == 1
@@ -28,10 +28,72 @@ def test_revision_reuses_portable_key_but_observes_nested_edits(tmp_path, monkey
     assert second != first and encoder.call_count == 2
     conversion["parts"]["mesh"]["mode"] = "skip"
     third = revision_key(context, conversion)
-    assert third != second and encoder.call_count == 3
+    assert third != second and encoder.call_count == 2
     context.source_zip.write_bytes(b"new source")
     assert revision_key(context, conversion) != third
-    assert encoder.call_count == 4
+    assert encoder.call_count == 3
+
+
+def test_portable_revision_matches_existing_prepared_files(tmp_path):
+    from beamxp.conversion_preparation import snapshot_key
+    from beamxp.jbeam_preparation import _stamp
+    from beamxp.prepared_build import VERSION, identity
+
+    context, conversion = example(tmp_path)
+    source = {key: value for key, value in vars(context).items()
+              if not key.startswith("_") and not key.endswith("_cache")}
+    expected = identity((VERSION, source, [_stamp(context.source_zip)], snapshot_key(context, conversion)[1]))
+    assert revision_key(context, conversion) == expected
+
+
+def test_texture_fix_edits_reuse_final_swaps_across_reload(tmp_path, monkeypatch):
+    from beamxp.build_preparation import set_texture_scope
+
+    context, conversion = example(tmp_path)
+    def make_inputs(*args, **kwargs):
+        inputs = SimpleNamespace(object_modes={"mesh": "mirrorStructural"}, structural_sources={"mesh": "twin"},
+                                 prop_meshes={"mesh"}, flexbody_meshes=set(), node_mirror_map={})
+        set_texture_scope(core, conversion, inputs)
+        return inputs
+    compute = Mock(side_effect=make_inputs)
+    monkeypatch.setattr(build_preparation, "prepare_build_inputs", compute)
+    empty, old = prepare_inputs(core, context, conversion)
+    assert not empty.texture_correction_source_ids
+    context = SimpleNamespace(**{k: v for k, v in vars(context).items() if not k.startswith("_")})
+    conversion["parts"]["mesh"]["textureCorrection"] = True
+    inputs, token = prepare_inputs(core, context, conversion)
+    assert old != token
+    assert inputs.texture_correction_targets == {"twin": {"mesh"}}
+    assert inputs.force_mirrored_dependency_ids == {"twin"}
+    assert load_inputs(context, conversion, old) is None
+    assert load_inputs(context, conversion, token).texture_correction_targets == inputs.texture_correction_targets
+    assert compute.call_count == 1
+
+
+def test_edit_after_visual_publication_reuses_scope_and_still_validates_physics(tmp_path, monkeypatch):
+    from concurrent.futures import CancelledError
+
+    context, conversion = example(tmp_path)
+    visual = SimpleNamespace(object_modes={"mesh": "mirror"}, structural_sources={},
+                             flexbody_meshes={"mesh"}, prop_meshes=set(), node_mirror_map={})
+    def prepare(*args, before_fallback, **kw):
+        before_fallback(visual)
+        raise CancelledError()
+    compute = Mock(side_effect=prepare)
+    monkeypatch.setattr(build_preparation, "prepare_build_inputs", compute)
+    with pytest.raises(CancelledError):
+        prepare_inputs(core, context, conversion, before_fallback=lambda _: None)
+    conversion["parts"]["mesh"]["textureCorrection"] = True
+    def validate(core, context, conversion, inputs, publish, check):
+        assert inputs.texture_correction_source_ids == {"mesh"}
+        publish(inputs)
+        return inputs
+    fallback = Mock(side_effect=validate)
+    monkeypatch.setattr(build_preparation, "resolve_build_fallback", fallback)
+    published = Mock()
+    _, token = prepare_inputs(core, context, conversion, before_fallback=published)
+    assert compute.call_count == fallback.call_count == published.call_count == 1
+    assert load_inputs(context, conversion, token).texture_correction_source_ids == {"mesh"}
 
 
 def test_shared_component_tables_have_value_identity_and_are_not_retained_across_calls():

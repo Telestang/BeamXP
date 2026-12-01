@@ -4,8 +4,22 @@ import copy
 import hashlib
 import json
 import xml.etree.ElementTree as ET
+from types import SimpleNamespace
 
 COLLADA_NAMESPACE = "http://www.collada.org/2005/11/COLLADASchema"
+
+
+def _serialized_digest(root):
+    # 2026-12-01: ElementTree streams the same US-ASCII XML as tostring.
+    # Avoid allocating another full vehicle document in each worker.
+    digest = hashlib.sha256()
+
+    def write(data):
+        digest.update(data)
+        return len(data)
+
+    ET.ElementTree(root).write(SimpleNamespace(write=write), encoding="us-ascii")
+    return digest.hexdigest()
 
 
 def xml_cache_digest(root: ET.Element) -> str:
@@ -35,10 +49,10 @@ def xml_cache_digest(root: ET.Element) -> str:
             for node in document.iter():
                 node.tag = node.tag[len(prefix):]
             document.attrib = {"xmlns": COLLADA_NAMESPACE, **document.attrib}
-            return hashlib.sha256(ET.tostring(document)).hexdigest()
+            return _serialized_digest(document)
         if all(isinstance(node.tag, str) and "{" not in node.tag and ":" not in node.tag
                for node in nodes):
-            return hashlib.sha256(ET.tostring(root)).hexdigest()
+            return _serialized_digest(root)
 
     def name(value):
         if isinstance(value, ET.QName):

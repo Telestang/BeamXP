@@ -24,10 +24,11 @@ from beamxp.core.texture_cache import (
     decoded_texture_cache,
     retain_pixel_file,
 )
+from beamxp.preview_material_cache import MATERIAL_VERSION
 from beamxp.preview_materials import prepare_materials
 from beamxp.texture_preparation import TextureSource, prepare_preview_textures
 
-PREVIEW_VERSION = 11  # 2026-11-29: Bind corrected pixels to each DAE material slot.
+PREVIEW_VERSION = 12  # 2026-12-01: Resolve control placement with JBeam declarations.
 CACHE_BYTES = 8 * 1024**3  # 2026-10-29: Retain completed config corrections.
 _SOURCE_RESULT = None
 _VALIDATED_BUNDLES = OrderedDict()
@@ -56,10 +57,39 @@ def archive_identity(path, cancelled=None):
 
 def request_jobs(scene):
     """2026-10-27: Use resolved source nodes, including shared-atlas mirrors."""
+    from beamxp.preview_appearance import fitted_skin_suffixes
+
+    jobs = _scene_jobs(scene)
+    appearance = scene.texture_payload.get('appearance') or {}
+    if 'skins' in appearance:
+        # 2026-12-01: Only the converted surface receives corrected pixels.
+        # Stock keeps its own material even when its fitted skin differs.
+        skins = fitted_skin_suffixes(appearance['skins'])
+        jobs = [{**job, 'preview_skins': skins} for job in jobs]
+    return jobs
+
+
+def _scene_jobs(scene):
     payload = scene.texture_payload
     if 'texture_correction_jobs' in payload:
-        visible = {(s.source_zip, s.dae_member): set(s.nodes) for s in scene.texture_sources}
-        return [job for job in payload['texture_correction_jobs']
+        jobs = payload['texture_correction_jobs']
+        if not jobs:
+            return []
+        if "instances" in payload:
+            from beamxp import hand_drive_core as core
+            from beamxp.texture_preparation import sources_from_payload
+            # 2026-12-01: A stock comparison or factory opposite-hand panel can
+            # reference an entire atlas used by generated meshes on other trims.
+            # Only a fitted reflected row can consume its correction bundle.
+            sources = sources_from_payload({
+                "dae_files": payload["dae_files"],
+                "instances": (row for row in payload["instances"] if row.get("view") != "stock"
+                              and row.get("mode") in core.TEXTURE_CORRECTION_MODES),
+            })
+        else:
+            sources = scene.texture_sources
+        visible = {(s.source_zip, s.dae_member): set(s.nodes) for s in sources}
+        return [job for job in jobs
                 if set(job['source']['nodes']).intersection(
                     visible.get((job['source']['source_zip'], job['source']['dae_member']), ()))]
     jobs = []
@@ -117,8 +147,13 @@ def build_bundle(job, assets, destination, progress=lambda _event: None):
         workspace = Path(temporary)
         archive = rhd.scan_vehicle_archive(Path(source.source_zip), workspace / "source", assets,
                                            include_surface_materials=True)
-        loaded = rhd.load_dae(rhd.extract_archive_member(archive, source.dae_member))
+        loaded = rhd.load_dae(rhd.extract_archive_member(archive, source.dae_member, private_shape=True))
         parts = _selected(loaded, source.glyph_nodes)
+        if 'preview_skins' in job:
+            from mesh_segmentation_transform.preview_skin_materials import (
+                fitted_skin_archive,
+            )
+            archive = fitted_skin_archive(archive, loaded, _selected(loaded, source.nodes), job['preview_skins'])
         texture_parts = list(parts)
         members = set(rhd.texture_bindings_for_parts(archive, loaded, parts))
         selected_keys = {part.key for part in parts}
@@ -449,7 +484,8 @@ def check_cancelled(cancelled):
         raise CancelledError()
 
 
-def prepare_textured_scene(context, scene, cancelled, *, on_materials=None, on_racing_materials=None):
+def prepare_textured_scene(context, scene, cancelled, *, on_materials=None, on_racing_materials=None,
+                           on_correction_progress=None):
     if getattr(scene, 'plate_edit', None):
         from beamxp.preview_plate_updates import prepare_plate_edit
 
@@ -503,7 +539,7 @@ def prepare_textured_scene(context, scene, cancelled, *, on_materials=None, on_r
     else:
         appearance = resolve_appearance(scene.texture_payload.get("appearance"), [context.source_zip, *assets],
                                         lambda: check_cancelled(cancelled)) if scene.texture_payload.get("appearance") else {}
-        identity = (PREVIEW_VERSION, tuple((s.source_zip, s.dae_member, s.nodes) for s in sources),
+        identity = (MATERIAL_VERSION, tuple((s.source_zip, s.dae_member, s.nodes) for s in sources),
                     tuple(identify(Path(path)) for path in dict.fromkeys([*(s.source_zip for s in sources), *assets])),
                     json.dumps(appearance, sort_keys=True), material_overrides)
         racing = None
@@ -522,6 +558,7 @@ def prepare_textured_scene(context, scene, cancelled, *, on_materials=None, on_r
                                                   on_materials=on_materials, prepare_glyphs=False, appearance=appearance,
                                                   on_progress=lambda fraction: progress(preparation_end * fraction),
                                                   material_overrides=material_overrides, archive_identity=identify,
+                                                  warm_correction_maps=False,
                                                   **({'racing_preview': racing} if racing else {}))
                 racing = None
                 if not result["errors"]:
@@ -545,12 +582,25 @@ def prepare_textured_scene(context, scene, cancelled, *, on_materials=None, on_r
         on_materials(result)
     bundles = []
     for job_index, job in enumerate(jobs):
+        last_phase, last_report = None, 0.
+
         def correction_progress(event, job_index=job_index):
-            if on_materials:
+            nonlocal last_phase, last_report
+            publish = on_correction_progress or on_materials
+            if publish:
                 event = event if isinstance(event, dict) else {"message": str(event)}
-                on_materials({"progress_only": True, "pending": True, "errors": (),
-                              "correction_status": event.get("message") or event.get("phase", "Preparing corrections"),
-                              "correction_progress": event, "correction_job": job_index, "correction_jobs": len(jobs)})
+                now = time.monotonic()
+                phase = event.get("phase")
+                # 2026-12-01: A warm group can emit per-map notifications much
+                # faster than Tk can paint. Always show the next phase promptly.
+                if on_correction_progress and phase == last_phase and now - last_report < .2:
+                    return
+                last_phase, last_report = phase, now
+                publish({"progress_only": True, "pending": True, "errors": (),
+                         "correction_status": event.get("message") or phase or "Preparing corrections",
+                         "correction_progress": event, "correction_job": job_index, "correction_jobs": len(jobs)})
+
+        correction_progress({"phase": "prepare_bundle", "message": "Checking cached texture corrections"})
         bundle = ready.bundles.get(job_signature(job, prepared)) if ready is not None else None
         if bundle is None and ready is not None:
             from beamxp.preview_texture_dependencies import reusable_bundle
@@ -569,6 +619,9 @@ def prepare_textured_scene(context, scene, cancelled, *, on_materials=None, on_r
     if bundles or getattr(scene, 'corrected_geometry_meshes', ()):
         from beamxp.corrected_preview_scene import apply_corrections
 
+        if on_correction_progress:
+            on_correction_progress({"progress_only": True, "correction_progress": {
+                "phase": "apply_corrections", "message": "Applying corrected preview geometry and materials"}})
         corrected, materials = apply_corrections(scene, result["render_materials"], bundles)
         result = {**result, "scene": corrected, "render_materials": materials}
     result = {**result, "pending": False, "progress_fraction": .9,

@@ -1,10 +1,15 @@
 """Regression coverage for controller selection, parked frames and display UV ownership."""
 
 import json
+import os
+import subprocess
+import sys
+import time
 import zipfile
 from concurrent.futures import CancelledError
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -15,6 +20,90 @@ from beamxp.preview_display_uv import display_reflections
 from beamxp.preview_displays import selected_displays
 from beamxp.preview_surfaces import Surface
 from beamxp.preview_vehicle_state import RENDER_STATES, state_values
+
+
+def test_display_profile_retries_until_windows_releases_the_database(tmp_path, monkeypatch):
+    from beamxp import preview_display_browser as browser
+    temporary = browser.tempfile.TemporaryDirectory(dir=tmp_path)
+    clean = temporary.cleanup
+    retries = []
+
+    def cleanup():
+        if len(retries) < 3:
+            error = PermissionError("Profile in use")
+            error.winerror = 32
+            raise error
+        clean()
+
+    monkeypatch.setattr(temporary, 'cleanup', cleanup)
+    monkeypatch.setattr(browser.tempfile, 'TemporaryDirectory', lambda **_: temporary)
+    monkeypatch.setattr(browser.time, 'sleep', retries.append)
+    with browser._display_profile() as directory:
+        (directory / 'database').touch()
+    assert not directory.exists()
+    assert len(retries) == 3
+
+
+def test_endpoint_waits_for_private_port_file_to_unlock_and_finish(tmp_path, monkeypatch):
+    from beamxp import preview_display_browser as browser
+
+    endpoint = '/devtools/browser/34ea9fb6-9654-40d6-9bea-d527c11dfbcf'
+    read = Mock(side_effect=[FileNotFoundError(), PermissionError(), '9222', '9222\n' + endpoint[:28],
+                             '9222\n' + endpoint])
+    monkeypatch.setattr(Path, 'read_text', read)
+    monkeypatch.setattr(browser.time, 'sleep', lambda _: None)
+    check = Mock()
+    assert browser._display_endpoint(tmp_path, lambda: 0, check) == (9222, endpoint)
+    assert check.call_count == 5
+    with pytest.raises(CancelledError):
+        browser._display_endpoint(tmp_path, lambda: None, Mock(side_effect=CancelledError))
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows Edge launcher hands off its profile')
+def test_display_process_closes_child_even_if_launcher_exits_before_endpoint(tmp_path):
+    import _winapi
+
+    from beamxp.preview_display_browser import _display_process
+
+    pid_file = tmp_path / 'browser.pid'
+    child = [sys.executable, '-c', 'import time; time.sleep(15)']
+    launcher = ('import pathlib, subprocess, sys; '
+                f'p = subprocess.Popen({child!r}); pathlib.Path(sys.argv[1]).write_text(str(p.pid))')
+    with _display_process([sys.executable, '-c', launcher, str(pid_file)]) as poll:
+        deadline = time.monotonic() + 6
+        while poll() is None and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert poll() == 0
+        handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, int(pid_file.read_text()))
+    try:
+        assert _winapi.WaitForSingleObject(handle, 5000) == _winapi.WAIT_OBJECT_0
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows private browser job')
+def test_terminating_worker_also_terminates_its_private_display(tmp_path):
+    import _winapi
+
+    started = tmp_path / 'browser.pid'
+    display = [sys.executable, '-c',
+               ('import os, pathlib, sys, time; p=pathlib.Path(sys.argv[1]); '
+                'tmp=p.with_suffix(".tmp"); tmp.write_text(str(os.getpid())); tmp.replace(p); time.sleep(30)'),
+               str(started)]
+    worker_code = ('import time\nfrom beamxp.preview_display_browser import _display_process\n'
+                   f'with _display_process({display!r}):\n    time.sleep(30)\n')
+    with subprocess.Popen([sys.executable, '-c', worker_code]) as worker:
+        try:
+            deadline = time.monotonic() + 8
+            while not started.is_file() and time.monotonic() < deadline:
+                time.sleep(.02)
+            handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, int(started.read_text()))
+        finally:
+            worker.kill()
+    try:
+        assert _winapi.WaitForSingleObject(handle, 5000) == _winapi.WAIT_OBJECT_0
+    finally:
+        _winapi.CloseHandle(handle)
 
 
 def test_resolve_active_controller_configuration_and_lua_literals(tmp_path):

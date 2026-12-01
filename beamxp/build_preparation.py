@@ -20,11 +20,11 @@ def prepared_node_mirror_map(core, context):
     return pickle.loads(cached[1])
 
 
-def prepared_authored_groups(core, context, conversion, variant_targets, source_hands=None):
+def prepared_authored_groups(core, context, conversion, variant_targets, source_hands=None, check=lambda: None,
+                             *, selected_by_config=None):
     """2026-11-07: Reuse source-only counterpart searches across mesh edits."""
     if not variant_targets:
         return {}
-    selected = {name: core.selected_parts_for_config(context, name) for name in variant_targets}
     # 2026-11-07: Every alternative part may be a candidate, so hashing only
     # fitted bodies would miss a newly authored opposite-hand counterpart.
     inventory = hashlib.sha256(pickle.dumps(
@@ -32,17 +32,27 @@ def prepared_authored_groups(core, context, conversion, variant_targets, source_
          sorted(context.jbeam_texts.items())), protocol=5,
     )).digest()
     cache = getattr(context, "_prepared_authored_groups", {})
+    counterpart = core.hand_authored_counterpart_lookup(context)
     groups = {}
     source_hands = source_hands or {}
     for config, target_hand in sorted(variant_targets.items()):
+        check()
         source_hand = source_hands.get(config)
         if source_hand is None:
             source_hand = core.effective_source_hand(context, conversion, config)
-        tree = hashlib.sha256(pickle.dumps(selected[config], protocol=5)).digest()
-        key = inventory, config, tree, source_hand, target_hand
+        selected = (selected_by_config or {}).get(config)
+        if selected is None:
+            selected = core.selected_parts_for_config(context, config)
+        # 2026-12-01: Counterpart fitting reads the selected instance tree
+        # and its child choices. Numeric and component scopes for geometry
+        # do not participate and can dwarf the tree in each selected trim.
+        tree = hashlib.sha256(pickle.dumps((core.selected_part_instances(selected),
+            selected.get("selected_by_slot", {}), selected.get("selected_by_path", {})), protocol=5)).digest()
+        key = inventory, tree, source_hand, target_hand
         result = cache.get(key)
         if result is None:
-            group = core.find_hand_authored_opposite_group(context, config, source_hand, target_hand)
+            group = core.find_hand_authored_opposite_group(
+                context, config, source_hand, target_hand, counterpart_lookup=counterpart, selected=selected)
             result = pickle.dumps(group, protocol=5)
             cache[key] = result
         group = pickle.loads(result)
@@ -54,6 +64,24 @@ def prepared_authored_groups(core, context, conversion, variant_targets, source_
     return groups
 
 
+def set_texture_scope(core, conversion, inputs):
+    # 2026-12-01: Atlas membership follows the final effective modes, including
+    # swaps, per-instance sources and any accepted physical fallback.
+    modes, sources = inputs.object_modes, inputs.structural_sources
+    marked = core.active_texture_correction_mesh_ids(conversion, object_modes=modes) if modes else set()
+    targets = {}
+    for mesh in sorted(marked):
+        targets.setdefault(sources.get(mesh, mesh), set()).add(mesh)
+    dependencies, forced = core.texture_correction_atlas_dependencies(modes, sources, marked) if targets else ({}, set())
+    inputs.texture_correction_ids = marked
+    inputs.texture_correction_targets = targets
+    inputs.texture_correction_source_ids = set(targets)
+    inputs.shared_atlas_dependency_targets = dependencies
+    inputs.force_mirrored_dependency_ids = forced
+    inputs.whole_mesh_mirror_ids = core.whole_mesh_mirror_correction_ids(
+        modes, sources, inputs.prop_meshes, inputs.flexbody_meshes) if targets else set()
+
+
 def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
                          generated_variant_targets=None, authored_groups=None, slot_pair_plans=None,
                          cancel_check=lambda: None, resolve_fallback=True, before_fallback=None):
@@ -63,9 +91,9 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
     if variant_targets is None:
         variant_targets, _, source_hands = core.selected_variant_targets_and_source_hands(context, conversion)
         generated_variant_targets, authored_groups = core.split_authored_hand_drive_targets(
-            context, conversion, variant_targets, source_hands)
+            context, conversion, variant_targets, source_hands, check=cancel_check)
     if slot_pair_plans is None:
-        slot_pair_plans = core.slot_pair_plans_for_variants(context, conversion, sorted(variant_targets))
+        slot_pair_plans = core.slot_pair_plans_for_variants(context, conversion, sorted(variant_targets), check=cancel_check)
     object_modes: dict[str, str] = {}
     structural_sources: dict[str, str] = {}
     node_mirror_map: dict[str, str] = {}
@@ -77,12 +105,6 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
     translated_flexbody_meshes: set[str] = set()
     translate_magnitudes: dict[str, float] = {}
     texture_flip_ids: set[str] = set()
-    texture_correction_ids: set[str] = set()
-    texture_correction_targets: dict[str, set[str]] = {}
-    texture_correction_source_ids: set[str] = set()
-    shared_atlas_dependency_targets: dict[str, set[str]] = {}
-    force_mirrored_dependency_ids: set[str] = set()
-    whole_mesh_mirror_ids: set[str] = set()
     flexbody_meshes: set[str] = set()
     prop_meshes: set[str] = set()
     origin_repairs: dict[str, tuple[float, float, float]] = {}
@@ -114,6 +136,17 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
                 "Converted outputs require at least one mesh or slot change"
             )
         selected_configs = sorted(generated_variant_targets)
+        if len(selected_configs) > 1:
+            from beamxp.source_analysis_inputs import source_analysis_inputs
+
+            source_analysis_inputs(context)
+            # 2026-12-01: A build/preview worker starts with empty derived
+            # caches. The parts table already persisted roles for source
+            # trims; projected per-instance aliases have different roles.
+            if not hasattr(context, "_instance_mesh_sources") and any(
+                    name not in context.mesh_roles_cache for name in selected_configs):
+                for name, roles in core.load_cached_mesh_roles(context).items():
+                    context.mesh_roles_cache.setdefault(name, roles)
         flexbody_meshes, prop_meshes, _all_meshes = core.selected_mesh_roles(context, selected_configs)
         mesh_scope = core.generated_mesh_scope(
             context, selected_configs, authored_groups, slot_pair_plans
@@ -127,16 +160,22 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
         # 2026-11-19: Explicit transforms also apply to compatible accessories
         # in empty/non-default slots. Use declarations for roles and the same
         # source graph as the clone planner, without equipping saved configs.
+        remaining = {owner for mesh in object_modes for owner in core.mesh_owner_parts(context, mesh)} - handled_parts
+        optional = set()
         for config_name in selected_configs:
+            if not remaining:
+                break
             cancel_check()
             covered = core.authored_group_source_parts(authored_groups.get(config_name))
             covered |= core.authored_group_source_parts(slot_pair_plans.get(config_name))
-            optional = candidates(core, context, core.selected_parts_for_config(context, config_name),
-                                  object_modes, covered, cancel_check, handled_parts=handled_parts)
-            optional_flex, optional_props = mesh_roles(core, context, optional)
-            mesh_scope.update(optional_flex | optional_props)
-            flexbody_meshes.update(optional_flex)
-            prop_meshes.update(optional_props)
+            reachable = candidates(core, context, core.selected_parts_for_config(context, config_name),
+                                   object_modes, covered, cancel_check, owners=remaining)
+            optional.update(reachable)
+            remaining.difference_update(reachable)
+        optional_flex, optional_props = mesh_roles(core, context, optional)
+        mesh_scope.update(optional_flex | optional_props)
+        flexbody_meshes.update(optional_flex)
+        prop_meshes.update(optional_props)
         filter_by_scope = filter_by_scope or bool(mesh_scope)
         # 2026-10-21: a part an Equivalent Parts plan fits keeps its Swap Mesh
         # (see core.slot_plan_placed_parts), so its swapped meshes stay in scope even
@@ -185,28 +224,8 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
             for mesh in selected_meshes(exhaust_setting):
                 object_modes.pop(mesh, None)
                 texture_flip_ids.discard(mesh)
-        # Read once the modes are final: the correction only applies to a mesh
-        # some transform reflected, and both the mesh scope and the Replace
-        # Source fallback to Mirror have had their say by here.
-        texture_correction_ids = core.active_texture_correction_mesh_ids(
-            conversion, object_modes=object_modes
-        )
         structural_sources = core.structural_mirror_sources(context, conversion, object_modes)
         structural_sources = {**{m: src for m, src in sources.items() if m in object_modes}, **structural_sources}
-        for mesh in sorted(texture_correction_ids):
-            source_mesh = structural_sources.get(mesh, mesh)
-            texture_correction_targets.setdefault(source_mesh, set()).add(mesh)
-        texture_correction_source_ids = set(texture_correction_targets)
-        if texture_correction_source_ids:
-            (
-                shared_atlas_dependency_targets,
-                force_mirrored_dependency_ids,
-            ) = core.texture_correction_atlas_dependencies(
-                object_modes, structural_sources, texture_correction_ids
-            )
-            whole_mesh_mirror_ids = core.whole_mesh_mirror_correction_ids(
-                object_modes, structural_sources, prop_meshes, flexbody_meshes
-            )
         node_mirror_map = prepared_node_mirror_map(core, context)
         translated_prop_meshes = {
             mesh for mesh, mode in object_modes.items() if mode == core.MODE_TRANSLATE and mesh in prop_meshes
@@ -264,25 +283,22 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
         translated_flexbody_meshes=translated_flexbody_meshes,
         translate_magnitudes=translate_magnitudes,
         texture_flip_ids=texture_flip_ids,
-        texture_correction_ids=texture_correction_ids,
-        texture_correction_targets=texture_correction_targets,
-        texture_correction_source_ids=texture_correction_source_ids,
-        shared_atlas_dependency_targets=shared_atlas_dependency_targets,
-        force_mirrored_dependency_ids=force_mirrored_dependency_ids,
-        whole_mesh_mirror_ids=whole_mesh_mirror_ids,
         flexbody_meshes=flexbody_meshes,
         prop_meshes=prop_meshes,
         origin_repairs=origin_repairs,
     )
-    if resolve_fallback:
-        from beamxp.structural_fallback import resolve
+    set_texture_scope(core, conversion, inputs)
+    return (resolve_build_fallback(core, context, conversion, inputs, before_fallback, cancel_check)
+            if resolve_fallback else inputs)
 
-        if before_fallback is not None:
-            before_fallback(inputs)
-            cancel_check()
-        inputs = resolve(core, context, conversion, inputs,
-                         lambda recipe: prepare_build_inputs(
-                             core, context, recipe, variant_targets=variant_targets,
-                             generated_variant_targets=generated_variant_targets, authored_groups=authored_groups,
-                             cancel_check=cancel_check, resolve_fallback=False), cancel_check)
-    return inputs
+
+def resolve_build_fallback(core, context, conversion, inputs, before_fallback, check):
+    from beamxp.structural_fallback import resolve
+
+    if before_fallback is not None:
+        before_fallback(inputs)
+        check()
+    return resolve(core, context, conversion, inputs, lambda recipe: prepare_build_inputs(
+        core, context, recipe, variant_targets=inputs.variant_targets,
+        generated_variant_targets=inputs.generated_variant_targets, authored_groups=inputs.authored_groups,
+        cancel_check=check, resolve_fallback=False), check)

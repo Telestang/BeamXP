@@ -7,12 +7,12 @@ import logging
 import os
 import struct
 import subprocess
-import threading
 import time
 import uuid
 import zipfile
 import zlib
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from xml.etree import ElementTree as ET
@@ -30,8 +30,14 @@ _READ_ERRORS = (ET.ParseError, expat.ExpatError, LookupError, zipfile.BadZipFile
 _CHUNK = 1024 * 1024
 
 
-def _identity(archive, member):
-    info = archive.getinfo(member)
+class ShapeImporterUnavailable(ValueError):
+    """The source requires the native importer and this attempt could not run it."""
+
+
+def _archive_sources(archive):
+    inventory = getattr(archive, '_beamxp_shape_sources', None)
+    if inventory is not None and len(archive.filelist) == inventory[0]:
+        return inventory
     if archive.filename is None:
         # 2026-11-30: An anonymous archive has no stable filesystem stamp.
         # Keep its decisions local to this open ZIP, including sibling changes.
@@ -42,13 +48,38 @@ def _identity(archive, member):
         stat = os.fstat(archive.fp.fileno())
         stamp = (str(Path(archive.filename).resolve()), stat.st_mtime_ns, stat.st_ctime_ns,
                  stat.st_size, stat.st_ino)
+    companions = {}
+    for entry in archive.infolist():
+        name = entry.filename
+        if name.lower().endswith('.cdae'):
+            companions.setdefault(name.replace('\\', '/').casefold()[:-5], name)
+    inventory = len(archive.filelist), stamp, companions
+    archive._beamxp_shape_sources = inventory
+    return inventory
+
+
+def member_identity(archive, member):
+    """Identify this exact source and any companion used to recover it."""
+    info = archive.getinfo(member)
+    _, stamp, companions = _archive_sources(archive)
     recipe = [RECOVERY_VERSION, stamp, info.filename, info.file_size, info.CRC]
+    if member.lower().endswith('.dae'):
+        name = companions.get(member.replace('\\', '/').casefold()[:-4])
+        if name is not None:
+            sibling = archive.getinfo(name)
+            recipe.extend((name, sibling.file_size, sibling.CRC))
     return hashlib.sha256(json.dumps(recipe).encode()).hexdigest()
 
 
+@dataclass
+class _MemberState:
+    authored_valid: bool = False
+    compiled_aliases: frozenset[str] | None = None
+
+
 @lru_cache(maxsize=1024)
-def _validated(key):
-    return threading.Event()
+def _member_state(key):
+    return _MemberState()
 
 
 def _copy(source, output, check):
@@ -111,7 +142,7 @@ def _game_executable():
         executable = folder.parent.parent / 'Bin64' / 'BeamNG.drive.x64.exe'
         if executable.is_file():
             return executable
-    raise ValueError("No readable companion CDAE or installed BeamNG importer was found")
+    raise ShapeImporterUnavailable("No readable companion CDAE or installed BeamNG importer was found")
 
 
 def _compile_with_game(executable, current, source_path, check, candidate_path=None):
@@ -142,7 +173,7 @@ end)
             while proc.poll() is None:
                 check()
                 if time.monotonic() > deadline:
-                    raise ValueError("BeamNG timed out importing the source mesh")
+                    raise ShapeImporterUnavailable("BeamNG timed out importing the source mesh")
                 time.sleep(.1)
         finally:
             if proc.poll() is None:
@@ -150,6 +181,8 @@ end)
                 proc.wait()
     result = current / 'result.json'
     status = json.loads(result.read_bytes()) if result.is_file() else {}
+    if 'code' not in status:
+        raise ShapeImporterUnavailable("BeamNG exited without reporting the source mesh import result")
     if status.get('code') != 0 or not (current / 'shape.cdae').is_file():
         raise ValueError("BeamNG could not import the source mesh")
     return _read_compiled(current / 'shape.cdae'), status.get('proof')
@@ -225,10 +258,20 @@ def _compiled_format(prefix, file_size):
 
 
 def compiled_alias_candidates(archive, member):
+    key = member_identity(archive, member)
+    state = _member_state(key)
+    if state.compiled_aliases is not None:
+        return state.compiled_aliases
+    if (CACHE_DIR / (key + '.dae')).is_file():
+        # 2026-12-01: The next parse obtains the names from prepared COLLADA.
+        # A v26 name probe alone would decompress and traverse the whole DTS.
+        return None
     info = archive.getinfo(member)
     with archive.open(info) as source:
         decoder = _compiled_format(source.peek(16), info.file_size)
-        return decoder.compiled_alias_candidates(source, info.file_size) if decoder else None
+        if decoder:
+            state.compiled_aliases = frozenset(decoder.compiled_alias_candidates(source, info.file_size))
+    return state.compiled_aliases
 
 
 def _decode_compiled(archive, member, output, check, work):
@@ -249,8 +292,8 @@ def _resolve(archive, member, work, output, check):
     # 2026-11-30: compileMeshes.lua:work derives this companion from the DAE.
     # Same-stem DTS files can supply independent flexbodies in the same vehicle.
     stem = member.replace('\\', '/').rsplit('.', 1)[0].casefold()
-    sibling = next((name for name in archive.namelist()
-                    if name.replace('\\', '/').casefold() == stem + '.cdae'), None)
+    _, _, companions = _archive_sources(archive)
+    sibling = companions.get(stem)
     if sibling is None:
         _import_source(archive, member, work, output, check)
         return
@@ -300,6 +343,8 @@ def _recover(archive, member, key, original, check):
 
 
 def _prepared_source(archive, member, key, check):
+    if _member_state(key).authored_valid:
+        return None
     try:
         return (CACHE_DIR / (key + '.dae')).open('rb')
     except FileNotFoundError:
@@ -308,32 +353,52 @@ def _prepared_source(archive, member, key, check):
         return None
 
 
+@contextmanager
+def open_prepared_member(archive, member, check=lambda: None):
+    """Yield a read-only local COLLADA file, or None for an authored source."""
+    check()
+    source = _prepared_source(archive, member, member_identity(archive, member), check)
+    if source is None:
+        yield None
+    else:
+        with source:
+            yield source
+
+
 def parse_member(archive, member, check=lambda: None, *, data=None):
     check()
-    key = _identity(archive, member)
-    valid = _validated(key)
-    cached = None if valid.is_set() else _prepared_source(archive, member, key, check)
+    key = member_identity(archive, member)
+    state = _member_state(key)
+    cached = _prepared_source(archive, member, key, check)
     if cached:
         with cached:
-            return _parse(cached, check)
-    try:
-        if data is not None:
-            tree = ET.ElementTree(ET.fromstring(data))
-        else:
-            with archive.open(member) as source:
+            tree = _parse(cached, check)
+        if state.compiled_aliases is None and member.lower().endswith(('.cdae', '.dts')):
+            from beamxp.core.dae import dae_node_aliases
+
+            state.compiled_aliases = frozenset(
+                alias for node in tree.iterfind('.//{*}node') for alias in dae_node_aliases(node)
+            )
+    else:
+        try:
+            if data is not None:
+                tree = ET.ElementTree(ET.fromstring(data))
+            else:
+                with archive.open(member) as source:
+                    tree = _parse(source, check)
+            state.authored_valid = True
+        except _READ_ERRORS as exc:
+            with _recover(archive, member, key, exc, check) as source:
                 tree = _parse(source, check)
-        valid.set()
-        return tree
-    except _READ_ERRORS as exc:
-        with _recover(archive, member, key, exc, check) as source:
-            return _parse(source, check)
+    tree.shape_source_identity = key
+    return tree
 
 
 def copy_member(archive, member, output, check=lambda: None):
     check()
-    key = _identity(archive, member)
-    valid = _validated(key)
-    cached = None if valid.is_set() else _prepared_source(archive, member, key, check)
+    key = member_identity(archive, member)
+    state = _member_state(key)
+    cached = _prepared_source(archive, member, key, check)
     if cached:
         with cached:
             _copy(cached, output, check)
@@ -341,7 +406,7 @@ def copy_member(archive, member, output, check=lambda: None):
     try:
         # 2026-11-30: Extraction can run in its own worker before discovery.
         # Validate while copying, without allocating a second geometry tree.
-        parser = None if valid.is_set() else expat.ParserCreate(namespace_separator='}')
+        parser = None if state.authored_valid else expat.ParserCreate(namespace_separator='}')
         with archive.open(member) as source:
             while chunk := source.read(_CHUNK):
                 check()
@@ -350,7 +415,7 @@ def copy_member(archive, member, output, check=lambda: None):
                 output.write(chunk)
             if parser is not None:
                 parser.Parse(b'', True)
-        valid.set()
+        state.authored_valid = True
     except _READ_ERRORS as exc:
         with _recover(archive, member, key, exc, check) as source:
             output.seek(0)

@@ -784,10 +784,12 @@ def _island_extent_px(
     computed from the polygons instead of from a raster so that sizing 800
     islands does not mean allocating 800 masks.
     """
-    coordinates = np.asarray(triangles, dtype=float)
-    # 2026-11-13: Strictly below 1 preserves the tile enumeration at integer
-    # boundaries. Wrapped charts retain the original clipping and rounding.
-    if len(coordinates) and np.all(coordinates >= 0.0) and np.all(coordinates < 1.0):
+    coordinates = np.asarray(triangles)
+    if not len(coordinates):
+        return 0.0
+    # 2026-12-01: UVs in [0, 1) on both axes need only their extrema.
+    # A vertex at 1 also touches the following tile in the scalar tile walk.
+    if np.all(coordinates >= 0.0) and np.all(coordinates < 1.0):
         low = coordinates.reshape(-1, 2).min(axis=0)
         high = coordinates.reshape(-1, 2).max(axis=0)
         x0 = round(float(low[0]) * (width - 1))
@@ -797,7 +799,26 @@ def _island_extent_px(
         return float(math.sqrt((x1 - x0 + 1) * (y1 - y0 + 1)))
     x0 = y0 = float("inf")
     x1 = y1 = float("-inf")
-    for triangle in triangles:
+    # 2026-12-01: Most triangles in a tiled chart still occupy just one tile.
+    # Translate those in bulk. A face touching the next tile retains its
+    # clipped polygons, including zero-area hits on the opposite pixel edge.
+    if not np.isfinite(coordinates).all():
+        raise ValueError("Non-finite UV coordinates have no atlas extent")
+    single_tile = np.zeros(len(coordinates), dtype=bool)
+    # 2026-12-01: Source UVs are doubles. Lower-precision inputs can round
+    # onto a half pixel during the tile walk, so keep their scalar arithmetic.
+    if coordinates.dtype == np.float64:
+        tiles = np.floor(coordinates)
+        single_tile = np.all(tiles == tiles[:, :1], axis=(1, 2))
+        if single_tile.any():
+            local = (coordinates[single_tile] - tiles[single_tile]).reshape(-1, 2)
+            low, high = local.min(axis=0), local.max(axis=0)
+            x0, x1 = (round(float(u) * (width - 1)) for u in (low[0], high[0]))
+            y0, y1 = (round((1.0 - float(v)) * (height - 1)) for v in (high[1], low[1]))
+    for index in np.flatnonzero(~single_tile):
+        if x0 == y0 == 0 and x1 == width - 1 and y1 == height - 1:
+            break
+        triangle = triangles[index]
         for shift_u in range(
             math.floor(min(u for u, _ in triangle)),
             math.floor(max(u for u, _ in triangle)) + 1,

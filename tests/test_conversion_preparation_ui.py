@@ -31,6 +31,7 @@ class Harness(ConversionPreparationMixin, TexturePreparationMixin, BuildAndPrevi
         self.variant_detection_complete = True
         self._conversion_preparer = Mock()
         self._texture_preparer = Mock()
+        self._texture_preparer.busy = False
         self.callbacks, self.cancelled_callbacks = {}, []
         self.next_callback = 0
         self.worker_queue = Queue()
@@ -149,6 +150,18 @@ def test_view_flags_and_duplicate_requests_leave_the_debounce_in_place():
     assert app._conversion_preparation_after == callback
     assert app.cancelled_callbacks == []
     app._conversion_preparer.cancel.assert_not_called()
+
+
+def test_speculative_preparation_waits_for_focused_texture_worker():
+    app = Harness()
+    app._texture_preparer.busy = True
+    app._schedule_conversion_preparation()
+    app.flush_debounce()
+    app._conversion_preparer.submit.assert_not_called()
+    _, resume = app.callbacks.pop(app._conversion_preparation_after)
+    app._texture_preparer.busy = False
+    resume()
+    app._conversion_preparer.submit.assert_called_once()
 
 
 def test_preparation_resumes_after_detection_delays_a_queued_callback():

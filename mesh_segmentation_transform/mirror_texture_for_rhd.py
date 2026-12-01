@@ -108,6 +108,7 @@ from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (  # noqa:
     _resolve_collada_material_for_symbol,
     PRIMITIVE_TAGS,
     analyse_symmetry_sweep,
+    archive_records_for_binding,
     archive_texture_bindings_for_part,
     archive_texture_choices_for_part,
     extract_archive_member,
@@ -537,6 +538,9 @@ class RhdTextureConfig:
     # 2026-11-18: Ordinary mirrored props may follow a qualified separate host;
     # structural swaps remain forced mirrors.
     adoptable_prop_meshes: tuple[str, ...] = ()
+    # 2026-12-01: JBeam declarations distinguish overlapping hosts from alternate trims.
+    mesh_part_owners: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    mesh_owner_slots: tuple[tuple[str, str], ...] = ()
 
     def __setstate__(self, state) -> None:
         # 2026-10-26: Captures made before evidence caching lack its flag.
@@ -895,12 +899,7 @@ def material_texture_layers_for_binding(
     binding: ArchiveTextureBinding | MaterialTextureLayerBinding,
 ) -> tuple[MaterialTextureLayerBinding, ...]:
     """Resolve every archive-backed map slot on the binding's material."""
-    records = [
-        record
-        for record in getattr(archive, "materials", ())
-        if record.materials_member == binding.materials_member
-        and record.key == binding.material_key
-    ]
+    records = archive_records_for_binding(archive, binding)
     found: list[MaterialTextureLayerBinding] = []
     seen: set[tuple[str, str]] = set()
     for record in records:
@@ -965,11 +964,8 @@ def companion_maps_for_binding(
     """
     # 2026-09-18: The scanner normalises both JSON and legacy materials.cs;
     # reuse that definition so normal/specular companions survive either format.
-    material = next((
-        record.source_material for record in archive.materials
-        if record.materials_member == binding.materials_member
-        and record.key == binding.material_key
-    ), None)
+    records = archive_records_for_binding(archive, binding)
+    material = records[0].source_material if records else None
     stages = material.get("Stages") if isinstance(material, dict) else None
     if not isinstance(stages, list):
         return ()
@@ -1007,29 +1003,7 @@ def companion_maps_for_binding(
 # ---------------------------------------------------------------------------
 
 
-def material_symbols_for_binding(
-    loaded: LoadedDae,
-    binding: ArchiveTextureBinding | MaterialTextureLayerBinding,
-) -> tuple[str, ...]:
-    """Resolve which COLLADA primitive symbols a materials-JSON binding paints.
-
-    The binding names a material ("scintilla_interior") while primitives name a
-    symbol ("scintilla_interior-material"), so match on the same normalised
-    aliases the export path uses rather than on the raw string.
-
-    2026-09-04: memoised on ``loaded``.  The walk below visits every element in
-    the document, and the two callers ask once per binding per texture job --
-    903 calls for 13 distinct answers on the ardente, and 14M ``local_name``
-    calls between them.  The normalised pair is the whole of the input:
-    nothing else about the binding is read.
-    """
-    dae_wanted = _normalise_material_alias(binding.dae_material)
-    material_wanted = _normalise_material_alias(binding.material_key)
-    memo_key = (dae_wanted, material_wanted)
-    cached = loaded.material_symbol_cache.get(memo_key)
-    if cached is not None:
-        return cached
-
+def _index_material_symbols(loaded: LoadedDae) -> dict[str, tuple[str, ...]]:
     root = loaded.tree.getroot()
     namespace = loaded.namespace
     materials_library = root.find(f"./{qname(namespace, 'library_materials')}")
@@ -1043,36 +1017,38 @@ def material_symbols_for_binding(
         if material.get("id")
     }
     targets_by_symbol = _material_targets_by_symbol(root, namespace)
-    exact_symbols: list[str] = []
-    fallback_symbols: list[str] = []
+    by_alias: dict[str, list[str]] = {}
+    seen: set[str] = set()
     for primitive in root.iter():
         if local_name(primitive.tag) not in PRIMITIVE_TAGS:
             continue
         symbol = (primitive.get("material") or "").strip()
-        if not symbol:
+        if not symbol or symbol in seen:
             continue
+        seen.add(symbol)
         _material, aliases = _resolve_collada_material_for_symbol(
             symbol, material_by_id, targets_by_symbol
         )
-        normalised_aliases = {
-            _normalise_material_alias(alias) for alias in aliases if alias
-        }
-        if dae_wanted and dae_wanted in normalised_aliases:
-            if symbol not in exact_symbols:
-                exact_symbols.append(symbol)
-        elif material_wanted and material_wanted in normalised_aliases:
-            if symbol not in fallback_symbols:
-                fallback_symbols.append(symbol)
+        for alias in {_normalise_material_alias(alias) for alias in aliases}:
+            if alias:
+                by_alias.setdefault(alias, []).append(symbol)
+    # 2026-12-01: An empty alias always paints nothing. Its entry also marks a
+    # finished index on geometry with no material symbols.
+    return {"": (), **{alias: tuple(symbols) for alias, symbols in by_alias.items()}}
 
-    # A BeamNG glowMap/switch key can resolve to the same materials-JSON record
-    # as its static backing material.  In that case ``material_key`` is useful
-    # for archive lookup but is not permission to add every primitive using the
-    # backing material to this switch's UV domain.  Prefer the DAE-bound alias
-    # whenever it exists; retain the record-key match as compatibility fallback
-    # for exporters whose symbol only exposes the resolved material name.
-    resolved = tuple(exact_symbols or fallback_symbols)
-    loaded.material_symbol_cache[memo_key] = resolved
-    return resolved
+
+def material_symbols_for_binding(
+    loaded: LoadedDae,
+    binding: ArchiveTextureBinding | MaterialTextureLayerBinding,
+) -> tuple[str, ...]:
+    """Look up primitive symbols in their authored order, preferring the DAE alias."""
+    if "" not in loaded.material_symbol_cache:
+        loaded.material_symbol_cache = _index_material_symbols(loaded)
+    symbols = loaded.material_symbol_cache
+    # 2026-12-01: Glow switches can share a backing material. Use its record
+    # only when the source tree has no symbol bound to the switch's own alias.
+    return (symbols.get(_normalise_material_alias(binding.dae_material))
+            or symbols.get(_normalise_material_alias(binding.material_key), ()))
 
 
 def uv_triangles_by_source(
@@ -1319,6 +1295,8 @@ def texture_bindings_for_parts(
     archive: VehicleArchive,
     loaded: LoadedDae,
     parts: list[DaePart],
+    *,
+    cancel_check=None,
 ) -> dict[str, list[tuple[DaePart, MaterialTextureLayerBinding]]]:
     """Group every material layer on the selected parts by physical texture.
 
@@ -1328,6 +1306,8 @@ def texture_bindings_for_parts(
     by_texture: dict[str, list[tuple[DaePart, MaterialTextureLayerBinding]]] = {}
     seen: set[tuple[str, str, str, str, str, str]] = set()
     for part in parts:
+        if cancel_check is not None:
+            cancel_check()
         try:
             choices = archive_texture_choices_for_part(archive, loaded, part)
         except Exception:
@@ -7211,7 +7191,7 @@ def material_mesh_seam_extents(
     root = loaded.tree.getroot()
     seams: np.ndarray | None = None
     for symbol in sorted(symbols):
-        try:
+        def produce(symbol=symbol):
             prepared = None
             if detection_session is not None:
                 # 2026-11-13: Retain the actual XML root in the key so object
@@ -7224,6 +7204,15 @@ def material_mesh_seam_extents(
                 root, symbol, (width, height), geometry_ids=geometry_ids,
                 prepared=prepared,
             )
+            return extents
+
+        try:
+            source = getattr(detection_session, "seam_source", None)
+            if source is not None and source[0] is loaded:
+                from mesh_segmentation_transform.correction_work_cache import cached_seam_extents
+                extents = cached_seam_extents(source[1](), symbol, geometry_ids, size, produce)
+            else:
+                extents = produce()
         except ValueError:
             continue
         if seams is None:
@@ -8534,6 +8523,7 @@ def build_rhd_texture(
     # they are all maps of the same material on the same charts, so the seams
     # cannot differ between them.  Only the glyph_lab detector reads these.
     mesh_seam_extents: np.ndarray | None = None
+    glyph_seam_key = None
     seams_reused = False
     if detect and prepared_evidence is None and config.detector == "glyph_lab":
         seam_started = time.perf_counter()
@@ -8557,13 +8547,16 @@ def build_rhd_texture(
         # normal and scalar maps are separate texture jobs over identical
         # topology.  Walking it per layer would repeat the whole thing.
         with timed("mesh seams"):
-            seam_key = (id(loaded), tuple(sorted(symbols)), width, height)
+            tree = getattr(loaded, "tree", None)
+            seam_key = (tree.getroot() if tree is not None else id(loaded), tuple(sorted(symbols)), width, height)
             mesh_seam_extents, seams_reused = detection_session.mesh_seam_extents(
                 seam_key,
                 walk_mesh_seams,
             )
             if not evidence_cacheable:
                 detection_session.discard_mesh_seam_extents(seam_key)
+            if mesh_seam_extents is not None:
+                glyph_seam_key = seam_key
         record_phase(
             phase_timings,
             "resolve_mesh_seams",
@@ -8611,6 +8604,10 @@ def build_rhd_texture(
                     for island in island_masks
                 ),
                 lab_layer_kind,
+                # 2026-12-01: Glow states can share this atlas and UV mask
+                # while their companion layers require different detection scales.
+                (detection_size, glyph_seam_key)
+                if config.detector == "glyph_lab" and detector.box_source != "opacity_mask" else None,
             ),
         )
         cached = detection_session.get(cache_key)
@@ -10934,7 +10931,7 @@ def _texture_worker_init(
     mser_config: MserConfig,
     relief_mser_config: MserConfig,
     workspace_root: str | None = None,
-    *, loaded=None,
+    *, loaded=None, source_digest=None,
 ) -> None:
     """Give this process its own DAE and its own extraction workspace.
 
@@ -10946,15 +10943,23 @@ def _texture_worker_init(
     most of it.
     """
     # 2026-11-10: The caller owns this directory even after forced worker exit.
+    from mesh_segmentation_transform.correction_work_cache import SweepCache
+
     workspace = Path(tempfile.mkdtemp(prefix="worker_", dir=workspace_root))
+    _TEXTURE_WORKER.clear()
     _TEXTURE_WORKER["archive"] = replace(archive, workspace=workspace)
     _TEXTURE_WORKER["loaded"] = loaded if loaded is not None else load_dae(Path(dae_path))
+    # 2026-12-01: Pixel-staging contexts are copied for each group. Share one
+    # lazy XML digest for this worker. Only an exact parent snapshot supplies
+    # its existing digest; a worker reopening a DAE hashes the file it read.
+    _TEXTURE_WORKER["source_digest"] = SweepCache(_TEXTURE_WORKER["loaded"], source_digest).source_digest
     _TEXTURE_WORKER["config"] = config
     _TEXTURE_WORKER["mser_config"] = mser_config
     _TEXTURE_WORKER["relief_mser_config"] = relief_mser_config
     # One session per process: the cross-layer cache is exact-input keyed, so
     # splitting it costs repeated work on duplicate atlases and nothing else.
-    _TEXTURE_WORKER["session"] = ProductionDetectionSession()
+    seam_source = (_TEXTURE_WORKER["loaded"], _TEXTURE_WORKER["source_digest"]) if config.enable_correction_work_cache else None
+    _TEXTURE_WORKER["session"] = ProductionDetectionSession(seam_source=seam_source)
 
 
 def _run_texture_correction_task(
@@ -11231,6 +11236,7 @@ def export_parts_preview(
     texture_part_scope: list[DaePart] | None = None,
     uv_flipped_materials: Mapping[str, frozenset[str]] | None = None,
     pixel_sink=None,
+    *, source_digest=None,
 ) -> PartPreview:
     """Export selected parts, converted and retextured, ready to open in Blender.
 
@@ -11331,7 +11337,7 @@ def export_parts_preview(
 
     # 2026-11-10: Source geometry stays read-only during this export. A fresh
     # session per call still detects edits between preview/build requests.
-    sweep_cache: dict[str, object] = SweepCache(loaded)
+    sweep_cache = SweepCache(loaded, source_digest)
     protected, visible = racing.mesh_domains(loaded, reviewed, cookbook_for)
     racing_outputs = racing.output_bindings(loaded, reviewed, visible, cookbook_for)
     if reviewed:
@@ -11346,9 +11352,8 @@ def export_parts_preview(
     # a group: the worker detects every layer first, then plans each from their
     # resolution-scaled union.  The ledger is local to that group, so the pool
     # never relies on mutable state from another process.
-    detection_session: ProductionDetectionSession[RegionDetection] = (
-        ProductionDetectionSession()
-    )
+    seam_source = (loaded, sweep_cache.source_digest) if config.enable_correction_work_cache else None
+    detection_session: ProductionDetectionSession[RegionDetection] = ProductionDetectionSession(seam_source=seam_source)
     # 2026-09-20: final masks and sharing groups depend on glyph-qualified
     # surgery. Gather evidence once over the original faces before either.
     from mesh_segmentation_transform.surgery_glyphs import (
@@ -11358,7 +11363,7 @@ def export_parts_preview(
     glyph_context = {"archive": archive, "loaded": loaded, "config": config,
          "mser_config": mser_config, "relief_mser_config": relief_mser_config,
          "session": detection_session, "force_mirrored_part_keys": force_mirrored_part_keys,
-         "recipe_material_symbols": protected}
+         "recipe_material_symbols": protected, "source_digest": sweep_cache.source_digest}
     prepared_glyphs = prepare_surgery_glyphs(
         bindings_by_texture, glyph_context,
         output_directory, sweep_cache, log, progress, sweep_parts=parts,
@@ -11548,6 +11553,7 @@ def export_parts_preview(
         "relief_mser_config": relief_mser_config,
         "session": detection_session,
         "pixel_sink": pixel_sink,
+        "source_digest": sweep_cache.source_digest,
     }
     # Outcomes are consumed in submission order, so the log, the result order
     # and therefore every output name are exactly what a serial pass produced.

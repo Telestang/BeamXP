@@ -97,16 +97,7 @@ class SourceAnalysisInputs:
 
     def _get(self, core, kind, sources, variables, build):
         sources = tuple(sources)
-        names = self._names(core, sources)
-        needed = sorted(variables) if names is None else names
-        # 2026-11-11: A resolved value can introduce another expression which
-        # a later node/row reader evaluates. Keep the full scope for indirect
-        # or structured values rather than assuming one substitution suffices.
-        if any(isinstance(variables.get(name), (str, dict, list, tuple))
-               and "$" in str(variables[name]) for name in needed):
-            needed = sorted(variables)
-        scope = pickle.dumps(tuple((name, name in variables, variables.get(name)) for name in needed), protocol=5)
-        key = kind, sources, scope
+        key = kind, sources, self._scope(core, sources, variables)
         if key in self.records:
             self.records.move_to_end(key)
             return pickle.loads(self.records[key])
@@ -118,6 +109,22 @@ class SourceAnalysisInputs:
             while self.size > self.max_bytes or len(self.records) > self.max_entries:
                 self.size -= len(self.records.popitem(last=False)[1])
         return result
+
+    def variable_scope_key(self, core, sources, variables):
+        """Fingerprint the values actually read by these source fragments."""
+        with self._lock:
+            return self._scope(core, tuple(sources), variables)
+
+    def _scope(self, core, sources, variables):
+        names = self._names(core, sources)
+        needed = sorted(variables) if names is None else names
+        # 2026-11-11: A resolved value can introduce another expression which
+        # a later node/row reader evaluates. Keep the full scope for indirect
+        # or structured values rather than assuming one substitution suffices.
+        if any(isinstance(variables.get(name), (str, dict, list, tuple))
+               and "$" in str(variables[name]) for name in needed):
+            needed = sorted(variables)
+        return pickle.dumps(tuple((name, name in variables, variables.get(name)) for name in needed), protocol=5)
 
     def groups(self, core, context, selected):
         groups = set()

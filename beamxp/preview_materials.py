@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import OrderedDict
+from contextlib import closing
 
 import numpy as np
 from PIL import Image
@@ -117,7 +118,7 @@ def compose_material(material, read, paints=None):
 
 
 def prepare_materials(archive, loaded, parts, source, cache, check, errors=None, *, pixel_overrides=None, appearance=None,
-                      on_progress=None, material_overrides=(), warnings=None, workers=1, source_cache=None):
+                      on_progress=None, material_overrides=(), warnings=None, workers=1, source_cache=None, source_maps=None):
     from concurrent.futures import CancelledError
 
     from beamxp.material_inputs import MaterialInputs
@@ -132,12 +133,7 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
     )
     from mesh_segmentation_transform import beamxp_transform_sym_mesh_POC as assets
 
-    records = getattr(archive, "surface_materials", ()) or archive.materials
-    records_by_alias = {}
-    for record in records:
-        for alias in record.aliases:
-            for key in assets._material_alias_lookup_keys(alias):
-                records_by_alias.setdefault(key, []).append(record)
+    records_by_alias = assets.archive_materials_by_alias(archive, include_surfaces=True)
     override_scopes = {}
     for key, path in (pixel_overrides or {}).items():
         override_scopes.setdefault(key[:-1], {})[key[-1]] = path
@@ -304,6 +300,8 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
                         if token is not None and not errors and not warnings:
                             source_cache.put(token, raster)
                     maps = raster['maps']
+                    if source_maps is not None:
+                        source_maps.update((item['member'], item) for item in maps.values())
                     value = {field: raster[field] for field in ('key', 'cutoff', 'translucent', 'size')}
                     value["recipe"] = {"material": record.source_material, "maps": maps, "paints": colors,
                                        "paint_surface": view.get("paint_surface"), "emission_scale": scale,
@@ -348,7 +346,8 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
         reported = ready
 
     completed(None)
-    batch.run(workers, completed)
+    with closing(inputs.readers):
+        batch.run(workers, completed)
     for part_index, part, alias, side, plate, views in requests:
         variants = {}
         for state, converted_index, stock_index in views:
@@ -382,8 +381,8 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
 def corrected_materials(source_materials, bundles, cache):
     """2026-10-27: Recompose config paints/skins without rerunning surgery."""
     from beamxp.core.texture_cache import PILLOW_VERSION, PIXEL_CACHE_VERSION
-    from beamxp.corrected_preview import PREVIEW_VERSION
     from beamxp.preview_layers import layer_plan
+    from beamxp.preview_material_cache import MATERIAL_VERSION
     from beamxp.preview_reuse import metadata_cache, metadata_key
 
     metadata = metadata_cache(cache.directory.parent)
@@ -424,7 +423,7 @@ def corrected_materials(source_materials, bundles, cache):
                                                for reference, item in recipe["maps"].items()}}
         raster = {key: value for key, value in corrected_recipe.items() if key not in ('paint_surface', 'emission_scale')}
         raster['paints'] = raster_paints(recipe['material'], recipe['paints'])
-        identity = metadata_key('corrected_material_raster', (PREVIEW_VERSION, PIXEL_CACHE_VERSION, PILLOW_VERSION, raster))
+        identity = metadata_key('corrected_material_raster', (MATERIAL_VERSION, PIXEL_CACHE_VERSION, PILLOW_VERSION, raster))
         composite = _CORRECTED_COMPOSITES.get(identity)
         if composite is None:
             composite = metadata.load(identity)

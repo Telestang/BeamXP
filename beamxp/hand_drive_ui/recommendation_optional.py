@@ -6,7 +6,13 @@ from collections import defaultdict
 
 from beamxp import inactive_parts
 from beamxp.optional_fitments import optional_fitments
+from beamxp.recommendation_progress import cancel_check, report
 
+from .recommendation_archives import (
+    mesh_archive_stamps,
+    report_shape_failures,
+    track_shape_reads,
+)
 from .recommendation_fitment_context import fitment_context
 
 
@@ -126,7 +132,10 @@ def evaluate_fitment(core, context, witness, optional, blocked, active_rows, act
                "targets": sorted(targets), "positioned": [], "overrides": witness.overrides}
     if targets <= blocked:
         return {}, fitment, frozenset(), [], ()
-    resolved = fitment_context(core, context, witness)
+    with track_shape_reads() as failures:
+        resolved = fitment_context(core, context, witness)
+    if failures:
+        fitment["_unreadable_shapes"] = sorted(failures)
     unresolved = {mesh: reason for mesh, reason in resolved.unresolved.items() if mesh in targets}
     usable = (targets & resolved.meshes) - blocked
     fitment["positioned"] = sorted(usable)
@@ -142,7 +151,9 @@ def evaluate_fitment(core, context, witness, optional, blocked, active_rows, act
 def include_optional_recommendations(core, context, object_ids, config_names, boxes, recommend):
     if not context.variants or getattr(context, "_recommendation_fitment_source", False):
         return recommend(context, object_ids, config_names, boxes)
-    source_inventory = inactive_parts.inventory(core, context)
+    check = cancel_check(context)
+    report("Finding fitted and optional meshes…")
+    source_inventory = inactive_parts.inventory(core, context, check)
     optional = frozenset(source_inventory["meshes"])
     active_ids = sorted(set(object_ids) - optional - set(source_inventory.get("unavailable", ())))
     from .recommendation_workers import fitment_discovery
@@ -159,7 +170,10 @@ def include_optional_recommendations(core, context, object_ids, config_names, bo
         if not optional:
             context._recommendation_optional_summary = {"requested": 0, "positioned": {}, "unresolved": {}, "conflicts": {}}
             return active_rows
-        key = (id(context.objects), id(context.part_body_index), tuple(config_names), tuple(active_ids), tuple(sorted(optional)),
+        check()
+        report("Checking optional parts in compatible configurations…")
+        key = (id(context.objects), id(context.part_body_index), mesh_archive_stamps(context),
+               tuple(config_names), tuple(active_ids), tuple(sorted(optional)),
                repr(active_rows), tuple(sorted(_trigger_key(box) for box in boxes or () if _trigger_key(box))))
         cached = getattr(context, "_recommendation_optional_result", None)
         if cached is not None and cached[0] == key:
@@ -174,12 +188,24 @@ def include_optional_recommendations(core, context, object_ids, config_names, bo
     votes, textures, trigger_votes = defaultdict(list), defaultdict(list), defaultdict(list)
     requirements = defaultdict(lambda: defaultdict(set))
     positioned, fitments = defaultdict(list), []
+    failed_reads = set()
     active_keys = {_trigger_key(box) for box in boxes or ()}
     active_keys.update(_trigger_key(row) for row in active_rows if row.get("kind") == "trigger")
     from .recommendation_workers import fitted_results
-    results = fitted_results(core, context, inventory.witnesses, optional, frozenset(inventory.unresolved),
-                             active_explicit, active_keys, recommend)
-    for witness, (missing, fitment, usable, rows, fitted_boxes) in zip(inventory.witnesses, results):
+    blocked = frozenset(inventory.unresolved)
+    live = optional - blocked
+    eligible = [witness for witness in inventory.witnesses if not witness.targets.isdisjoint(live)]
+    results = iter(fitted_results(core, context, eligible, optional, blocked, active_explicit, active_keys, recommend))
+    for witness in inventory.witnesses:
+        check()
+        if witness.targets.isdisjoint(live):
+            # 2026-12-01: Discovery already excluded every target in this
+            # fitment. Keep its audit entry without sending the vehicle to a worker.
+            outcome = evaluate_fitment(core, context, witness, optional, blocked, active_explicit, active_keys, recommend)
+        else:
+            outcome = next(results)
+        missing, fitment, usable, rows, fitted_boxes = outcome
+        failed_reads.update(fitment.pop("_unreadable_shapes", ()))
         unresolved.update(missing)
         fitments.append(fitment)
         if not usable:
@@ -227,5 +253,8 @@ def include_optional_recommendations(core, context, object_ids, config_names, bo
                "fitments": fitments, "attempts": inventory.attempts, "trigger_conflicts": trigger_conflicts,
                "source_trigger_keys": sorted(trigger_votes)}
     context._recommendation_optional_summary = summary
-    context._recommendation_optional_result = key, copy.deepcopy(additions), copy.deepcopy(summary)
+    if failed_reads:
+        report_shape_failures(failed_reads)
+    else:
+        context._recommendation_optional_result = key, copy.deepcopy(additions), copy.deepcopy(summary)
     return active_rows + additions

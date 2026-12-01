@@ -38,7 +38,9 @@ def surface_reader(core, context):
 
     def read(row):
         try:
-            matrix = core.flexbody_row_source_matrix(effective_row_text(row.header, row.effective), (), {})
+            matrix = core.flexbody_row_source_matrix(
+                effective_row_text(row.header, row.effective), source_object=context.objects.get(row.effective["mesh"])
+            )
         except (TypeError, ValueError, KeyError):
             return None
         placement = core.ResolvedMeshPosition((0., 0., 0.), (tuple(tuple(line) for line in matrix),))

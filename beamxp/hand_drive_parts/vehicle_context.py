@@ -221,6 +221,8 @@ def load_vehicle_context(
     if not dae_paths:
         raise RuntimeError(f"No DAE, CDAE or DTS files found for vehicles/{source_vehicle_id}")
 
+    from beamxp.shape_materials import seed_shape_materials
+
     objects: dict[str, DaeObject] = {}
     preview_by_id: dict[str, dict[str, object]] = {}
     for index, dae_path in enumerate(dae_paths, 1):
@@ -229,6 +231,7 @@ def load_vehicle_context(
             on_progress(f"Reading mesh {index} of {len(dae_paths)} · {Path(dae_path).name}")
         # Parse once and feed both helpers; each used to re-parse the file.
         tree = parse_dae(source_zip, dae_path, cancel_check=check)
+        seed_shape_materials(tree, check)
         for object_id, obj in dae_objects_from_tree(
             tree, dae_path, dae_source_zip=source_zip
         ).items():
@@ -550,23 +553,12 @@ def likely_stock_steering_ref_ids(
 
 
 def flexbody_row_needs_node_translation(context: VehicleContext, mesh: str) -> bool:
-    """Whether mesh's own DAE node translation is real placement (add it) or a
-    leftover export artefact the game ignores (drop it).
+    """Whether the placement matrix takes authored scene coordinates as input.
 
-    The tell is whether ANY flexbody row placing this mesh authors its own
-    "pos": if it does, the mesh is a reusable template the row positions
-    (the D-Series gooseneck hitch is one part's pos:{y:0.325} away from
-    another's pos:{y:-0.03}), and the node's translation is a second, real
-    contribution that must be added on top -- dropping it put the hitch 3.85 m
-    from the bed. A BARE row (mesh + material groups, no pos/rot/scale at all,
-    e.g. etk800's manual shifter knob and boot) means the DAE vertices are
-    already authored at their final position; the node still carries a
-    translation, but it is a Blender-export artefact the game does not apply,
-    and adding it moves the mesh across the vehicle (the shifter rendered on
-    the passenger side, mirrored from the steering wheel). This is the exact
-    signal jbeam_positioned_flexbodies already tracks for the same reason on
-    the build side (generate_daes), just reused here for preview/detection."""
-    return mesh in context.jbeam_positioned_flexbodies
+    2026-11-30: Indexed nodes carry both native bind frames. Geometry with
+    incomplete matrix data retains its established placement fallback."""
+    obj = context.objects.get(mesh)
+    return getattr(obj, "flexbody_bind_frames", None) is not None or mesh in context.jbeam_positioned_flexbodies
 
 
 def flexbody_mesh_reference_point(
@@ -574,17 +566,18 @@ def flexbody_mesh_reference_point(
     mesh: str,
     obj: DaeObject,
 ) -> tuple[float, float, float]:
-    """The point a flexbody row's own matrix should be applied to.
-
-    KEEP: the node's authored translation (mesh_pivots) -- real placement.
-    DROP: that translation backed out of the authored geometry centre, i.e.
-    where the mesh sits once the node's redundant offset is removed. Falls
-    back to the node translation if no authored centre was captured (e.g. a
-    mesh with no geometry), which is at worst today's behaviour."""
-    if flexbody_row_needs_node_translation(context, mesh):
-        return context.mesh_pivots.get(mesh, (obj.x, obj.y, obj.z))
+    """Choose a source-space point for the fitted row's placement matrix."""
     center = context.mesh_authored_centers.get(mesh)
     pivot = context.mesh_pivots.get(mesh)
+    # 2026-11-30: The visible part can be modelled well away from its pivot.
+    # The D35 gooseneck's identity shape node and JBeam y=.325 place its
+    # geometry centre at y=1.839. True mounting pivots remain in mesh_pivots.
+    if getattr(obj, "flexbody_bind_frames", None) is not None or (
+        center is not None and getattr(obj, "geometry_ids", ()) and pivot == (0.0, 0.0, 0.0)
+    ):
+        return center if center is not None else pivot or (obj.x, obj.y, obj.z)
+    if flexbody_row_needs_node_translation(context, mesh):
+        return context.mesh_pivots.get(mesh, (obj.x, obj.y, obj.z))
     if center is None or pivot is None:
         return context.mesh_pivots.get(mesh, (obj.x, obj.y, obj.z))
     return (center[0] - pivot[0], center[1] - pivot[1], center[2] - pivot[2])
@@ -613,7 +606,7 @@ def selected_flexbody_mesh_placements(
             if obj is None:
                 continue
             pivot = flexbody_mesh_reference_point(context, mesh, obj)
-            matrix = flexbody_row_source_matrix(row, inherited_options, variables)
+            matrix = flexbody_row_source_matrix(row, inherited_options, variables, source_object=obj)
             placements.setdefault(mesh, []).append(
                 MeshPlacement(
                     position=transform_helpers.transform_point(matrix, pivot),
@@ -728,7 +721,7 @@ def selected_mesh_transform_instances_for_selection(
             if not flexbody_row_is_bound(row, populated):
                 continue
             pivot = flexbody_mesh_reference_point(context, mesh, obj)
-            matrix = flexbody_row_source_matrix(row, inherited_options, variables)
+            matrix = flexbody_row_source_matrix(row, inherited_options, variables, source_object=obj)
             if matrix is None:
                 continue
             position = transform_helpers.transform_point(matrix, pivot)

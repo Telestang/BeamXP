@@ -3,6 +3,7 @@
 import pickle
 from concurrent.futures import Future
 from dataclasses import fields, is_dataclass, replace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -120,6 +121,7 @@ def test_failed_worker_retries_only_its_mesh_after_pool_closes(source, monkeypat
 
 
 def test_mixed_initializer_shares_the_effective_dae_with_detection(source, tmp_path, monkeypatch):
+    from mesh_segmentation_transform import correction_work_cache as caching
     from mesh_segmentation_transform.surgery_glyphs import _mixed_init
 
     geometry.parse_geometry(source, "quad").vertices[:, 0] += .25
@@ -127,9 +129,39 @@ def test_mixed_initializer_shares_the_effective_dae_with_detection(source, tmp_p
     snapshot.write_bytes(pickle.dumps(source, protocol=5))
     seen = []
     monkeypatch.setattr(rhd, "_texture_worker_init", lambda *_args, **kwargs: seen.append(kwargs["loaded"]))
-    _mixed_init(snapshot, None, rhd.DEFAULT_RHD_CONFIG, None, None, tmp_path)
+    digest = caching.xml_cache_digest(source.tree.getroot())
+    monkeypatch.setattr(caching, "xml_cache_digest", Mock(side_effect=AssertionError("snapshot rehashed")))
+    _mixed_init(snapshot, None, rhd.DEFAULT_RHD_CONFIG, None, None, tmp_path, digest)
     assert seen[0] is workers._SOURCE[0]
+    assert workers._SOURCE[2].source_digest() == digest
     np.testing.assert_array_equal(seen[0].geometry_cache["quad"].vertices, source.geometry_cache["quad"].vertices)
+
+
+def test_pixel_groups_hash_reopened_xml_once_per_worker_source(source, tmp_path, monkeypatch):
+    from mesh_segmentation_transform import correction_work_cache as caching
+    from mesh_segmentation_transform.glyph_evidence_cache import EvidenceRecipe
+
+    archive = rhd.VehicleArchive(tmp_path, (), {}, {}, (), (), tmp_path)
+    digest = Mock(wraps=caching.xml_cache_digest)
+    monkeypatch.setattr(caching, "xml_cache_digest", digest)
+    monkeypatch.setattr(rhd, "_TEXTURE_WORKER", {})
+    observed = []
+
+    def collect(_tasks, _output, context):
+        observed.append(EvidenceRecipe(context).base)
+        return []
+
+    monkeypatch.setattr(rhd, "_run_texture_correction_task_group", collect)
+    for revision in range(2):
+        source.tree.getroot().set("revision", str(revision))
+        source.tree.write(source.path, encoding="utf-8")
+        rhd._texture_worker_init(archive, str(source.path), rhd.DEFAULT_RHD_CONFIG, rhd.DEFAULT_CONFIG,
+                                 rhd.DEFAULT_RELIEF_DETECTION_CONFIG, tmp_path)
+        for _ in range(3):
+            rhd._run_texture_correction_task_group_in_worker((), tmp_path, str(tmp_path))
+    assert digest.call_count == 2
+    assert observed == [observed[0]] * 3 + [observed[3]] * 3
+    assert observed[0] != observed[3]
 
 
 def test_spawned_dae_exports_match_serial_with_duplicate_names_and_unsaved_art(source, tmp_path, monkeypatch):

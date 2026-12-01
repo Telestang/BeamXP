@@ -60,7 +60,8 @@ class ProductionDetectionSession(Generic[DetectionResult]):
     one genuinely different layer to leak into another layer's result.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, seam_source=None) -> None:
+        self.seam_source = seam_source
         self._results: dict[tuple[Hashable, ...], DetectionResult] = {}
         self._normal_edges: dict[tuple[Hashable, ...], NormalGpuEdgeData] = {}
         # 2026-09-02: the glyph_lab equivalents of ``_normal_edges``, and there

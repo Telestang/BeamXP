@@ -3,10 +3,12 @@
 import dataclasses
 import hashlib
 import json
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
 
+from beamxp.core.artifact_lock import preparation_lock
 from beamxp.core.work_cache import WorkCache
 from beamxp.core.xml_cache import xml_cache_digest
 from mesh_segmentation_transform.glyph_evidence_cache import EvidenceRecipe, _digest
@@ -19,8 +21,30 @@ WORK_VERSION = 1
 def work_cache(name):
     from beamxp.core.constants import USER_DATA_DIR
 
-    budget = {"symmetry_work": 2 * 1024**3, "encoded_texture_references": 16 * 1024**2}.get(name, 8 * 1024**3)
+    budget = {"symmetry_work": 2 * 1024**3, "encoded_texture_references": 16 * 1024**2,
+              "mesh_seam_extents": 256 * 1024**2}.get(name, 8 * 1024**3)
     return WorkCache(USER_DATA_DIR / "cache" / name, max_bytes=budget)
+
+
+def cached_seam_extents(source_digest, symbol, geometry_ids, size, produce):
+    """2026-12-01: Reuse the full authored chart boundaries across material scopes and edits."""
+    from PIL import __version__ as pillow_version
+
+    cache = work_cache("mesh_seam_extents")
+    key = _digest(("uv-seam-extents-v1", source_digest, symbol, geometry_ids, size, pillow_version))
+    with ExitStack() as guard:
+        try:
+            # 2026-12-01: A shared miss can take seconds. Join another worker's
+            # calculation, using bounded lock filenames even after cache eviction.
+            guard.enter_context(preparation_lock(cache.directory, key[:3]))
+        except OSError:
+            return produce()
+        extents = cache.load(key)
+        if isinstance(extents, np.ndarray) and extents.dtype == np.uint16 and extents.shape == tuple(reversed(size)):
+            return extents
+        extents = produce()
+        cache.store(key, extents, compressed=True)
+        return extents
 
 
 def encoded_reference(preparation, pixels, scope, config):
@@ -80,10 +104,10 @@ def record_types():
 class SweepCache(dict):
     """2026-11-10: One immutable export source, shared by its per-part sweeps."""
 
-    def __init__(self, loaded):
+    def __init__(self, loaded, source_digest=None):
         super().__init__()
         self.loaded = loaded
-        self._source_digest = None
+        self._source_digest = source_digest
 
     def source_digest(self):
         if self._source_digest is None:

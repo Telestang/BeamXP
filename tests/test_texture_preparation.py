@@ -208,9 +208,11 @@ def test_ui_worker_publishes_only_finished_textures(monkeypatch):
     started, release = Event(), Event()
     final = {"render_materials": ["finished"], "errors": (), "pending": False}
 
-    def prepare(_context, _scene, _cancelled, *, on_materials=None):
+    def prepare(_context, _scene, _cancelled, *, on_materials=None, on_correction_progress):
         if on_materials is not None:
             on_materials({"render_materials": ["partial"], "pending": True})
+        on_correction_progress({"progress_only": True, "correction_progress": {
+            "phase": "correct_textures", "current": 1, "total": 3}})
         started.set()
         assert release.wait(3)
         return final
@@ -223,6 +225,11 @@ def test_ui_worker_publishes_only_finished_textures(monkeypatch):
     try:
         app._schedule_texture_preparation(scene)
         assert started.wait(3)
+        assert app._texture_preparer.busy
+        kind, payload = app.worker_queue.get(timeout=3)
+        assert kind == "texture_preparation_done"
+        app._handle_texture_preparation_done(payload)
+        app.viewer.set_correction_status.assert_called_with("Texture correction — 1/3 groups complete")
         assert app.worker_queue.empty()
         app.viewer.set_texture_correction_pending.assert_called_once_with(None)
         app.viewer.set_texture_materials.assert_not_called()
@@ -232,6 +239,7 @@ def test_ui_worker_publishes_only_finished_textures(monkeypatch):
         assert kind == "texture_preparation_done"
         app._handle_texture_preparation_done(payload)
         app.viewer.set_texture_materials.assert_called_once_with(["finished"], pending=False)
+        assert not app._texture_preparer.busy
         assert app.worker_queue.empty()
     finally:
         release.set()

@@ -20,14 +20,17 @@ import os
 import pickle
 import re
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
+from beamxp.core.artifact_lock import preparation_lock
+from beamxp.core.dae_scene import node_local_matrix as _node_local_matrix
 from beamxp.preview_layers import LAYER_SHADER, LIGHTING_SHADER, bind_layers, gpu_keys
 from beamxp.preview_materials import normalise
 from beamxp.preview_surfaces import (
@@ -120,42 +123,6 @@ def _dae_unit_scale(root: ET.Element) -> float:
         if _local(elem.tag) == "library_geometries":
             break  # <unit> lives in <asset> near the top; stop once past it
     return 1.0
-
-
-def _node_local_matrix(node: ET.Element) -> np.ndarray:
-    matrix = np.eye(4)
-    for child in node:
-        tag = _local(child.tag)
-        if tag == "matrix":
-            vals = _floats(child.text)
-            if vals.size == 16:
-                matrix = matrix @ vals.reshape(4, 4)
-        elif tag == "translate":
-            vals = _floats(child.text)
-            if vals.size == 3:
-                step = np.eye(4)
-                step[:3, 3] = vals
-                matrix = matrix @ step
-        elif tag == "rotate":
-            vals = _floats(child.text)
-            if vals.size == 4:
-                x, y, z, angle = vals
-                norm = math.sqrt(x * x + y * y + z * z) or 1.0
-                x, y, z = x / norm, y / norm, z / norm
-                c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
-                C = 1 - c
-                step = np.eye(4)
-                step[:3, :3] = [
-                    [x * x * C + c, x * y * C - z * s, x * z * C + y * s],
-                    [y * x * C + z * s, y * y * C + c, y * z * C - x * s],
-                    [z * x * C - y * s, z * y * C + x * s, z * z * C + c],
-                ]
-                matrix = matrix @ step
-        elif tag == "scale":
-            vals = _floats(child.text)
-            if vals.size == 3:
-                matrix = matrix @ np.diag([vals[0], vals[1], vals[2], 1.0])
-    return matrix
 
 
 def _geometry_arrays(geom: ET.Element) -> tuple[np.ndarray, np.ndarray] | None:
@@ -338,11 +305,44 @@ def geometry_from_root(root: ET.Element) -> DaeGeometry:
 _geometry_memory_cache: dict[tuple, DaeGeometry] = {}
 
 
-def load_dae_geometry(path: Path, cache_dir: Path | None = None) -> DaeGeometry:
+def _read_cached_geometry(pickle_path, stamp):
+    try:
+        with pickle_path.open("rb") as handle:
+            payload = pickle.load(handle)
+            if payload["stamp"] == stamp:
+                return payload["data"]
+            # 2026-12-01: Older preview pickles recorded path, modification
+            # time and size. Its last metadata change must predate the pickle.
+            if payload["stamp"] == stamp[:4] and stamp[4] <= os.fstat(handle.fileno()).st_mtime_ns:
+                return payload["data"]
+    except Exception:
+        # 2026-12-01: An unreadable or incompatible pickle is a cache miss.
+        pass
+    return None
+
+
+def _publish_geometry(pickle_path, stamp, data):
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=pickle_path.parent, prefix=".bx-",
+                                         suffix=".pending", delete=False) as handle:
+            pending = Path(handle.name)
+            pickle.dump({"stamp": stamp, "data": data}, handle, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(pending, pickle_path)
+    except Exception:
+        # 2026-12-01: The parsed mesh remains usable if caching is unavailable.
+        pass
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+
+
+def load_dae_geometry(path: Path, cache_dir: Path | None = None, *, retain=True) -> DaeGeometry:
     path = Path(path)
     try:
         stat = path.stat()
-        stamp = (str(path.resolve()), stat.st_mtime_ns, stat.st_size, GEOMETRY_CACHE_VERSION)
+        stamp = (str(path.resolve()), stat.st_mtime_ns, stat.st_size, GEOMETRY_CACHE_VERSION,
+                 stat.st_ctime_ns, stat.st_ino)
     except OSError:
         stamp = None
     key = (str(path.resolve()), stamp)
@@ -352,31 +352,30 @@ def load_dae_geometry(path: Path, cache_dir: Path | None = None) -> DaeGeometry:
     # 2026-10-26: Replacing a source should not retain its superseded geometry.
     for previous in list(_geometry_memory_cache):
         if previous[0] == key[0]:
-            _geometry_memory_cache.pop(previous)
+            _geometry_memory_cache.pop(previous, None)
 
-    pickle_path = None
+    data = None
     if cache_dir is not None and stamp is not None:
-        cache_dir.mkdir(parents=True, exist_ok=True)
         stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", path.stem)[:60]
         pickle_path = cache_dir / f"{stem}_{stat.st_size}.meshpkl"
-        try:
-            with open(pickle_path, "rb") as handle:
-                payload = pickle.load(handle)
-            if payload.get("stamp") == stamp:
-                data = payload["data"]
-                _geometry_memory_cache[key] = data
-                return data
-        except Exception:
-            pass
-
-    data = parse_dae_geometry(path)
-    _geometry_memory_cache[key] = data
-    if pickle_path is not None:
-        try:
-            with open(pickle_path, "wb") as handle:
-                pickle.dump({"stamp": stamp, "data": data}, handle, protocol=pickle.HIGHEST_PROTOCOL)
-        except Exception:
-            pass
+        data = _read_cached_geometry(pickle_path, stamp)
+        if data is None:
+            # 2026-12-01: Source preview, trigger fitting and export can overlap.
+            # Recheck after acquiring a cold shape so only one process parses it.
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(preparation_lock(cache_dir / ".locks", pickle_path.stem))
+                except OSError:
+                    pass
+                else:
+                    data = _read_cached_geometry(pickle_path, stamp)
+                    if data is None:
+                        data = parse_dae_geometry(path)
+                        _publish_geometry(pickle_path, stamp, data)
+    if data is None:
+        data = parse_dae_geometry(path)
+    if retain:
+        _geometry_memory_cache[key] = data
     return data
 
 
@@ -561,20 +560,11 @@ def build_scene(payload: dict, cache_dir: Path | None = None, *, _mesh_counts=No
                 # translation (pivot) and scale; re-root the subtree accordingly
                 rebase = derotated_matrix(node_own_matrix) @ np.linalg.inv(node_own_matrix)
             elif inst.get("keep_node_translation", True):
-                # This row authors its own pos elsewhere (or this geometry is
-                # our own generated output): the node's world translation is
-                # real placement and must be applied. pickup_common.DAE's
-                # gooseneck hitch is one row's pos:{y:0.325} away from
-                # another's pos:{y:-0.03}; dropping the node put the mesh
-                # 3.85 m out, in front of the cab and 1.76 m up.
+                # 2026-11-30: Indexed flexbody row matrices already map from
+                # the authored scene frame through BeamNG's rigid bind pose.
                 rebase = np.eye(4)
             else:
-                # A BARE row (mesh + material groups, no pos/rot/scale at all):
-                # the vertices are already authored at their final position and
-                # the node's translation is a leftover export artefact the game
-                # does not apply. Applying it anyway sinks the astra's fog light
-                # below the road, and puts etk800's manual shifter on the
-                # passenger side, mirrored from the steering wheel.
+                # Matrix-less legacy entries retain the translation fallback.
                 rebase = np.eye(4)
                 rebase[:3, 3] = -node_own_matrix[:3, 3]
             node_entries = [(rebase @ mat, gid) for mat, gid in node_entries]

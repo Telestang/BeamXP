@@ -550,6 +550,35 @@ class MirrorPositionTransformTests(unittest.TestCase):
         nodes = {"ref": (.6, -4., 1.7), "x": (1.6, -4., 1.7), "y": (.6, -5., 1.7)}
         self.assertEqual(core.prop_row_pivot_position(local_row, nodes, (0, 0, 0), options), nodes["ref"])
 
+    def test_prop_local_anchor_preserves_skew_reference_axes(self):
+        nodes = {"ref": (2, .5, 3), "x": (4, .5, 3), "y": (5, 4.5, 3)}
+        row = ('["nop", "glass", "ref", "x", "y", {}, {}, {}, 0, 1, 0, 1, '
+               '{"baseTranslation":{"x":0.25,"y":0.5,"z":0.625}}]')
+        pivot = (8, -4, 2)
+        options = ('{"nodeMove":{"x":0,"y":5,"z":0}}',)
+        expected = (2.55, .9, 2.375)
+        self.assertEqual(core.prop_row_pivot_position(row, nodes, pivot, options), expected)
+        self.assertEqual(core.prop_row_position(row, nodes, options), expected)
+        source = core.prop_row_source_matrix(row, nodes, options)
+        self.assertEqual(tuple(axis[3] for axis in source[:3]), expected)
+        world = core.prop_row_world_matrix(row, nodes, pivot, options)
+        for actual, target in zip(th.transform_point(world, pivot), expected):
+            self.assertAlmostEqual(actual, target)
+
+        rewritten = core.rewrite_prop_meshes_with_globals(
+            '[' + row + ']', {"glass": "mirrored_glass"}, {}, {"glass": ("mirrorPosition", 0.)},
+            nodes, options, mesh_pivots={"glass": pivot},
+        )
+        converted = core.iter_top_level_rows(rewritten)[0]
+        for actual, target in zip(core.prop_row_pivot_position(converted, nodes, pivot, options), (-2.55, .9, 2.375)):
+            self.assertAlmostEqual(actual, target)
+
+        for mesh, anchor in (("glass", expected), ("SPOTLIGHT", (4., 2.5, 2.375)), ("POINTLIGHT", (4., 2.5, 2.375))):
+            for meters in ("", '"translationUseMeters":false,', '"translationUseMeters":true,'):
+                with self.subTest(mesh=mesh, meters=meters):
+                    unit_row = row.replace('"glass"', f'"{mesh}"').replace('"baseTranslation"', meters + '"baseTranslation"')
+                    self.assertEqual(core.prop_row_pivot_position(unit_row, nodes, None), anchor)
+
     def test_flexbody_mirror_position_preserves_rotation(self) -> None:
         row = (
             '["gearlever", ["grp"], '

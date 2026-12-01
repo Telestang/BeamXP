@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import shutil
 import time
 import zipfile
@@ -34,9 +35,22 @@ def preparation_cache():
     return _PreparationCache(USER_DATA_DIR / "cache" / "prepared_corrections", max_bytes=8 * 1024**3)
 
 
+def _extracted_members(archive, check):
+    # 2026-12-01: The virtual mount can contain every installed vehicle.
+    # Enumerate the files that exist locally once, retaining mount order and
+    # the workspace filesystem's case sensitivity when replaying the assets.
+    files = set()
+    for directory, _subdirectories, names in os.walk(archive.workspace):
+        check()
+        parent = Path(directory).relative_to(archive.workspace)
+        for name in names:
+            files.add(os.path.normcase((parent / name).as_posix()))
+    return [member for member in archive.members if os.path.normcase(member) in files]
+
+
 def preparation_key(archive, loaded, parts, config, mser_config, relief_config,
                     texture_member_scope, force_mirrored_part_keys, texture_parts, uv_flipped_materials,
-                    *, geometry_scope=False):
+                    *, geometry_scope=False, source_digest=None):
     from beamxp.core.racing_texture_sources import racing_checksums, stock_name
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
     from mesh_segmentation_transform.correction_work_cache import WORK_VERSION
@@ -62,9 +76,13 @@ def preparation_key(archive, loaded, parts, config, mser_config, relief_config,
         wanted = {member.lower() for member in texture_member_scope}
         members = {member for member in members if member.lower() in wanted}
     prefix = (PREPARATION_VERSION, WORK_VERSION, CACHE_VERSION, archives,
-                    xml_cache_digest(loaded.tree.getroot()), loaded.unit_scale,
+                    source_digest or xml_cache_digest(loaded.tree.getroot()), loaded.unit_scale,
                     archive.materials, archive.material_switch_targets, archive.material_switch_states,
                     archive.runtime_material_aliases)
+    if exclusions := getattr(archive, 'preview_skin_exclusions', None):
+        # 2026-12-01: Explicit bindings can retain the same physical map on
+        # a second mesh. Its per-slot evidence scope also identifies the pixels.
+        prefix += (('fitted skin bindings', exclusions),)
     domains = (texture_parts, sorted(members), sorted(force_mirrored_part_keys or ()), uv_flipped_materials or {})
     detectors = (mser_config, relief_config, rhd.DEFAULT_GLYPH_LAB_CONFIG)
     key = _digest((*prefix, parts, *domains, settings, *detectors))
@@ -367,10 +385,12 @@ def export_prepared_parts(archive, loaded, parts, output_directory, config, mser
     source_parts = {id(part) for part in getattr(loaded, 'parts', ())}
     scoped = texture_part_scope is not None and all(id(part) in source_parts for part in parts)
 
-    def revision(selected, *, geometry_scope=False):
+    source_digest = xml_cache_digest(loaded.tree.getroot())
+
+    def revision(selected, *, geometry_scope=False, verify=False):
         return preparation_key(archive, loaded, selected, config, mser_config, relief_mser_config,
                                texture_member_scope, force_mirrored_part_keys, texture_parts, uv_flipped_materials,
-                               geometry_scope=geometry_scope)
+                               geometry_scope=geometry_scope, source_digest=None if verify else source_digest)
 
     keys = revision(parts, geometry_scope=scoped)
     key, scope = keys if scoped else (keys, None)
@@ -405,12 +425,12 @@ def export_prepared_parts(archive, loaded, parts, output_directory, config, mser
                             valid_scope = previous == revision(old_parts)
                         if valid_scope:
                             prepared = adapt_geometry(prior, archive, loaded, parts, texture_parts, config,
-                                                      force_mirrored_part_keys, check, log)
+                                                      force_mirrored_part_keys, check, log, source_digest)
                     except (OSError, KeyError, ValueError, EOFError, zipfile.BadZipFile):
                         # 2026-11-24: An evicted or incomplete neighbour is a miss.
                         prepared = None
                     if prepared is not None:
-                        if revision(parts) != key:
+                        if revision(parts, verify=True) != key:
                             raise RuntimeError("Texture sources changed during preparation")
                         derived = True
                         pixel_store = _pixel_cache(cache, previous)
@@ -440,14 +460,13 @@ def export_prepared_parts(archive, loaded, parts, output_directory, config, mser
                                _store_pixels(pixel_store, rgba, descriptions=descriptions)))
 
             result = rhd.export_parts_preview(archive, loaded, parts, Path(output_directory), config, mser_config,
-                **{**kwargs, "texture_part_scope": texture_parts}, pixel_sink=capture)
+                **{**kwargs, "texture_part_scope": texture_parts}, pixel_sink=capture, source_digest=source_digest)
             check()
             persistence_started = time.perf_counter()
             prepared = {"result": result, "pixels": pixels, "output": str(output_directory),
                         "workspace": str(archive.workspace),
                         "geometry": [(path.name, path.read_text(encoding="utf-8")) for path in result.dae_paths],
-                        "extracted": [member for member in archive.members
-                                      if (archive.workspace / member).is_file()]}
+                        "extracted": _extracted_members(archive, check)}
             if scoped:
                 prepared['geometry_scope'] = scope
             if descriptions is not None:
@@ -466,7 +485,7 @@ def export_prepared_parts(archive, loaded, parts, output_directory, config, mser
                 # report and consume only layers that actually completed.
                 prepared["pixels"] = [record for record in pixels
                                       if _pixel_identity(*record[:3]) in used]
-            if revision(parts) != key:
+            if revision(parts, verify=True) != key:
                 raise RuntimeError("Texture sources changed during preparation")
             if not result.texture_failures and not result.failed_parts and not any(t.companions for t in result.textures):
                 cache.store(key, prepared)

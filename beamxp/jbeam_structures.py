@@ -184,7 +184,7 @@ class StructurePlan:
         return body
 
 
-def _read_part_rows(core, part, source, inherited, variables):
+def _read_part_rows(core, part, source, inherited, variables, *, visual_only=False):
     """2026-11-11: Resolve source rows independently of fitted node positions."""
     try:
         document = sjson.decode(source)[part]
@@ -197,6 +197,13 @@ def _read_part_rows(core, part, source, inherited, variables):
             and all(isinstance(key, str) for key in table[0])
         ):
             unreadable += 1
+            continue
+        # 2026-12-01: Column planning consumes visual rows and the identical
+        # graph diagnostics. Only nodes and rail table validation can add
+        # diagnostics outside the visual sections.
+        if visual_only and section not in VISUAL_SECTIONS and section != "nodes":
+            if section in RAIL_SECTIONS and isinstance(table, dict):
+                unreadable += sum(not isinstance(raw, dict) for raw in table.values())
             continue
         # 2026-10-24: tableSchema.lua/process leaves named dictionaries
         # intact; sectionMerger.lua/process also accepts named rails2 rows.
@@ -1290,7 +1297,9 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
         if key in geometry:
             return geometry[key][0]
         try:
-            matrix = core.flexbody_row_source_matrix(effective_row_text(row.header, row.effective), (), {})
+            matrix = core.flexbody_row_source_matrix(
+                effective_row_text(row.header, row.effective), source_object=context.objects.get(row.effective["mesh"])
+            )
         except (TypeError, ValueError, KeyError):
             return None
         placement = ResolvedMeshPosition((0.0, 0.0, 0.0), (tuple(tuple(line) for line in matrix),))

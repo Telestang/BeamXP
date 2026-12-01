@@ -112,6 +112,11 @@ class WorkerHandlersMixin:
         if kind == "recommendations_success":
             self._handle_recommendations_success(payload)
             return
+        if kind == "recommendations_progress":
+            seq, message = payload
+            if seq == self.recommendation_seq and self.recommendation_modal is not None:
+                self.recommendation_status_var.set(message)
+            return
         if kind == "recommendations_error":
             self._handle_recommendations_error(payload)
             return
@@ -120,6 +125,13 @@ class WorkerHandlersMixin:
             return
         if kind == 'mesh_scene_partial':
             self._handle_mesh_scene_partial(payload)
+            return
+        if kind == 'mesh_scene_stage':
+            seq, update, message = payload
+            if (seq == self.mesh_scene_seq and self.mesh_scene_running
+                    and update == getattr(self, '_preview_update_key', None)
+                    and seq != getattr(self, '_texture_layout_seq', None) and self.viewer is not None):
+                self.viewer.set_correction_status(message)
             return
         if kind == "texture_preparation_done":
             self._handle_texture_preparation_done(payload)

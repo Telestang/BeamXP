@@ -33,8 +33,8 @@ def case(tmp_path, monkeypatch):
                              generated_variant_targets={'config_a': 'rhd', 'config_b': 'rhd'})
     monkeypatch.setattr(core, 'active_texture_correction_mesh_ids', lambda *_a, **_k: {'panel', 'other'})
     monkeypatch.setattr(core, 'display_texture_flip_scope', lambda _: {'screen': frozenset({'display'})})
-    columns = Mock(return_value=(('column', 'both configurations'),))
-    monkeypatch.setattr(steering_columns, 'references_for_configs', columns)
+    columns = Mock(return_value=((('column', 'both configurations'),), frozenset()))
+    monkeypatch.setattr(steering_columns, 'column_plan', columns)
     monkeypatch.setattr(constants, 'USER_DATA_DIR', tmp_path / 'data')
     return context, inputs, columns
 
@@ -42,7 +42,8 @@ def case(tmp_path, monkeypatch):
 def test_both_configs_use_one_complete_job_and_global_role_decisions(case):
     context, inputs, columns = case
     jobs = shared.jobs_for_conversion(core, context, {}, inputs=inputs)
-    columns.assert_called_once_with(core, context, {}, inputs.generated_variant_targets)
+    columns.assert_called_once()
+    assert columns.call_args.args[:4] == (core, context, {}, inputs.generated_variant_targets)
     signatures = []
     for node in ('panel', 'other', 'neighbour'):
         scene = SimpleNamespace(texture_payload={'texture_correction_jobs': jobs},
@@ -53,6 +54,44 @@ def test_both_configs_use_one_complete_job_and_global_role_decisions(case):
         assert job['build']['whole_mirrors'] == ['panel']
         assert job['build']['forced'] == ['swap']
     assert len(set(signatures)) == 1
+
+
+def test_factory_or_original_panel_does_not_queue_another_trims_atlas(case):
+    context, inputs, _ = case
+    jobs = shared.jobs_for_conversion(core, context, {}, inputs=inputs)
+    source = jobs[0]['source']
+    rows = [{'dae': 0, 'node': 'panel', 'mode': 'equivalent', 'view': 'converted'},
+            {'dae': 0, 'node': 'other', 'mode': 'mirror', 'view': 'stock'}]
+    scene = SimpleNamespace(texture_payload={
+        'dae_files': [{'zip': source['source_zip'], 'dae_path': source['dae_member']}],
+        'instances': rows, 'texture_correction_jobs': jobs,
+    }, texture_sources=(TextureSource(source['source_zip'], source['dae_member'], ('panel', 'other'), ()),))
+    assert corrected_preview.request_jobs(scene) == []
+    rows.append({'dae': 0, 'node': 'neighbour', 'mode': 'mirror'})
+    assert corrected_preview.request_jobs(scene) == jobs
+
+
+def test_preview_bundle_reuse_follows_the_fitted_converted_skin(case):
+    from beamxp.preview_texture_dependencies import reusable_bundle
+
+    context, inputs, _columns = case
+    jobs = shared.jobs_for_conversion(core, context, {}, inputs=inputs)
+
+    def requested(converted, stock):
+        def slots(name):
+            return [{'slot': '', 'name': 'overridden'}, {'slot': '', 'name': name}]
+        scene = SimpleNamespace(texture_payload={'texture_correction_jobs': jobs, 'appearance': {
+            'skins': slots(converted), 'stock_skins': slots(stock)}},
+            texture_sources=(TextureSource(str(context.source_zip), 'car.dae', ('panel',), ('panel',)),))
+        return corrected_preview.request_jobs(scene)[0]
+
+    red = requested('red', 'blue')
+    assert red['preview_skins'] == ['.skin.red']
+    assert red == requested('red', 'green')
+    blue = requested('blue', 'red')
+    assert job_signature(red, {}) != job_signature(blue, {})
+    assert reusable_bundle(blue, [{'job': red, 'unused_dependencies': ['neighbour']}]) is None
+    assert 'preview_skins' not in jobs[0]
 
 
 def test_invisible_edit_invalidates_recipe_but_viewer_filters_do_not(case, monkeypatch):
@@ -115,11 +154,21 @@ def test_preview_uses_identical_main_and_deferred_export_scopes(case, monkeypatc
     from mesh_segmentation_transform import prepared_correction
 
     context, inputs, _columns = case
+    context.part_body_index = {
+        'fascia': ('"fascia":{"slotType":"dash","flexbodies":[["mesh"],["panel"],["neighbour"]]}', 'car.jbeam'),
+        'alternative': ('"alternative":{"slotType":"dash","flexbodies":[["mesh"],["other"],["swap"]]}', 'car.jbeam'),
+    }
+    context.jbeam_texts = {}
+    context.part_mesh_names_cache = {}
     job, = shared.jobs_for_conversion(core, context, {}, inputs=inputs)
+    assert job['build']['part_owners'] == {
+        'panel': ['fascia'], 'neighbour': ['fascia'], 'other': ['alternative'], 'swap': ['alternative']}
+    assert job['build']['owner_slots'] == {'alternative': 'dash', 'fascia': 'dash'}
     # 2026-11-18: Deliberately differ from alphabetical order, as source DAEs do.
     parts = [SimpleNamespace(key=name, node_id=name, node_name=name) for name in ('panel', 'swap', 'other', 'neighbour')]
     monkeypatch.setattr(sym, 'scan_vehicle_archive', lambda *_a, **_k: object())
-    monkeypatch.setattr(sym, 'extract_archive_member', lambda *_: tmp_path / 'car.dae')
+    extract = Mock(return_value=tmp_path / 'car.dae')
+    monkeypatch.setattr(sym, 'extract_archive_member', extract)
     monkeypatch.setattr(sym, 'load_dae', lambda *_: SimpleNamespace(parts=parts))
     monkeypatch.setattr(rhd, 'texture_bindings_for_parts', lambda *_: {'atlas.dds': []})
     calls = []
@@ -127,7 +176,7 @@ def test_preview_uses_identical_main_and_deferred_export_scopes(case, monkeypatc
     def export(_archive, _loaded, selected, output, config, *args, **kwargs):
         scope = ([p.key for p in selected], [p.key for p in kwargs['texture_part_scope']],
                  sorted(kwargs['force_mirrored_part_keys']), sorted(kwargs['texture_member_scope']),
-                 kwargs['uv_flipped_materials'], config.steering_columns)
+                 kwargs['uv_flipped_materials'], config.steering_columns, config.mesh_part_owners, config.mesh_owner_slots)
         calls.append(scope)
         output = Path(output)
         output.mkdir(parents=True, exist_ok=True)
@@ -145,10 +194,14 @@ def test_preview_uses_identical_main_and_deferred_export_scopes(case, monkeypatc
 
     monkeypatch.setattr(prepared_correction, 'export_prepared_parts', export)
     manifest = shared.build_bundle(job, [], tmp_path / 'preview')
+    assert all(call.kwargs['private_shape'] for call in extract.call_args_list)
     preview_calls = calls[:]
     assert len(preview_calls) == 2
     assert preview_calls[0][0] == ['panel', 'other', 'neighbour']
     assert preview_calls[1][0] == ['swap']
+    expected_owners = {name: tuple(owners) for name, owners in job['build']['part_owners'].items()}
+    assert all(dict(call[-2]) == expected_owners for call in preview_calls)
+    assert all(dict(call[-1]) == dict.fromkeys(expected_owners, 'dash') for call in preview_calls)
     calls.clear()
     core.export_texture_correction_artifacts(
         context, tmp_path / 'build', inputs.texture_correction_source_ids,

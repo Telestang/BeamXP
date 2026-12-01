@@ -107,6 +107,34 @@ def test_seam_session_joins_concurrent_work_and_retries_failure():
     assert session.mesh_seam_geometry("retry", attempt) == "recovered"
 
 
+def test_seam_rasters_survive_session_and_respect_all_source_inputs(monkeypatch, tmp_path):
+    from beamxp.core import constants
+    from mesh_segmentation_transform.correction_work_cache import SweepCache
+
+    monkeypatch.setattr(constants, "USER_DATA_DIR", tmp_path)
+    loaded = SimpleNamespace(tree=ET.ElementTree(ET.Element("COLLADA")))
+
+    def run(symbol="a", size=(17, 11), ids=None):
+        session = ProductionDetectionSession(seam_source=(loaded, SweepCache(loaded).source_digest))
+        return rhd.material_mesh_seam_extents(loaded, {symbol}, size, ids, detection_session=session)
+
+    with patch.object(paths, "_triangles_for_material", return_value=geometry_data()) as extract:
+        first = run()
+        np.testing.assert_array_equal(run(), first)
+        assert extract.call_count == 1
+        run(symbol="b")
+        run(size=(11, 17))
+        run(ids=frozenset({"panel"}))
+        loaded.tree.getroot().set("revision", "2")
+        run()
+        assert extract.call_count == 5
+        extract.side_effect = ValueError("incomplete mesh")
+        assert run("bad") is None
+        extract.side_effect = None
+        np.testing.assert_array_equal(run("bad"), first)
+        assert extract.call_count == 7
+
+
 @pytest.mark.parametrize("size", [(17, 11), (64, 32), (1, 1)])
 def test_shared_polygons_preserve_wraps_degenerates_conflicts_and_axis_overwrites(size):
     triangles = [np.asarray(t) for t in geometry_data()[0]]

@@ -110,16 +110,22 @@ def test_entrypoint_expands_optional_scope_and_passes_only_resolved_meshes():
 
 
 def test_ambiguous_mounts_do_not_repeat_full_geometry_analysis():
+    from beamxp.hand_drive_ui import recommendation_workers
+
     context = SimpleNamespace(variants={"base": object()}, objects={}, part_body_index={})
     witness = FitmentWitness("fitted", "base", {}, {}, frozenset({"cargo"}), {})
     inventory = FitmentInventory((witness,), {"cargo": "Multiple distinct compatible mounting paths."})
     with patch.object(optional.inactive_parts, "inventory", return_value={"meshes": ("cargo",)}), \
          patch.object(optional, "optional_fitments", return_value=inventory), \
-         patch.object(optional, "fitment_context") as placement:
+         patch.object(optional, "fitment_context") as placement, \
+         patch.object(recommendation_workers, "fitted_results", wraps=recommendation_workers.fitted_results) as worker:
         rows = optional.include_optional_recommendations(core, context, ["dash"], ("base",), [], lambda *_: [])
     placement.assert_not_called()
+    assert worker.call_args.args[2] == []
     assert rows == []
     assert "cargo" in context._recommendation_optional_summary["unresolved"]
+    assert context._recommendation_optional_summary["fitments"] == [
+        {"id": "fitted", "base_config": "base", "targets": ["cargo"], "positioned": [], "overrides": {}}]
 
 
 def test_private_fitted_context_does_not_expand_optional_inventory_again():

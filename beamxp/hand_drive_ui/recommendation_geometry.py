@@ -1,37 +1,37 @@
 """2026-09-10: Small CPU geometry queries for transform recommendations."""
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from xml.etree.ElementTree import Element, ParseError, SubElement
+from zipfile import BadZipFile
 
 import numpy as np
 from scipy.spatial import ConvexHull, QhullError, cKDTree
 
 from beamxp import transform_helpers
 from beamxp.core.surfaces import surface_distance
+from beamxp.recommendation_progress import cancel_check
 
-from .recommendation_archives import source_archive_session
+from .recommendation_archives import (
+    archive_stamp,
+    retry_shape_error,
+    source_archive_session,
+)
 from .shared import core
 
 NS = {"c": "http://www.collada.org/2005/11/COLLADASchema"}
 
 
-def _dae_inputs(context, source, path):
+def _dae_inputs(context, source, path, stamp, read):
     # 2026-11-11: Analysis only reads these elements. Exporters still receive
     # fresh mutable parse_dae trees. Keep a bounded set for successive queries
     # of different meshes in the same archive, including appearance upgrades.
-    try:
-        stat = source.stat()
-        stamp = stat.st_size, stat.st_mtime_ns
-    except OSError:
-        stamp = None
     key = source, path, stamp
     cache = getattr(context, "_recommendation_dae_inputs", None)
     if cache is None:
         cache = context._recommendation_dae_inputs = OrderedDict()
     if key not in cache:
-        reader = getattr(context, "_recommendation_dae_reader", None)
-        root = (reader(source, path, stamp) if reader is not None else core.parse_dae(source, path)).getroot()
+        root = read(source, path, stamp).getroot()
         cache[key] = (core.dae_unit_scale(root),
                       {g.get("id"): g for g in root.findall("c:library_geometries/c:geometry", NS)},
                       {alias: node for node in root.findall(".//c:node", NS) for alias in core.dae_node_aliases(node)}, {})
@@ -53,68 +53,103 @@ def geometry_for_ids(context, ids, *, appearance=False):
     if cache is None:
         cache = {}
         context._recommendation_geometry = cache
+    ids = tuple(ids)
     keys, _, files = core.dae_source_index(context)
-    groups = {}
+    revisions = getattr(context, "_recommendation_geometry_revisions", None)
+    if revisions is None:
+        revisions = context._recommendation_geometry_revisions = {}
+    stamps = {}
+    groups = defaultdict(list)
     for mesh in sorted(set(ids)):
-        if (mesh not in cache or appearance and "appearance" not in cache[mesh]) and mesh in keys:
-            groups.setdefault(keys[mesh], []).append(mesh)
-    with source_archive_session(context):
-        _populate_geometry(context, groups, files, cache, appearance)
+        key = keys.get(mesh)
+        if key is None or not key[1]:
+            continue
+        source, _path = files[key]
+        if source not in stamps:
+            stamps[source] = archive_stamp(source)
+        preview = context.preview_by_id.get(mesh) or {}
+        center = preview.get("center")
+        revision = key, stamps[source], tuple(center) if center is not None else None
+        if revisions.get(mesh) == revision:
+            # 2026-12-01: An absent item with a completed revision is a proven
+            # miss in this shape. Optional equipment can name non-renderable nodes.
+            if mesh not in cache or not appearance or "appearance" in cache[mesh]:
+                continue
+        elif mesh in revisions:
+            cache.pop(mesh, None)
+            del revisions[mesh]
+        elif mesh in cache and (not appearance or "appearance" in cache[mesh]):
+            continue
+        groups[(key, stamps[source])].append((mesh, revision))
+    if groups:
+        with source_archive_session(context) as read:
+            _populate_geometry(context, groups, files, cache, revisions, appearance, read)
     return {mesh: cache[mesh] for mesh in ids if mesh in cache}
 
 
-def _populate_geometry(context, groups, files, cache, appearance):
+def _populate_geometry(context, groups, files, cache, revisions, appearance, read):
     # 2026-11-11: One grouped query reuses archive directories while the
     # existing bounded DAE index keeps parsed data for subsequent queries.
-    for key, meshes in groups.items():
+    check = cancel_check(context)
+    for (key, stamp), meshes in groups.items():
+        check()
+        source, path = files[key]
         try:
-            unit, geoms, nodes, arrays = _dae_inputs(context, *files[key])
-        except (OSError, ValueError, KeyError, ParseError):
+            unit, geoms, nodes, arrays = _dae_inputs(context, source, path, stamp, read)
+        except (OSError, ValueError, KeyError, ParseError, BadZipFile) as exc:
+            if not retry_shape_error(exc, source, path):
+                revisions.update(meshes)
             continue
-        for mesh in meshes:
-            node = nodes.get(mesh)
-            preview = context.preview_by_id.get(mesh)
-            if node is None or preview is None:
-                continue
-            # 2026-09-10: Child node transforms require a composed scene
-            # hierarchy. Leave these unknown rather than flattening children
-            # through their parent's matrix and claiming false symmetry.
-            if node.find(".//c:node/c:instance_geometry", NS) is not None:
-                continue
-            matrix_elem = node.find("c:matrix", NS)
-            if matrix_elem is None or not matrix_elem.text:
-                continue
-            matrix = np.asarray(transform_helpers.parse_matrix(matrix_elem.text), dtype=float)
-            clouds, surfaces, uv_faces = [], [], []
-            for instance in node.findall(".//c:instance_geometry", NS):
-                geometry_id = instance.get("url", "").lstrip("#")
-                if geometry_id not in geoms:
-                    continue
-                if geometry_id not in arrays:
-                    geometry = geoms[geometry_id]
-                    arrays[geometry_id] = (
-                        np.asarray(core.geometry_position_points(geometry), dtype=float).reshape((-1, 3)),
-                        transform_helpers.geometry_surface_triangles(_position_geometry(geometry)),
-                        {},
-                    )
-                points, triangles, appearance_cache = arrays[geometry_id]
-                if appearance and "faces" not in appearance_cache:
-                    appearance_cache["faces"] = _appearance_faces(geoms[geometry_id])
-                faces = appearance_cache.get("faces") if appearance else None
-                def placed(values, matrix=matrix, unit=unit):
-                    return (values @ matrix[:3, :3].T + matrix[:3, 3]) * unit
-                clouds.append(placed(points))
-                surfaces.append(placed(triangles))
-                uv_faces.append(None if faces is None else [(placed(xyz), uv, material) for xyz, uv, material in faces])
-            if not clouds or not any(len(c) for c in clouds):
-                continue
-            points = np.concatenate(clouds)
-            shift = np.asarray(preview["center"]) - (points.min(axis=0) + points.max(axis=0)) * .5
-            faces = None if any(f is None for f in uv_faces) else [
-                (xyz + shift, uv, material) for group in uv_faces for xyz, uv, material in group]
-            cache.setdefault(mesh, {}).update({"points": points + shift, "triangles": np.concatenate(surfaces) + shift})
-            if appearance:
-                cache[mesh]["appearance"] = faces
+        for mesh, revision in meshes:
+            check()
+            item = _placed_item(nodes.get(mesh), revision[2], unit, geoms, arrays, cache.get(mesh), appearance)
+            if item is not None:
+                cache[mesh] = item
+            revisions[mesh] = revision
+
+
+def _placed_item(node, center, unit, geoms, arrays, item, appearance):
+    # 2026-09-10: Child node transforms require a composed scene
+    # hierarchy. Leave these unknown rather than flattening children
+    # through their parent's matrix and claiming false symmetry.
+    if node is None or center is None or node.find(".//c:node/c:instance_geometry", NS) is not None:
+        return None
+    matrix_elem = node.find("c:matrix", NS)
+    if matrix_elem is None or not matrix_elem.text:
+        return None
+    matrix = np.asarray(transform_helpers.parse_matrix(matrix_elem.text), dtype=float)
+    geometry_ids = [instance.get("url", "").lstrip("#") for instance in node.findall(".//c:instance_geometry", NS)]
+    geometry_ids = [gid for gid in geometry_ids if gid in geoms]
+
+    def placed(values):
+        return (values @ matrix[:3, :3].T + matrix[:3, 3]) * unit
+
+    if item is None or "_placement_shift" not in item:
+        clouds, surfaces = [], []
+        for gid in geometry_ids:
+            source = arrays.setdefault(gid, {})
+            if "points" not in source:
+                source["points"] = np.asarray(core.geometry_position_points(geoms[gid]), dtype=float).reshape((-1, 3))
+                source["triangles"] = transform_helpers.geometry_surface_triangles(_position_geometry(geoms[gid]))
+            clouds.append(placed(source["points"]))
+            surfaces.append(placed(source["triangles"]))
+        if not any(len(cloud) for cloud in clouds):
+            return None
+        points = np.concatenate(clouds)
+        shift = np.asarray(center) - (points.min(axis=0) + points.max(axis=0)) * .5
+        item = {"points": points + shift, "triangles": np.concatenate(surfaces) + shift, "_placement_shift": shift}
+    if appearance:
+        faces = []
+        for gid in geometry_ids:
+            source = arrays.setdefault(gid, {})
+            if "faces" not in source:
+                source["faces"] = _appearance_faces(geoms[gid])
+            if source["faces"] is None:
+                faces = None
+                break
+            faces.extend((placed(xyz) + item["_placement_shift"], uv, mat) for xyz, uv, mat in source["faces"])
+        item["appearance"] = faces
+    return item
 
 
 def _position_geometry(geometry):

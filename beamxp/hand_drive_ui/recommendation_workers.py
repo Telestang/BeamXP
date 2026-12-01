@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from threading import Event
 
 from beamxp.jbeam_workers import JbeamWorkers, worker_count
+from beamxp.recommendation_progress import cancel_check
 
 
 def _production_recommender(recommend):
@@ -54,7 +55,7 @@ def fitment_discovery(core, context, meshes, configs, recommend, discover):
             or multiprocessing.current_process().daemon):
         yield lambda: discover(core, context, meshes, configs)
         return
-    check = getattr(context, "_recommendation_cancel_check", lambda: None)
+    check = cancel_check(context)
     check()
     stopped = Event()
 
@@ -117,7 +118,7 @@ def evaluate_batch(context, active_rows, inputs, batch, check):
 def fitted_results(core, context, witnesses, optional, blocked, active_rows, active_keys, recommend):
     from .recommendation_optional import evaluate_fitment
 
-    check = getattr(context, "_recommendation_cancel_check", lambda: None)
+    check = cancel_check(context)
     count = min(worker_count(len(witnesses)), getattr(context, "_recommendation_workers", 4))
     production = _production_recommender(recommend)
     if len(witnesses) < 32 or count <= 1 or not production or multiprocessing.current_process().daemon:

@@ -1,6 +1,7 @@
 """2026-09-09: Trigger geometry must use the trim's assembled reference nodes."""
 
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -140,6 +141,33 @@ class TriggerPlacementScopeTests(unittest.TestCase):
         self.assertIn(current, migrated)
         self.assertIn(unknown, migrated)
         self.assertEqual(len(migrated), 3)
+
+    def test_reopen_reuses_positions_with_edited_modes_until_source_changes(self):
+        from beamxp.hand_drive_parts import configuration
+
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            archive = project / "vehicle.zip"
+            archive.touch()
+
+            def reopen(mode):
+                ctx = scoped_context()
+                ctx.project_dir, ctx.source_zip = project, archive
+                choices = [{"id": "switch", "at": [9.2, 0.3, -0.4], "mode": mode}]
+                result = _migrated_trigger_modes(ctx, choices)
+                self.assertEqual(len(result), 2)
+                self.assertEqual({r["mode"] for r in result}, {mode})
+                self.assertEqual(ctx.selected_parts_cache, {})
+                self.assertEqual(ctx.selected_node_positions_cache, {})
+
+            reopen(core.MODE_MIRROR)
+            with patch.object(configuration, "selected_parts_for_config",
+                              wraps=configuration.selected_parts_for_config) as resolve:
+                reopen(core.MODE_SKIP)
+                resolve.assert_not_called()
+                archive.write_bytes(b"new archive stamp")
+                reopen(core.MODE_SKIP)
+                self.assertEqual(resolve.call_count, len(scoped_context().variants))
 
 
 if __name__ == "__main__":

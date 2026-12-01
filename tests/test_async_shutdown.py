@@ -1,5 +1,6 @@
 """2026-11-08: Tk yields while process owners release handles before exit."""
 
+from concurrent.futures import Future
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -87,5 +88,19 @@ def test_close_yields_until_focused_preview_process_has_released_handles():
     assert app._focused_preview_process is None
     app.destroy.assert_not_called()
     worker.closed.set()
+    app.tick()
+    app.destroy.assert_called_once_with()
+
+
+def test_close_waits_for_recommendation_worker_to_release_optional_fitments():
+    app = App()
+    app.prepared, app.uploading = True, False
+    active = Future()
+    app._recommendation_jobs = [active]
+    app._recommendation_executor = Mock()
+    app._on_close()
+    app._recommendation_executor.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+    app.destroy.assert_not_called()
+    active.set_result(None)
     app.tick()
     app.destroy.assert_called_once_with()

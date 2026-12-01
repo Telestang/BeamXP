@@ -3,10 +3,12 @@ import queue
 import threading
 import unittest
 from concurrent.futures import Future
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from beamxp.hand_drive_ui.recommendations_ui import RecommendationsUIMixin
 from beamxp.hand_drive_ui.triggers_workflow import TriggersWorkflowMixin
+from beamxp.recommendation_progress import cancel_check, report
 from tests.test_mesh_scene_staleness import Harness as SceneHarness
 
 
@@ -41,6 +43,7 @@ class Harness(TriggersWorkflowMixin):
         self._trigger_box_cache = None
         self.trigger_data_running = False
         self.trigger_data_seq = 0
+        self.recommendation_seq = 1
         self.part_resolver = DeferredExecutor()
         self.worker_queue = queue.Queue()
         self._refresh_triggers_if_needed = Mock()
@@ -154,13 +157,78 @@ class TriggerBackgroundTests(unittest.TestCase):
         self.app.finish()
         self.assertEqual(pending.result(timeout=1), {})
 
-    def test_recommendations_collect_boxes_when_table_scan_is_pending(self):
+    def test_recommendations_collect_boxes_without_a_matching_table_scan(self):
         boxes = [{"trigger": "switch"}]
         self.app._collect_trigger_boxes = Mock(return_value=boxes)
         with patch("beamxp.hand_drive_ui.recommendations_ui.build_mode_recommendations", return_value=[]) as build:
             RecommendationsUIMixin._recommendations_worker(self.app, 1, self.app.context, [], ("road",), None)
         self.app._collect_trigger_boxes.assert_called_once_with(self.app.context, ("road",))
         self.assertIs(build.call_args.args[-1], boxes)
+
+    def test_review_shares_pending_table_scan_without_reading_trigger_rows_twice(self):
+        app = self.app
+        boxes = [{"trigger": "switch"}]
+        app._prepare_trigger_data = Mock(return_value=(boxes, ([], {}, []), None))
+        app._collect_trigger_boxes = Mock(side_effect=AssertionError("duplicate source scan"))
+        app._ensure_trigger_data()
+        scope, pending = app._trigger_data_future
+        self.assertEqual(scope, (id(app.context), ("road",)))
+        with patch("beamxp.hand_drive_ui.recommendations_ui.build_mode_recommendations", return_value=[]) as build:
+            worker = threading.Thread(target=RecommendationsUIMixin._recommendations_worker,
+                                      args=(app, 1, app.context, [], ("road",), None, pending))
+            worker.start()
+            try:
+                self.assertEqual(app.worker_queue.get(timeout=2)[0], "recommendations_progress")
+                build.assert_not_called()
+            finally:
+                app.part_resolver.finish()
+                worker.join(timeout=2)
+        self.assertFalse(worker.is_alive())
+        self.assertIs(build.call_args.args[-1], boxes)
+        app._collect_trigger_boxes.assert_not_called()
+
+    def test_close_then_reopen_serializes_workers_and_cancels_only_the_closed_dialog(self):
+        class Review(RecommendationsUIMixin, Harness):
+            pass
+
+        app = Review()
+        app.context = SimpleNamespace(_recommendation_cancel_check=Mock())
+        app.recommendation_modal = Mock()
+        app.recommendation_tree = Mock()
+        app._tree_sort, app._tree_heading_text = {}, {}
+        entered, release = threading.Event(), threading.Event()
+        ran = []
+
+        def build(context, object_ids, *_):
+            ran.append(object_ids)
+            if object_ids == ["old"]:
+                entered.set()
+                if not release.wait(timeout=5):
+                    raise AssertionError("test did not release first scan")
+                cancel_check(context)()
+            report("Fitted meshes complete")
+            return object_ids
+
+        with patch("beamxp.hand_drive_ui.recommendations_ui.build_mode_recommendations", side_effect=build):
+            app._start_recommendation_scan(1, app.context, ["old"], (), [])
+            try:
+                self.assertTrue(entered.wait(timeout=2))
+                app._close_recommendations_modal()
+                # The Tk thread and the Triggers worker retain the vehicle-level callback.
+                cancel_check(app.context)()
+                app.context._recommendation_cancel_check.assert_called_once()
+                app.recommendation_seq += 1
+                app._start_recommendation_scan(3, app.context, ["new"], (), [])
+                self.assertEqual(ran, [["old"]])
+            finally:
+                release.set()
+                app._recommendation_executor.shutdown()
+        self.assertEqual(ran, [["old"], ["new"]])
+        events = list(app.worker_queue.queue)
+        self.assertEqual([kind for kind, _ in events if kind == "recommendations_error"], [])
+        self.assertEqual([payload for kind, payload in events if kind == "recommendations_success"],
+                         [(3, app.context, ["new"])])
+        self.assertIn(("recommendations_progress", (3, "Fitted meshes complete")), events)
 
 
 if __name__ == "__main__":

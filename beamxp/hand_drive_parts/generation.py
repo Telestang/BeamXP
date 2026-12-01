@@ -17,6 +17,7 @@ from collections.abc import Iterable
 from xml.etree import ElementTree as ET
 from beamxp import transform_helpers
 from beamxp.core.dae import dae_unit_scale, ensure_dae_node_matrix
+from beamxp.core.dae_scene import node_local_matrix
 from beamxp.translation_offsets import additional_translation, additional_translations, offset_vector, add_offset
 from beamxp.core.beam_json import (
     add_missing_json_commas,
@@ -177,6 +178,37 @@ def meshes_the_generated_jbeam_asks_for(output_vehicle_dir: Path) -> set[str]:
     return wanted
 
 
+def _export_parent_frames(root):
+    frames = {}
+
+    def collect(node, parent):
+        children = node.findall("c:node", NS)
+        if children:
+            world = multiply_matrix(parent, node_local_matrix(node).tolist())
+            preserve = world != identity_matrix()
+            for child in children:
+                if preserve:
+                    frames[child] = world
+                collect(child, world)
+
+    for node in root.findall(".//c:visual_scene/c:node", NS):
+        collect(node, identity_matrix())
+    return frames
+
+
+def _export_node_in_parent(node, parent):
+    if parent is None:
+        return node
+    # 2026-11-30: Native flexbody binding takes scale from the composed scene
+    # and the rest pose from the child relative to its unscaled parent. Keep a
+    # geometry-free parent on the exported copy to preserve both frames.
+    name = safe_id("beamxp_parent_" + node.get("id"))
+    wrapper = ET.Element(f"{{{NS['c']}}}node", id=name, name=name, type="NODE")
+    ET.SubElement(wrapper, f"{{{NS['c']}}}matrix", sid="transform").text = transform_helpers.format_matrix(parent)
+    wrapper.append(node)
+    return wrapper
+
+
 def generate_daes(
     context: VehicleContext,
     output_root: Path,
@@ -243,6 +275,12 @@ def generate_daes(
         selected_nodes: list[ET.Element] = []
         generated_geometry: dict[str, ET.Element] = {}
         repaired_sources = {}
+        parent_frames = {}
+
+        def parent_frame(source_root, source_node, cache=parent_frames):
+            if source_root not in cache:
+                cache[source_root] = _export_parent_frames(source_root)
+            return cache[source_root].get(source_node)
 
         def source_view(mesh, source_node_id, source_root=root, source_geometries=geometries_by_id,
                         cache=repaired_sources):
@@ -271,6 +309,7 @@ def generate_daes(
             source_node = find_dae_node(source_root, source_node_id)
             if source_node is None:
                 continue
+            parent = parent_frame(source_root, source_node)
             for target_hand in sorted(target_hands):
                 suffix = suffix_for_hand(target_hand)
                 signed_delta = signed_delta_for_target(
@@ -287,10 +326,13 @@ def generate_daes(
                 matrix_elem = ensure_dae_node_matrix(new_node)
                 parsed_matrix = None
                 translate_delta = None
+                output_parent = parent
                 if matrix_elem is not None and matrix_elem.text:
                     parsed_matrix = transform_helpers.parse_matrix(matrix_elem.text)
                     if mode in {MODE_MIRROR, MODE_MIRROR_STRUCTURAL, MODE_REPLACE_SOURCE}:
                         matrix_elem.text = transform_helpers.format_matrix(transform_helpers.mirror_matrix_x(parsed_matrix))
+                        if parent is not None:
+                            output_parent = transform_helpers.mirror_matrix_x(parent)
                     elif mode == MODE_TRANSLATE:
                         if object_id in translated_prop_meshes or (
                             object_id in translated_flexbody_meshes
@@ -301,14 +343,21 @@ def generate_daes(
                             object_id in translated_flexbody_meshes
                             and object_id not in jbeam_positioned_flexbodies
                         ):
-                            translate_delta = transform_helpers.local_delta_for_world_translation(
-                                parsed_matrix,
-                                (signed_delta, 0.0, 0.0),
-                            )
+                            unit = dae_unit_scale(source_root)
+                            placement = multiply_matrix(parent, parsed_matrix) if parent is not None else parsed_matrix
+                            if unit != 1:
+                                placement = multiply_matrix(scale_matrix((unit,) * 3), placement)
+                            if source_obj.flexbody_bind_frames is not None:
+                                placement = multiply_matrix(source_obj.flexbody_bind_frames[0], placement)
+                            translate_delta = transform_helpers.local_delta_for_world_translation(placement, (signed_delta, 0.0, 0.0))
                         else:
-                            matrix_elem.text = transform_helpers.format_matrix(
-                                transform_helpers.translate_matrix_x(parsed_matrix, signed_delta)
-                            )
+                            if parent is None:
+                                moved = transform_helpers.translate_matrix_x(parsed_matrix, signed_delta)
+                            else:
+                                world = multiply_matrix(parent, parsed_matrix)
+                                moved = transform_helpers.translate_matrix_x(world, signed_delta / dae_unit_scale(source_root))
+                                moved = multiply_matrix(inverse_affine_matrix(parent), moved)
+                            matrix_elem.text = transform_helpers.format_matrix(moved)
 
                 for inst in new_node.findall(".//c:instance_geometry", NS):
                     url = inst.get("url", "")
@@ -345,7 +394,7 @@ def generate_daes(
                     if inst.get("name"):
                         inst.set("name", new_name)
 
-                selected_nodes.append(new_node)
+                selected_nodes.append(_export_node_in_parent(new_node, output_parent))
 
         for spec in baked_specs:
             source_obj = context.objects.get(spec.source_mesh)
@@ -360,18 +409,34 @@ def generate_daes(
             new_node.set("name", spec.output_mesh)
 
             matrix_elem = ensure_dae_node_matrix(new_node)
+            local_move = None
+            parent = parent_frame(source_root, source_node)
+            output_parent = parent
+            if parent is not None and spec.mode in {MODE_MIRROR, MODE_MIRROR_STRUCTURAL, MODE_REPLACE_SOURCE}:
+                output_parent = transform_helpers.mirror_matrix_x(parent)
             if matrix_elem is not None and matrix_elem.text:
                 source_node_matrix = transform_helpers.parse_matrix(matrix_elem.text)
+                if parent is not None:
+                    source_node_matrix = multiply_matrix(parent, source_node_matrix)
                 # 2026-11-19: Placement is in metres, while a common DAE can
                 # use centimetres. Convert into vehicle units for the bake and
                 # back before retaining the original COLLADA asset unit.
                 unit = dae_unit_scale(source_root)
                 if unit != 1:
                     source_node_matrix = multiply_matrix(scale_matrix((unit, unit, unit)), source_node_matrix)
-                baked = baked_dae_matrix(source_node_matrix, spec, translate_magnitudes)
-                if unit != 1:
-                    baked = multiply_matrix(scale_matrix((1 / unit, 1 / unit, 1 / unit)), baked)
-                matrix_elem.text = transform_helpers.format_matrix(baked)
+                if spec.flexbody_geometry_frame is not None:
+                    delta = signed_delta_for_target(spec.target_hand, translate_magnitudes.get(spec.configured_mesh, 0.0))
+                    local_move = transform_helpers.local_delta_for_world_translation(
+                        multiply_matrix(spec.flexbody_geometry_frame, source_node_matrix),
+                        add_offset((delta, 0.0, 0.0), spec.translation_offset),
+                    )
+                else:
+                    baked = baked_dae_matrix(source_node_matrix, spec, translate_magnitudes)
+                    if unit != 1:
+                        baked = multiply_matrix(scale_matrix((1 / unit, 1 / unit, 1 / unit)), baked)
+                    if output_parent is not None:
+                        baked = multiply_matrix(inverse_affine_matrix(output_parent), baked)
+                    matrix_elem.text = transform_helpers.format_matrix(baked)
 
             for inst in new_node.findall(".//c:instance_geometry", NS):
                 url = inst.get("url", "")
@@ -390,13 +455,15 @@ def generate_daes(
                             flip_texture=spec.configured_mesh in texture_flip_ids,
                             flip_materials=display_flip_scope.get(spec.configured_mesh),
                         )
+                    elif local_move is not None:
+                        generated_geometry[new_geom_id] = transform_helpers.translated_geometry(old_geom, new_geom_id, local_move)
                     else:
                         generated_geometry[new_geom_id] = transform_helpers.copied_geometry(old_geom, new_geom_id)
                 inst.set("url", f"#{new_geom_id}")
                 if inst.get("name"):
                     inst.set("name", spec.output_mesh)
 
-            selected_nodes.append(new_node)
+            selected_nodes.append(_export_node_in_parent(new_node, output_parent))
 
         if not selected_nodes:
             continue
@@ -3026,7 +3093,7 @@ def output_vehicle_preview_payload(
                     continue
                 rotation_source = None
                 if kind == "flex":
-                    world = flexbody_row_source_matrix(row, opts, variables)
+                    world = flexbody_row_source_matrix(row, opts, variables, source_object=obj)
                 else:
                     pivot = output_pivots.get(mesh) or context.mesh_pivots.get(mesh)
                     rotation_override, rotation_source = prop_rest_rotation_override(row, node_positions)
@@ -3050,7 +3117,7 @@ def output_vehicle_preview_payload(
                         "kind": kind,
                         "mode": "output" if is_generated else MODE_SKIP,
                         "matrix": matrix4_flat(world),
-                        "keep_node_translation": is_generated
+                        "keep_node_translation": is_generated or obj.flexbody_bind_frames is not None
                         or (kind == "flex" and flexbody_row_needs_node_translation(context, mesh)),
                         **({"rotation_source": rotation_source} if rotation_source else {}),
                     }
@@ -3108,6 +3175,7 @@ def full_vehicle_preview_payload(
     extra_fitments=None,
     source_only=False,
     optional_placements=None,
+    include_steering_columns=True,
 ) -> dict[str, object]:
     """Full-vehicle Blender preview of one config after conversion.
 
@@ -3146,13 +3214,7 @@ def full_vehicle_preview_payload(
         conversion,
         config_name,
     )
-    slot_plan = slot_pair_plans_for_variants(context, conversion, [config_name]).get(config_name)
     source_preview_pc = copy.deepcopy(preview_pc)
-    plan_preview_pc = copy.deepcopy(preview_pc)
-    if slot_plan is not None:
-        apply_hand_authored_group(plan_preview_pc, slot_plan)
-    if slot_plan is not None:
-        apply_hand_authored_group(preview_pc, slot_plan)
     preview_part_index = dict(context.part_body_index)
     preview_part_index.update(
         {
@@ -3162,9 +3224,31 @@ def full_vehicle_preview_payload(
     )
     from beamxp.preview_source_cache import PreviewSourceAssembly
     source_assembly = PreviewSourceAssembly(core, context, preview_part_index)
-    selected, selected_nodes = source_assembly.resolve(preview_pc)
     source_selected, source_selected_nodes = source_assembly.resolve(source_preview_pc)
-    plan_selected, _ = source_assembly.resolve(plan_preview_pc)
+    authored = None
+    if target_hand:
+        from beamxp.build_preparation import prepared_authored_groups
+        # 2026-12-01: Counterparts follow the stock PC. Reuse its resolved tree
+        # when the preview's plate choices haven't changed that input.
+        stock_pc = load_context_pc(context, context.variants[config_name].pc_path)
+        same_source = not generated_plate_parts and source_preview_pc == stock_pc
+        groups = prepared_authored_groups(
+            core, context, conversion, {config_name: target_hand}, check=cancel_check or (lambda: None),
+            selected_by_config={config_name: source_selected} if same_source else None,
+        )
+        authored = groups.get(config_name)
+    slot_plan = slot_pair_plans_for_variants(context, conversion, [config_name]).get(config_name)
+    # 2026-12-01: Apply the same two plans in the same order as the export.
+    if authored is not None:
+        apply_hand_authored_group(preview_pc, authored)
+    if slot_plan is not None:
+        apply_hand_authored_group(preview_pc, slot_plan)
+    selected, selected_nodes = (source_assembly.resolve(preview_pc) if preview_pc != source_preview_pc
+                                else (source_selected, source_selected_nodes))
+    authored_root = authored["rootPath"] if authored else None
+    if authored and selected["selected_by_path"].get(authored_root) != authored["targetPart"]:
+        authored_root = None
+    placed_roots = tuple(entry["slotPath"] for entry in (slot_plan or {}).get("selections", ()) if entry.get("slotPath"))
     node_positions = dict(context.node_positions)
     node_positions.update(selected_nodes)
     source_node_positions = dict(context.node_positions)
@@ -3261,7 +3345,7 @@ def full_vehicle_preview_payload(
     # table reads Active straight off the built scene.
     populated_groups = node_groups_for_selection(selected, preview_part_array)
     source_populated_groups = node_groups_for_selection(source_selected, preview_part_array)
-    equivalent_changed_paths = _changed_selected_slot_paths(source_selected, plan_selected)
+    equivalent_changed_paths = _changed_selected_slot_paths(source_selected, selected)
 
     def equivalent_path_changed(slot_path: str) -> bool:
         if not slot_path:
@@ -3376,6 +3460,30 @@ def full_vehicle_preview_payload(
                 out.setdefault(target_mesh, fallback_source)
         return out
 
+    # 2026-12-01: Converted-only meshes need a source table row for visibility
+    # and picking even when this is the only trim selected. Follow the fitted
+    # slots, including the defaults the authored dashboard brought with it.
+    authored_rows = {}
+
+    def collect_authored_rows(source_path, target_path):
+        source_part = source_selected["selected_by_path"].get(source_path)
+        target_part = selected["selected_by_path"].get(target_path)
+        if not source_part or not target_part:
+            return
+        if source_part != target_part:
+            authored_rows[target_path] = mesh_map_for_parts(source_part, target_part)
+        targets = part_slot_defs_for_context(context, target_part)
+        for slot in part_slot_defs_for_context(context, source_part):
+            child_path = f"{source_path}{slot.slot_type}/"
+            if child_path not in source_selected["selected_by_path"]:
+                continue
+            paired = paired_target_slot(slot, targets)
+            if paired is not None:
+                collect_authored_rows(child_path, f"{target_path}{paired.slot_type}/")
+
+    if authored_root:
+        collect_authored_rows(authored_root, authored_root)
+
     def apply_replacement_child_choices(
         child_parts: dict[object, object],
         replacement_row_meshes: dict[str, str],
@@ -3437,6 +3545,8 @@ def full_vehicle_preview_payload(
     def selected_instance_for_mesh(mesh: str) -> dict[str, object] | None:
         for instance in selected_part_instances(selected):
             part_id = str(instance.get("part_id") or "")
+            if authored_root and str(instance.get("slot_path") or "/").startswith(authored_root):
+                continue
             if mesh in part_meshes(part_id):
                 return dict(instance)
         return None
@@ -3545,6 +3655,7 @@ def full_vehicle_preview_payload(
             side = plate_side(part_id, body) if body else ""
             instance_id = str(part_instance.get("instance_id") or "")
             slot_path = str(part_instance.get("slot_path") or "/")
+            authored_fit = view == "auto" and authored_root is not None and slot_path.startswith(authored_root)
             if only_child_root:
                 if not slot_path.startswith(only_child_root):
                     continue
@@ -3571,6 +3682,9 @@ def full_vehicle_preview_payload(
                     if extra_targets is not None and (mesh not in extra_targets or mesh in positioned_extras):
                         continue
                     mode = force_mode or object_modes.get(mesh, MODE_SKIP)
+                    native_mesh = authored_fit and not (slot_path.startswith(placed_roots) and mode == MODE_MIRROR_STRUCTURAL)
+                    if native_mesh:
+                        mode = "equivalent"
                     if extra_targets is None and force_mode is None and mode == MODE_SKIP and equivalent_path_changed(slot_path):
                         mode = "equivalent"
                     # 2026-10-25: a forced Mirror is a relocated part, which the
@@ -3579,10 +3693,10 @@ def full_vehicle_preview_payload(
                     # not its geometry: reading them drew the Percheron's
                     # relocated left mirror as the right art reflected, back on
                     # the left over the Equivalent Parts mirror.
-                    geometry_mesh = (mesh if force_mode in (MODE_REPLACE_SOURCE, MODE_MIRROR)
+                    geometry_mesh = (mesh if native_mesh or force_mode in (MODE_REPLACE_SOURCE, MODE_MIRROR)
                                      else source_meshes.get(mesh, mesh))
                     resolved_view = (
-                        ("converted" if (slot_path, part_id) not in source_slot_parts else "")
+                        ("converted" if authored_fit or (slot_path, part_id) not in source_slot_parts else "")
                         if view == "auto" else view
                     )
                     # 2026-10-25: Original layout is the stock part tree, so a
@@ -3610,7 +3724,7 @@ def full_vehicle_preview_payload(
                         continue
                     rotation_source = None
                     if kind == "flex":
-                        world = flexbody_row_source_matrix(row, opts, variables)
+                        world = flexbody_row_source_matrix(row, opts, variables, source_object=objects[0][0])
                     else:
                         pivot = context.mesh_pivots.get(mesh)
                         rotation_override, rotation_source = prop_rest_rotation_override(row, node_positions_for_tree)
@@ -3625,12 +3739,18 @@ def full_vehicle_preview_payload(
                         skipped.setdefault(mesh, "placed far outside the vehicle (hidden by its jbeam)")
                         continue
                     for obj, variant_mesh, variant_view in objects:
+                        geometry_world = (
+                            flexbody_row_source_matrix(row, opts, variables, source_object=obj)
+                            if kind == "flex" and obj is not objects[0][0] else world
+                        )
                         # 2026-10-25: _relocation_clone_body uses the opposite
                         # Swap Mesh row's output for this reflected flexbody.
                         # Keep that row's UI identity even when its physical
                         # host comes from an Equivalent Parts relocation.
                         swap_row = reflected_swap_rows.get(mesh, "") if relocated and kind == "flex" else ""
                         row_mesh = swap_row or row_meshes.get(mesh, "")
+                        if native_mesh and mesh not in source_tree_meshes:
+                            row_mesh = authored_rows.get(slot_path, {}).get(mesh, "")
                         # 2026-10-25: a converted-only mesh without a stock
                         # table row answers to the row of the geometry it draws.
                         if extra_targets is None and not row_mesh and variant_view == "converted" and mesh not in source_tree_meshes:
@@ -3663,8 +3783,8 @@ def full_vehicle_preview_payload(
                                 # 2026-10-25: colour follows the controlling row;
                                 # placement still follows the export's reflection.
                                 "mode": display_mode if target_hand is not None else MODE_SKIP,
-                                "matrix": matrix4_flat(final_matrix(mesh, mode, world, kind)),
-                                "stock_matrix": matrix4_flat(source_matrix(mesh, world, kind)),
+                                "matrix": matrix4_flat(final_matrix(mesh, mode, geometry_world, kind)),
+                                "stock_matrix": matrix4_flat(source_matrix(mesh, geometry_world, kind)),
                                 "keep_node_translation": (
                                     kind != "flex" or flexbody_row_needs_node_translation(context, variant_mesh)
                                 ),
@@ -3847,7 +3967,7 @@ def full_vehicle_preview_payload(
         world = None
         if row:
             if kind == "flex":
-                world = flexbody_row_source_matrix(row)
+                world = flexbody_row_source_matrix(row, source_object=obj)
             else:
                 rotation_override, _source = prop_rest_rotation_override(row, node_positions)
                 world = prop_row_world_matrix(
@@ -3913,8 +4033,9 @@ def full_vehicle_preview_payload(
 
     from beamxp import hand_drive_core as core
     from beamxp.exhaust.service import apply_preview
-    from beamxp.steering_columns import references_for_config
-    payload["steering_columns"] = references_for_config(core, context, conversion, config_name)
+    if include_steering_columns:
+        from beamxp.steering_columns import references_for_config
+        payload["steering_columns"] = references_for_config(core, context, conversion, config_name)
     if provisional is not None:
         from beamxp.preview_edit import retain_pipes
         return display_instances(context, retain_pipes(payload, provisional))

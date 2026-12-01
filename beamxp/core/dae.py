@@ -45,7 +45,9 @@ import numpy as np
 
 from beamxp import transform_helpers
 from beamxp.core import shape_source
+from beamxp.core.dae_scene import geometry_nodes
 from beamxp.core.files import shape_member_key, vehicle_shape_members
+from beamxp.core.flexbody_pose import flexbody_bind_frames
 
 NS = transform_helpers.NS
 
@@ -61,6 +63,7 @@ class DaeObject:
     z: float
     geometry_ids: tuple[str, ...]
     dae_source_zip: Path | None = None
+    flexbody_bind_frames: tuple[tuple[tuple[float, ...], ...], ...] | None = None
 
 
 def _portable_source_images(root: ET.Element, archive: zipfile.ZipFile, dae_path: str) -> None:
@@ -174,11 +177,11 @@ def dae_objects_from_tree(
 ) -> dict[str, DaeObject]:
     objects: dict[str, DaeObject] = {}
     unit = dae_unit_scale(tree.getroot())
-    for node in tree.getroot().findall(".//c:node", NS):
+    for node, local, world, instances in geometry_nodes(tree.getroot()):
         object_id = node.get("id")
         if not object_id:
             continue
-        instance_geometries = node.findall(".//c:instance_geometry", NS)
+        instance_geometries = [instance for instance, _ in instances]
         if not instance_geometries:
             continue
         matrix = dae_node_matrix(node)
@@ -198,6 +201,7 @@ def dae_objects_from_tree(
             z=matrix[2][3] * unit,
             geometry_ids=geometry_ids,
             dae_source_zip=dae_source_zip,
+            flexbody_bind_frames=flexbody_bind_frames(local, world, unit),
         )
         for alias in dae_node_aliases(node):
             objects.setdefault(alias, obj)
@@ -311,7 +315,7 @@ def preview_data_from_tree(
         local_points_by_geometry[geom_id] = geometry_position_points(geom)
 
     preview: dict[str, dict[str, object]] = {}
-    for node in root.findall(".//c:node", NS):
+    for node, _local, _world, instances in geometry_nodes(root):
         check()
         object_id = node.get("id")
         if not object_id:
@@ -322,15 +326,16 @@ def preview_data_from_tree(
 
         object_points: list[tuple[float, float, float]] = []
         geometry_ids: list[str] = []
-        for inst in node.findall(".//c:instance_geometry", NS):
+        for inst, world in instances:
             url = inst.get("url", "")
             if not url.startswith("#"):
                 continue
             geometry_id = url[1:]
             geometry_ids.append(geometry_id)
             local_points = local_points_by_geometry.get(geometry_id, [])
+            world = world.tolist()
             for point in local_points:
-                wx, wy, wz = transform_helpers.transform_point(matrix, point)
+                wx, wy, wz = transform_helpers.transform_point(world, point)
                 object_points.append((wx * unit, wy * unit, wz * unit))
 
         if not object_points:
@@ -381,13 +386,12 @@ def surface_triangles_from_tree(
         local_by_geometry[geometry_id] = np.asarray(triangles, dtype=float).reshape((-1, 3, 3))
 
     surfaces: dict[str, np.ndarray] = {}
-    for node in root.findall(".//c:node", NS):
+    for node, _local, _world, instances in geometry_nodes(root):
         values = dae_node_matrix(node)
         if values is None:
             continue
-        matrix = np.asarray(values, dtype=float)
         chunks: list[np.ndarray] = []
-        for instance in node.findall(".//c:instance_geometry", NS):
+        for instance, matrix in instances:
             url = instance.get("url", "")
             if not url.startswith("#"):
                 continue
@@ -479,6 +483,9 @@ def load_common_dae_objects(
                 if not matched_ids:
                     continue
 
+                from beamxp.shape_materials import seed_shape_materials
+
+                seed_shape_materials(tree, check)
                 try:
                     file_previews = preview_data_from_tree(tree, cancel_check=check)
                 except CancelledError:

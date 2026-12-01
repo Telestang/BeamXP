@@ -1577,6 +1577,27 @@ class SparseFieldTests(unittest.TestCase):
         self.assertFalse(field_sample[:, 10].any())
         self.assertFalse((field_sample & ~blank)[:, 10].any())
 
+    def test_cropped_mesh_pieces_match_full_disc_counts(self) -> None:
+        rng = np.random.default_rng(20261201)
+        mesh = np.zeros((35, 49), dtype=np.uint32)
+        mesh[:5, :9] = mesh[21:, 8:26] = 1700000000
+        mesh[19:22, 4:35] = 16
+        mesh[22, 26] = 10
+        sample = rng.random(mesh.shape) > .2
+        lit = rng.random(mesh.shape) > .65
+        for regions in (mesh, mesh * 0, (mesh != 0).astype(np.uint8)):
+            valid = sample & (regions > 0)
+            expected = np.zeros_like(lit)
+            for label in np.unique(regions[valid]):
+                piece = valid & (regions == label)
+                expected |= sparse_field(lit & piece, piece, 15, 2)
+            if not valid.any():
+                valid = sample
+                expected = sparse_field(lit, sample, 15, 2)
+            blank, sampled = sparse_field_with_mesh_cuts(lit, sample, regions, 15, 2)
+            np.testing.assert_array_equal(blank, expected)
+            np.testing.assert_array_equal(sampled, valid)
+
     def test_the_stage_lets_the_threshold_past_untouched(self) -> None:
         """A marker, not a filter -- the boundary stage sees the whole of it."""
         colour = np.full((96, 96, 3), 40, dtype=np.uint8)

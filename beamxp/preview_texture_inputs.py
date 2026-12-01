@@ -66,20 +66,15 @@ def reusable_placement(previous, conversion, payload):
                for mesh in sensitive)
 
 
-def placement_dependencies(core, context, conversion, inputs, columns):
+def placement_dependencies(core, conversion, inputs, columns, steering):
     # 2026-11-18: Even an absent column can become eligible when its wheel or
     # mirrored fascia returns to the required pose. Record those potential
     # inputs as well as existing clearance neighbours, including blank meshes.
-    from beamxp.source_structure_cache import source_visual_rows_for_config
-
+    if steering is None:
+        return None
     sensitive = set(inputs.texture_correction_ids) & set(inputs.flexbody_meshes)
     sensitive.update(core.selected_steering_refs(conversion))
-    for config in inputs.generated_variant_targets:
-        _, (rows, errors) = source_visual_rows_for_config(core, context, config)
-        if errors:
-            return None
-        sensitive.update(row.effective.get('mesh') for row in rows if row.section == 'props'
-                         and (row.effective.get('func') == 'steering' or str(row.effective.get('func', '')).startswith('$')))
+    sensitive.update(steering)
     for *_, surrounding in columns:
         sensitive.update(row[0] for row in surrounding)
     return sorted(sensitive - {None})

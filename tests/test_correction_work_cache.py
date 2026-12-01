@@ -186,7 +186,8 @@ def test_group_key_tracks_pixels_domains_and_evidence_but_not_encoder_quality(tm
     ET.register_namespace('', COLLADA_NAMESPACE)
     assert key() == original
     context["config"] = replace(context["config"], bc7_profile="fast", texture_job_workers=4,
-                                write_preview_png=False, write_debug_overlays=False)
+                                write_preview_png=False, write_debug_overlays=False,
+                                mesh_part_owners=(("panel", ("trim",)),), mesh_owner_slots=(("panel", "dashboard"),))
     assert key() == original
     for path in paths.values():
         before = path.read_bytes()

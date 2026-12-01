@@ -28,11 +28,13 @@ def converted_parts(core, context, conversion, authored_groups=None, slot_pair_p
     return handled
 
 
-def candidates(core, context, selected, modes, authored_parts=(), check=lambda: None, *, handled_parts=(), relocated_parts=()):
+def candidates(core, context, selected, modes, authored_parts=(), check=lambda: None, *, handled_parts=(),
+               relocated_parts=(), owners=None):
     """Find unselected owners of configured meshes below this source assembly."""
     if not modes:
         return set()
-    owners = {owner for mesh in modes for owner in core.mesh_owner_parts(context, mesh)}
+    owners = ({owner for mesh in modes for owner in core.mesh_owner_parts(context, mesh)}
+              if owners is None else set(owners))
     relocated = set(relocated_parts) - set(handled_parts)
     owners.difference_update(set(selected["parts"]) - relocated)
     owners.difference_update(set(authored_parts) - relocated)

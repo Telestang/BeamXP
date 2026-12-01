@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from beamxp.recommendation_progress import recommendation_run
+
 from .config_persistence import configuration_locked
 from .file_tasks import save_settings
 from .recommendation_engine import build_mode_recommendations
@@ -240,7 +242,7 @@ class VehicleWorkflowMixin:
                 core.clear_parts_cache(context)
                 core.clear_variant_hands_cache(context)
                 core.clear_part_table_caches(context)
-            conversion, loaded = core.load_or_create_conversion(context)
+            conversion, loaded = core.load_or_create_conversion(context, cancel_check=check)
             check()
             plate_generator.migrate_custom_plate_sets(conversion, vehicle_id)
             # 2026-11-07: Source/config metadata belongs to loading, not the
@@ -279,7 +281,8 @@ class VehicleWorkflowMixin:
                 check()
                 context._recommendation_active_ready = active_ready
                 try:
-                    recommendations = build_mode_recommendations(context, object_ids, config_names, boxes)
+                    with recommendation_run(check, progress):
+                        recommendations = build_mode_recommendations(context, object_ids, config_names, boxes)
                 finally:
                     del context._recommendation_active_ready
             else:
@@ -369,6 +372,8 @@ class VehicleWorkflowMixin:
             self.analysis_var.set("Loading vehicle — configuration edits are paused…" if busy else "")
         if busy:
             self._vehicle_analysis_seq = None
+            if getattr(self, "recommendation_modal", None) is not None:
+                self._close_recommendations_modal()
             if cancel := getattr(self, '_cancel_jbeam_preview', None):
                 cancel()
             if cancelled := getattr(self, "_mesh_scene_cancel", None):
