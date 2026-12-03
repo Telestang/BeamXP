@@ -18,6 +18,45 @@ from beamxp.optional_build import candidates, equipped_part
 optional_context = _optional_context
 
 
+def test_export_mirrors_fitted_pose_from_another_part_in_each_trim(optional_context, tmp_path):
+    ctx = optional_context
+    ctx.part_body_index["car"] = ('''"car":{"slotType":"main","slots":[["type","default","description"],
+        ["frame","frame_a","Frame"],["optional","option","Accessory"]]}''', "car.jbeam")
+    ctx.part_body_index["option"] = ('''"option":{"slotType":"optional","flexbodies":[
+        // [optional accessory]
+        ["mesh","[group]:","nonFlexMaterials"],["accessory",[]]]}''', "option.jbeam")
+    for part, x in (("frame_a", .25), ("frame_b", -.45)):
+        ctx.part_body_index[part] = (json.dumps({part: {"slotType": "frame", "flexbodies": [
+            ["mesh", "[group]:", "nonFlexMaterials"], {"pos": {"x": x, "y": .5, "z": 1}}]}})[1:-1], "frame.jbeam")
+    ctx.variants["second"] = replace(ctx.variants["base"], name="second", pc_path="vehicles/car/second.pc")
+    ctx.pc_cache[ctx.variants["second"].pc_path] = {"mainPartName": "car", "parts": {"frame": "frame_b"}}
+    conversion = recipe()
+    conversion["variants"]["second"] = dict(conversion["variants"]["base"])
+    conversion["fixJbeamStructures"] = False
+    inputs = prepare_build_inputs(core, ctx, conversion)
+    output = tmp_path / "generated"
+    output.mkdir()
+    core.write_generated_jbeam_and_configs(
+        ctx, output, conversion, inputs.object_modes, {}, {}, inputs.variant_targets, {},
+        set(), set(), set(), set(), set(), set(), [])
+    generated = {p.name: p.read_text(encoding="utf-8-sig") for p in (output / "jbeam").glob("*.jbeam")}
+    index = {**ctx.part_body_index, **core.build_part_body_index(generated)}
+    for trim, x in (("base", -.25), ("second", .45)):
+        pc = json.loads((output / f"{trim}_rhd.pc").read_text(encoding="utf-8-sig"))
+        selected = core.resolve_selected_parts(pc, generated, vehicle_id="car", part_body_index=index)
+        fitted = []
+        for instance in core.selected_part_instances(selected):
+            part = instance["part_id"]
+            section = core.transform_helpers.extract_named_array(index[part][0], "flexbodies")
+            if section:
+                for row in core.iter_resolved_rows(section, core.part_instance_variable_scope(selected, instance)):
+                    if (core.flexbody_row_mesh(row) or "").startswith("accessory_xp_rhd"):
+                        fitted.append(json.loads(row))
+        row, = fitted
+        # 2026-12-03: tableSchema only consumes the fourth cell as options.
+        assert row[3]["pos"] == {"x": x, "y": .5, "z": 1}
+
+
 def recipe():
     return {"variants": {"base": {"build": core.BUILD_CONVERTED, "sourceHandOverride": core.HAND_LHD}},
             "parts": {"accessory": {"mode": core.MODE_MIRROR, "textureCorrection": True},

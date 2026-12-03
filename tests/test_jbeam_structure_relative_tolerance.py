@@ -162,6 +162,16 @@ def test_ui_displays_defaults_and_percent_changes_request_preparation():
     assert "6%" in app.status_var.set.call_args.args[0]
 
 
+def test_changing_tolerance_refreshes_the_selected_pipe_preview_once():
+    app = SimpleNamespace(conversion={'exhaustReroute': {'enabled': True, 'mesh': 'pipe'}},
+                          structure_tolerance_var=Mock(get=lambda: '2'),
+                          _schedule_mesh_scene=Mock(), status_var=Mock())
+    VehicleWorkflowMixin._structure_tolerance_changed(app)
+    VehicleWorkflowMixin._structure_tolerance_changed(app)
+    assert app.conversion['structureSymmetryTolerancePercent'] == 2
+    app._schedule_mesh_scene.assert_called_once()
+
+
 def test_reports_explain_percentage_and_absolute_allowance(tmp_path):
     nodes, rows, after, cloud = scaled_bindings()
     plan = SimpleNamespace(positions=after, edits={}, decisions=[{

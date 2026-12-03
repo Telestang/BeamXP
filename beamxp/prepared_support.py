@@ -15,7 +15,7 @@ from beamxp.source_structure_cache import (
 # 2026-11-09: Exhaust plans must reference the corrected material/effect DAE.
 # 2026-11-15: Pipe support includes the light/latch dependency checks.
 # 2026-11-15: Pipe support includes reference-corner role preservation.
-VERSION = 11  # 2026-11-29: Refresh pipe plans that carry physical slider positions.
+VERSION = 12  # 2026-12-03: Pipe artifacts now use the fitted source and generated row poses.
 
 
 def prepare_support(core, context, conversion, config, *, inputs, selected=None, check=lambda: None):

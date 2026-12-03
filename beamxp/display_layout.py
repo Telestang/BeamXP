@@ -221,7 +221,7 @@ def _candidates(core, context, selected):
     repeated = set()
     for instance in core.selected_part_instances(selected):
         part = instance['part_id']
-        options = core.part_instance_options(instance)
+        options = core.part_instance_options(instance, 'flexbodies')
         variables = core.part_instance_variable_scope(selected, instance)
         for section, mesh_name in (('props', core.prop_row_mesh), ('flexbodies', core.flexbody_row_mesh)):
             array = core.part_named_array_for_context(context, part, section)
@@ -266,7 +266,7 @@ def overlay_candidates(core, context, selected):
     # 2026-12-02: Source geometry belongs to this context. The slot paths,
     # inherited options and resolved variable scopes distinguish active fitments.
     instances = core.selected_part_instances(selected)
-    fitment = ([(i['part_id'], i['instance_id'], core.part_instance_options(i)) for i in instances],
+    fitment = ([(i['part_id'], i['instance_id'], core.part_instance_options(i, 'flexbodies')) for i in instances],
                selected.get('part_instance_variables'), selected.get('part_variables'))
     key = hashlib.sha256(json.dumps(fitment, sort_keys=True).encode()).digest()
     with _CACHE_LOCK:

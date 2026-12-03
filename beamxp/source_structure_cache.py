@@ -23,20 +23,22 @@ def source_visual_rows_for_config(core, context, config):
             errors.append(part)
             continue
         inherited = core.part_instance_options(instance)
+        flexbody_options = instance.get("flexbody_options", "")
         variables = core.part_instance_variable_scope(selected, instance)
         visuals, nodes, unreadable = inputs.get(
-            core, ("visual_rows", part), (found[0], *inherited), variables,
-            lambda part=part, source=found[0], inherited=inherited, variables=variables:
-                _visual_part(core, part, source, inherited, variables))
+            core, ("visual_rows", part), (found[0], *inherited, flexbody_options), variables,
+            lambda part=part, source=found[0], inherited=inherited, variables=variables, pose=flexbody_options:
+                _visual_part(core, part, source, inherited, variables, pose))
         rows.extend(visuals)
         errors.extend([part] * (unreadable + sum(name not in positions for name in nodes)))
     return positions, (rows, errors)
 
 
-def _visual_part(core, part, source, inherited, variables):
+def _visual_part(core, part, source, inherited, variables, flexbody_options):
     from beamxp.jbeam_structures import _read_part_rows
 
-    _, rows, errors = _read_part_rows(core, part, source, inherited, variables, visual_only=True)
+    _, rows, errors = _read_part_rows(core, part, source, inherited, variables, visual_only=True,
+                                      flexbody_options=flexbody_options)
     return ([row for row in rows if row.section != "nodes"],
             tuple(row.effective.get("id") for row in rows if row.section == "nodes"), errors)
 
@@ -53,8 +55,8 @@ def source_graph_key(core, context, selected, positions):
     # plans. Transform choices are applied after this immutable source graph.
     parts = {str(instance.get("part_id") or "") for instance in core.selected_part_instances(selected)}
     bodies = tuple((part, core.part_body_for_context(context, part)) for part in sorted(parts))
-    # 2026-11-29: Retain unresolved node declarations for graph error reports.
-    return 6, bodies, pickle.dumps((selected, positions), protocol=5)
+    # 2026-12-03: Visual rows now carry pose defaults from earlier fitted parts.
+    return 7, bodies, pickle.dumps((selected, positions), protocol=5)
 
 
 def remember_source_graph(context, record):

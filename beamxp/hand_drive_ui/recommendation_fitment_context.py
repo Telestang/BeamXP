@@ -270,7 +270,8 @@ def _geometry_provider(core, items, ids, *, appearance=False):
     return result
 
 
-def _part_geometry(core, context, arrays, options, variables, nodes, groups, origin_shifts, stamps, cache):
+def _part_geometry(core, context, arrays, options, variables, nodes, groups, origin_shifts, stamps, cache,
+                   flexbody_options):
     specs_cache = cache.setdefault("mesh_rows", {})
     specs, refs, bound_groups, objects = [], set(), set(), []
     for kind, array in arrays:
@@ -300,7 +301,7 @@ def _part_geometry(core, context, arrays, options, variables, nodes, groups, ori
     # inherited operations, actually referenced node frames and bound groups.
     # Other fitted parts/config names cannot change this cached contribution.
     # Include material rows, source stamps and origin shifts without rounding.
-    key = (tuple(arrays), options, _scope_key((*options, *(array for _kind, array in arrays)), variables, cache),
+    key = (tuple(arrays), options, flexbody_options, _scope_key((*flexbody_options, *(array for _kind, array in arrays)), variables, cache),
            tuple((node, nodes.get(node)) for node in sorted(refs)), tuple(sorted(groups & bound_groups)), tuple(objects))
     contributions = cache.setdefault("geometry", {})
     if key in contributions:
@@ -312,13 +313,14 @@ def _part_geometry(core, context, arrays, options, variables, nodes, groups, ori
         if obj is None or not obj.dae_path:
             unresolved[mesh] = "enabled source row has no indexed geometry"
             continue
-        if _unresolved_placement(core, row, options, variables):
+        placement_options = flexbody_options if kind == "flex" else options
+        if _unresolved_placement(core, row, placement_options, variables):
             unresolved[mesh] = "source placement contains an unresolved expression"
             continue
         if kind == "flex":
             if not core.flexbody_row_is_bound(row, groups):
                 continue
-            world = core.flexbody_row_source_matrix(row, options, variables, source_object=obj)
+            world = core.flexbody_row_source_matrix(row, flexbody_options, variables, source_object=obj)
         else:
             if not core.prop_row_nodes_present(row, nodes):
                 continue
@@ -453,7 +455,8 @@ def _build_fitment(core, context, witness, stamps):
             array = _part_array(core, private, part, section, sections)
             if array:
                 arrays.append((kind, _resolved_array(core, array, variables, sections)))
-        records, missing = _part_geometry(core, context, arrays, options, variables, nodes, groups, origin_shifts, stamps, sections)
+        records, missing = _part_geometry(core, context, arrays, options, variables, nodes, groups, origin_shifts,
+                                          stamps, sections, core.part_instance_options(part_instance, "flexbodies"))
         unresolved.update(missing)
         for record, signature, geometry in records:
             instances.append({**record, "part": part, "slot_path": str(part_instance.get("slot_path") or "/")})

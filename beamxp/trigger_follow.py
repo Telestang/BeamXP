@@ -82,7 +82,7 @@ def triangles_for(geometry, mesh, *, prop=False):
 
 
 def _indexed_bindings(core, context, body, positions, wanted, inherited, variables, *, declared=None,
-                      swap_sources=None):
+                      swap_sources=None, flexbody_options=None):
     for kind, section, reader in [('prop', 'props', core.prop_row_mesh), ('flex', 'flexbodies', core.flexbody_row_mesh)]:
         array = core.transform_helpers.extract_named_array(body, section)
         # 2026-11-18: A named optional control and its disabled trigger still
@@ -108,14 +108,16 @@ def _indexed_bindings(core, context, body, positions, wanted, inherited, variabl
                 matrix = core.prop_row_world_matrix(row, positions, context.mesh_pivots.get(mesh), inherited, rotation, variables)
             else:
                 source = swap_sources[mesh] if swap_sources is not None else mesh
-                matrix = core.flexbody_row_source_matrix(row, inherited, variables, source_object=context.objects[source])
+                options = inherited if flexbody_options is None else flexbody_options
+                matrix = core.flexbody_row_source_matrix(row, options, variables, source_object=context.objects[source])
             if matrix is not None:
                 yield index, (mesh, kind, np.asarray(matrix), row)
 
 
-def bindings(core, context, body, positions, wanted=(), inherited=(), variables=None, *, declared=None):
+def bindings(core, context, body, positions, wanted=(), inherited=(), variables=None, *, declared=None,
+             flexbody_options=None):
     return [binding for _, binding in _indexed_bindings(core, context, body, positions, wanted, inherited, variables,
-                                                        declared=declared)]
+                                                        declared=declared, flexbody_options=flexbody_options)]
 
 
 def _placed_surfaces(core, context, candidates, centre, wanted, shifts, *, frame_rows=(), frame_reach=0.):
@@ -295,7 +297,8 @@ class FittedSwaps:
             if sources.keys().isdisjoint(names) and not any(name.startswith('$') for name in names):
                 continue
             rows = _indexed_bindings(core, context, found[0], positions, sources, core.part_instance_options(instance),
-                                     core.part_instance_variable_scope(selected, instance), swap_sources=sources)
+                                     core.part_instance_variable_scope(selected, instance), swap_sources=sources,
+                                     flexbody_options=core.part_instance_options(instance, 'flexbodies'))
             for index, (receiver, kind, matrix, row) in rows:
                 if kind == 'flex' and not core.flexbody_row_is_bound(row, groups):
                     continue
@@ -372,7 +375,8 @@ def resolve(core, context, conversion, body, trigger_id, positions, target_hand,
                 if found:
                     result.extend(bindings(core, context, found[0], positions, names,
                                            core.part_instance_options(instance),
-                                           core.part_instance_variable_scope(selected, instance), declared=declared))
+                                           core.part_instance_variable_scope(selected, instance), declared=declared,
+                                           flexbody_options=core.part_instance_options(instance, 'flexbodies')))
             return result
 
         declared = set() if wanted and not raw else None

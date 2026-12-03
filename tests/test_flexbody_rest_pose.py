@@ -54,6 +54,46 @@ def test_explicit_identity_in_slot_or_section_initializes_only_its_mounting():
     assert not np.allclose(local, explicit)
 
 
+def test_fitted_section_pose_follows_slot_merge_order_across_parts():
+    header = ["mesh", "[group]:", "nonFlexMaterials"]
+    slot_header = ["name", "allowTypes", "denyTypes", "default", "description"]
+    def slot(name, part, **options):
+        return [name, [part], [], part, name, options]
+
+    vehicle = {
+        "car": {"slotType": "main", "slots2": [slot_header, slot("early", "accessory"),
+                slot("frame", "frame", variables={"$height": 3}),
+                slot("limited", "accessory", rot=False),
+                slot("late", "accessory", variables={"$height": 9}), slot("clear", "clear"),
+                slot("last", "accessory")]},
+        "frame": {"slotType": "frame", "slots2": [slot_header, slot("child", "accessory")],
+                  "flexbodies": [header, {"pos": {"x": 0, "y": 0, "z": "$height"}, "rot": {}}]},
+        "accessory": {"slotType": "accessory", "flexbodies": [header,
+                      ["test", ["body"]], ["test", ["body"], [], {"pos": {"x": 100}}]]},
+        "clear": {"slotType": "clear", "flexbodies": [header, {"pos": ""}]},
+    }
+    sources = {"car.jbeam": json.dumps(vehicle)}
+    def parts(choices):
+        tree = core.resolve_selected_parts({"parts": choices}, sources, vehicle_id="car")
+        return {instance["slot_id"]: instance for instance in core.selected_part_instances(tree)}
+
+    ids = parts({})
+    def fields(instance, section="flexbodies"):
+        parsed = {}
+        for text in core.part_instance_options(instance, section):
+            parsed.update(json.loads(text))
+        return {key: value for key, value in parsed.items() if key in ("pos", "rot")}
+
+    assert fields(ids["early"]) == {}
+    pos = {"x": 0, "y": 0, "z": 3}
+    assert fields(ids["child"]) == {"pos": pos, "rot": {}}
+    assert fields(ids["limited"]) == {"pos": pos, "rot": False}
+    assert fields(ids["late"]) == {"pos": pos}
+    assert fields(ids["late"], "props") == {}
+    assert fields(ids["last"]) == {}
+    assert fields(parts({"frame": ""})["late"]) == {}
+
+
 @pytest.mark.parametrize('key', ['pos', 'rot', 'scale'])
 def test_false_initializes_identity_and_null_preserves_inherited_pose(key):
     _, obj = probe()

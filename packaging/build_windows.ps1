@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.4.0.1",
+    [string]$Version = "0.4.0.2",
     # Signs the MSIX with this certificate (Cert:\CurrentUser\My thumbprint).
     # Left empty the package is packed unsigned, which installs in developer
     # mode with: Add-AppxPackage -Path <msix> -AllowUnsigned
@@ -111,8 +111,8 @@ if ($VersionParts.Count -ge 1 -and $VersionParts.Count -le 4 -and
         ($VersionParts | Where-Object { $_ -notmatch '^\d+$' }).Count -eq 0) {
     if ($StoreVersion) {
         $MsixVersion = $StoreVersion
-    } elseif ($Version -eq "0.4.0.1") {
-        $MsixVersion = "1.4.1.0"
+    } elseif ($Version -match '^0\.4\.0\.([1-9]\d*)$') {
+        $MsixVersion = "1.4.$($Matches[1]).0"
     } elseif ($VersionParts.Count -lt 4 -or $VersionParts[3] -eq "0") {
         $MsixVersion = ($VersionParts + @("0", "0", "0"))[0..3] -join '.'
     }

@@ -7,6 +7,7 @@ Original source lines 4885-5809. Import the public orchestration module
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import re
@@ -633,6 +634,7 @@ def slot_plan_placed_parts(
     context: VehicleContext,
     config_name: str,
     plan: dict[str, object] | None,
+    *, resolved=None,
 ) -> dict[str, tuple[str, ...]]:
     """Parts an Equivalent Parts plan puts into a trim, and the slots they fill.
 
@@ -654,14 +656,8 @@ def slot_plan_placed_parts(
     )
     if not roots:
         return {}
-    pc = load_context_pc(context, context.variants[config_name].pc_path)
-    apply_hand_authored_group(pc, plan)
-    resolved = resolve_selected_parts(
-        pc,
-        context.jbeam_texts,
-        vehicle_id=context.source_vehicle_id,
-        part_body_index=context.part_body_index,
-    )
+    if resolved is None:
+        resolved = _slot_plan_selection(context, config_name, plan)
     placed: dict[str, set[str]] = {}
     for instance in selected_part_instances(resolved):
         part_id = str(instance.get("part_id") or "")
@@ -685,15 +681,19 @@ def slot_plan_node_positions(
     """
     if not plan:
         return {}
+    resolved = _slot_plan_selection(context, config_name, plan)
+    return selected_node_positions_for_parts(resolved, context.jbeam_texts, context.part_body_index)
+
+
+def _slot_plan_selection(context, config_name, plan):
     pc = load_context_pc(context, context.variants[config_name].pc_path)
     apply_hand_authored_group(pc, plan)
-    resolved = resolve_selected_parts(
+    return resolve_selected_parts(
         pc,
         context.jbeam_texts,
         vehicle_id=context.source_vehicle_id,
         part_body_index=context.part_body_index,
     )
-    return selected_node_positions_for_parts(resolved, context.jbeam_texts, context.part_body_index)
 
 
 def placed_swap_mesh_modes(object_modes: dict[str, str]) -> dict[str, str]:
@@ -1441,6 +1441,7 @@ def _relocation_clone_body(
     baked_shared_specs: list[BakedMeshSpec],
     rewrite_context: dict[str, object],
     structural_sources: dict[str, str] | None = None,
+    *, flexbody_options: str | None = None,
 ) -> str | None:
     source_part_id = str(relocation.get("partId") or "")
     target_slot = str(relocation.get("slotId") or "")
@@ -1529,6 +1530,7 @@ def _relocation_clone_body(
         },
         light_pattern_slot_types=light_pattern_bulb_slot_types(context),
         mirror_rows_crossing=True,
+        flexbody_options=flexbody_options,
     )
     body = relocate_part_for_slot(
         body,
@@ -2136,9 +2138,15 @@ def _generated_clone_plan(
                 )
                 bridge_required_parts.add(source_part_id)
                 changed = True
-    if required_structure_parts or follow_required_parts or display_parts:
-        from hashlib import sha256
-
+    # 2026-12-03: The same inherited pose can reuse its clone across trims.
+    # Final sharing normalizes child defaults before comparing parent bodies.
+    poses = {instance["part_id"]: instance["flexbody_options"] for instance in selected_instances
+             if instance.get("flexbody_options")}
+    for part in poses.keys() & generated_parts.keys():
+        if not part_mesh_names_for_context(context, part).isdisjoint(object_modes):
+            generated_parts[part] += "_pose_" + hashlib.sha256(poses[part].encode()).hexdigest()[:12]
+    fitted_optional = optional_parts & generated_parts.keys() if poses else set()
+    if required_structure_parts or follow_required_parts or display_parts or fitted_optional:
         # 2026-10-21: Physical plans resolve against a trim's variables and
         # attachments. Scope those clones and their parent defaults to that
         # trim; otherwise the shared visual clone cache reuses the first
@@ -2148,13 +2156,13 @@ def _generated_clone_plan(
         # rows; the early cache must not publish the first trim's pose to all.
         # 2026-12-02: A shared screen part can have a different display host
         # in another trim. The final sharing pass specializes its fitted rows.
-        scoped = set(required_structure_parts) | follow_required_parts | display_parts
+        scoped = set(required_structure_parts) | follow_required_parts | display_parts | fitted_optional
         changed = True
         while changed:
             parents = {part for part in generated_parts if part_children.get(part, set()) & scoped}
             changed = not parents <= scoped
             scoped.update(parents)
-        suffix = sha256(config_name.encode("utf-8")).hexdigest()[:12]
+        suffix = hashlib.sha256(config_name.encode("utf-8")).hexdigest()[:12]
         for part in scoped & generated_parts.keys():
             generated_parts[part] += f"_physics_{suffix}"
     return generated_parts
@@ -2243,6 +2251,9 @@ def write_generated_jbeam_and_configs(
         pc = load_context_pc(context, variant.pc_path)
         slot_plan = slot_pair_plans.get(config_name)
         selected = selected_parts_for_config(context, config_name)
+        instances_by_part = {}
+        for instance in selected_part_instances(selected):
+            instances_by_part.setdefault(instance["part_id"], instance)
         layout = overlay_offsets(core, context, selected, object_modes) if len(mirrored) >= 2 else {}
         from beamxp.h_pattern import axes_for_selection
         h_pattern_axes = axes_for_selection(core, context, selected)
@@ -2250,7 +2261,6 @@ def write_generated_jbeam_and_configs(
         prop_node_positions = dict(context.node_positions)
         prop_node_positions.update(selected_node_positions)
         selected_by_slot = selected.get("selected_by_slot", {})
-        part_slot_options = selected.get("part_slot_options", {})
         slot_updates: dict[str, str] = {}
         main_update: str | None = None
         suffix = suffix_for_hand(target_hand)
@@ -2335,7 +2345,13 @@ def write_generated_jbeam_and_configs(
         # plan fits is authored for its side, so it skips the generated pass --
         # but its Swap Mesh is how that side's geometry is made, so a placed
         # part carrying one is cloned under its Swap Mesh alone.
-        placed_slots = slot_plan_placed_parts(context, config_name, slot_plan)
+        placed_selection = (_slot_plan_selection(context, config_name, slot_plan)
+                            if slot_plan and slot_plan.get("selections") else None)
+        placed_slots = slot_plan_placed_parts(context, config_name, slot_plan, resolved=placed_selection)
+        placed_instances = {}
+        for instance in (selected_part_instances(placed_selection) if placed_slots else ()):
+            if instance["slot_id"] in placed_slots.get(instance["part_id"], ()):
+                placed_instances.setdefault(instance["part_id"], instance)
         placed_modes = placed_swap_mesh_modes(object_modes)
         placed_clones: dict[str, str] = {}
         for part_id in sorted(placed_slots):
@@ -2347,11 +2363,14 @@ def write_generated_jbeam_and_configs(
             # some other transform also touches would be a different body.
             if any(object_modes.get(mesh, MODE_MIRROR_STRUCTURAL) != MODE_MIRROR_STRUCTURAL for mesh in part_meshes):
                 placed_id = f"{placed_id}__swap"
+            if pose := placed_instances.get(part_id, {}).get("flexbody_options"):
+                placed_id += "_pose_" + hashlib.sha256(pose.encode()).hexdigest()[:12]
             placed_clones[part_id] = placed_id
 
         trim_mirror_rows = mirror_rows_for_parts(context, selected_part_ids)
         plan_node_positions = (
-            {**prop_node_positions, **slot_plan_node_positions(context, config_name, slot_plan)}
+            {**prop_node_positions, **selected_node_positions_for_parts(
+                placed_selection, context.jbeam_texts, context.part_body_index)}
             if placed_clones else prop_node_positions
         )
 
@@ -2434,21 +2453,18 @@ def write_generated_jbeam_and_configs(
             cloned_part_ids.add(new_part_id)
             clone_identities[new_part_id] = (str(source_part_id), target_hand)
 
-            inherited_options = ()
-            if isinstance(part_slot_options, dict):
-                raw_options = part_slot_options.get(str(source_part_id), ())
-                if isinstance(raw_options, (list, tuple)):
-                    inherited_options = tuple(str(item) for item in raw_options if item)
             # 2026-11-19: Empty optional slots supply nodeMove/nodeRotate and
             # reference frames only when equipped. Resolve that installation
             # before computing any placement for this new shared clone.
             optional_fit = not placed and str(source_part_id) in optional_parts and bool(mesh_hits)
-            part_selection = selected
+            part_selection = placed_selection if placed else selected
+            part_instance = (placed_instances if placed else instances_by_part).get(source_part_id, {})
+            inherited_options = part_instance_options(part_instance)
             part_h_pattern_axes = h_pattern_axes
             part_layout = layout if active_part and not placed else {}
             if optional_fit:
-                inherited_options, fitted_nodes, part_selection = equipped_part(
-                    core, context, config_name, str(source_part_id), check, include_selection=True)
+                inherited_options, fitted_nodes, part_selection, part_instance = equipped_part(
+                    core, context, config_name, str(source_part_id), check, include_instance=True)
                 part_node_positions = {**context.node_positions, **fitted_nodes}
                 part_h_pattern_axes = axes_for_selection(core, context, part_selection)
                 if optional_display_meshes and not optional_display_meshes.isdisjoint(mesh_hits):
@@ -2599,9 +2615,7 @@ def write_generated_jbeam_and_configs(
             )
             part_variables = {}
             if part_trigger_follows or shared_bake.display_offsets:
-                part_variables = next((part_instance_variable_scope(part_selection, instance)
-                    for instance in selected_part_instances(part_selection)
-                    if str(instance.get('part_id')) == str(source_part_id)), {})
+                part_variables = part_instance_variable_scope(part_selection, part_instance)
 
             # 2026-10-20: Physical edits address authored table rows. Apply
             # before cloning can insert synthetic trigger-frame rows; visual
@@ -2649,6 +2663,7 @@ def write_generated_jbeam_and_configs(
                     set(part_exhaust.structure.positions if part_exhaust else ()),
                     trigger_variables=part_variables,
                     h_pattern_axes=part_h_pattern_axes,
+                    flexbody_options=part_instance.get("flexbody_options"),
                 )
             from beamxp.mirror_controls import follow_reflected_glass, reflected_part_side, set_part_side
             reflected_meshes = {mesh for mesh in mesh_hits if part_modes.get(mesh) == MODE_MIRROR}
@@ -2705,15 +2720,14 @@ def write_generated_jbeam_and_configs(
             source_part_id = str(relocation.get("partId") or "")
             target_slot = str(relocation.get("slotId") or "")
             new_part_id = relocated_part_name(source_part_id, target_hand, target_slot)
+            source_instance = instances_by_part.get(source_part_id, {})
+            pose = source_instance.get("flexbody_options")
+            if pose:
+                new_part_id += "_pose_" + hashlib.sha256(pose.encode()).hexdigest()[:12]
             relocated_origins[new_part_id] = source_part_id
             slot_updates[target_slot] = new_part_id
             if new_part_id in cloned_part_ids or relocation_context is None:
                 continue
-            inherited_options = ()
-            if isinstance(part_slot_options, dict):
-                raw_options = part_slot_options.get(source_part_id, ())
-                if isinstance(raw_options, (list, tuple)):
-                    inherited_options = tuple(str(item) for item in raw_options if item)
             body = _relocation_clone_body(
                 context,
                 config_name,
@@ -2723,10 +2737,11 @@ def write_generated_jbeam_and_configs(
                 object_modes,
                 node_mirror_map,
                 prop_node_positions,
-                inherited_options,
+                part_instance_options(source_instance),
                 baked_shared_specs,
                 relocation_context,
                 structural_sources,
+                flexbody_options=pose,
             )
             if body is not None:
                 cloned_part_ids.add(new_part_id)
@@ -3097,9 +3112,9 @@ def output_vehicle_preview_payload(
             skipped.setdefault(instance_id or part_id, "part body not found")
             continue
         part_body, _filename = found
-        opts = part_instance_options(part_instance)
         variables = part_instance_variable_scope(selected, part_instance)
         for kind, array_key in (("flex", "flexbodies"), ("prop", "props")):
+            opts = part_instance_options(part_instance, array_key)
             array_text = transform_helpers.extract_named_array(part_body, array_key)
             if not array_text:
                 continue
@@ -3632,9 +3647,9 @@ def full_vehicle_preview_payload(
                     continue
             elif any(slot_path.startswith(root_path) for root_path in skip_child_roots):
                 continue
-            opts = part_instance_options(part_instance)
             variables = part_instance_variable_scope(selected_tree, part_instance)
             for kind, array_key in (("flex", "flexbodies"), ("prop", "props")):
+                opts = part_instance_options(part_instance, array_key)
                 array_text = preview_part_array(part_id, array_key)
                 if not array_text:
                     continue

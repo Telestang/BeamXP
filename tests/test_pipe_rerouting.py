@@ -2,6 +2,7 @@
 
 import copy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -21,6 +22,7 @@ from beamxp.exhaust.pipe_physics import (
     plan_outward,
 )
 from beamxp.exhaust.pipes import PipePlans, merge
+from beamxp.exhaust.placement import fitted_placement, transform_mesh
 from beamxp.exhaust.service import ExhaustPlan, apply_preview
 from beamxp.exhaust.settings import entries, normalized, selected_meshes
 from beamxp.jbeam_structures import StructurePlan, _read_graph
@@ -87,6 +89,77 @@ def physical_fixture():
     baseline = StructurePlan()
     baseline.positions = {n: (-p[0], *p[1:]) for n, p in positions.items() if n != 'fixed'}
     return context, nodes, rows, baseline
+
+
+def test_fitted_pipe_uses_its_bound_nodes_and_retains_the_row_pose_in_export(tmp_path, monkeypatch):
+    from beamxp.exhaust.mesh_io import load, write_dae
+
+    context, nodes, rows, _ = physical_fixture()
+    selected = context.selected_parts_cache['config']
+    mesh = 'pipe_mesh'
+    ident = np.eye(4)
+    context.objects[mesh] = SimpleNamespace(flexbody_bind_frames=(ident, ident))
+    instance = next(i for i in selected['part_instances'] if i['part_id'] == 'pipe')
+    instance['inherited_options'] = ('{"pos":{"x":0.05,"y":0,"z":0}}',)
+    binding = next(row for row in rows if row.effective.get('mesh') == mesh)
+    original, path = source_pipe()
+    setting = {'structureSymmetryTolerancePercent': 5}
+    narrow = fitted_placement(core, context, selected, binding, nodes, setting)
+    assert narrow.support_span == pytest.approx(.6)
+    with pytest.raises(ValueError, match=r'50 mm.*5%.*30 mm'):
+        narrow.fit(original)
+
+    wider = fitted_placement(core, context, selected, binding, nodes, {'structureSymmetryTolerancePercent': 10})
+    fitted, distance = wider.fit(original)
+    assert distance == pytest.approx(.05)
+    np.testing.assert_allclose(fitted.corners[:, :, :3], original.corners[:, :, :3] + [.05, 0., 0.])
+    path += [.05, 0., 0.]
+    routed, report = construct_outward(fitted, path[0], path[-1])
+    name = 'pipe_generated'
+    report.update(node=name, source_node=mesh, generated_matrix=wider.generated.tolist())
+    write_dae(tmp_path/'splice.dae', transform_mesh(routed, np.linalg.inv(wider.generated)), name)
+    plan = ExhaustPlan(mesh, 'pipe', tmp_path, report, StructurePlan(), {'errors': []}, wider)
+    monkeypatch.setattr('beamxp.exhaust.service.prepare', Mock(return_value=plan))
+    payload = {'target_hand': 'RHD', 'config_name': 'config', 'dae_files': [{}],
+               'instances': [{'mesh': mesh, 'node': mesh, 'dae': 0, 'kind': 'flex', 'part': 'pipe',
+                              'slot_path': '/pipe/', 'stock_matrix': wider.source.ravel().tolist()}]}
+    for override in ({'slot_path': '/alternate/'}, {'stock_matrix': np.eye(4).ravel().tolist()}):
+        alternate = copy.deepcopy(payload)
+        alternate['instances'][0].update(override)
+        apply_preview(core, context, {'exhaustReroute': {'enabled': True, 'mesh': mesh}}, alternate)
+        assert 'unavailable' in alternate['exhaust_status']
+        assert len(alternate['instances']) == 1
+    apply_preview(core, context, {'exhaustReroute': {'enabled': True, 'mesh': mesh}}, payload)
+    replacement, = [i for i in payload['instances'] if i.get('view') == 'converted']
+    np.testing.assert_array_equal(np.asarray(replacement['matrix']).reshape(4, 4), wider.generated)
+    assert Path(payload['dae_files'][replacement['dae']]['path']).read_bytes() == plan.export(tmp_path/'export').read_bytes()
+    installed = transform_mesh(load(tmp_path/'export'/f'{name}.dae', name), wider.generated)
+    np.testing.assert_allclose(installed.corners[:, :, :3], routed.corners[:, :, :3], atol=1e-7)
+    np.testing.assert_allclose(installed.corners[routed.regions == 0, :, :3], fitted.corners[report['fixed_source_faces'], :, :3], atol=1e-7)
+    np.testing.assert_allclose(installed.corners[routed.regions == 1, :, :3], fitted.mirrored().corners[report['mirrored_source_faces'], :, :3], atol=1e-7)
+
+
+def test_explicit_zero_uses_initialized_shape_frame_and_exact_support_tolerance():
+    context, nodes, rows, _ = physical_fixture()
+    selected = context.selected_parts_cache['config']
+    mesh = 'pipe_mesh'
+    bare, initialized = np.eye(4), np.eye(4)
+    initialized[:3, 3] = [0., 0., 2.4e-6]
+    context.objects[mesh] = SimpleNamespace(flexbody_bind_frames=(bare, initialized))
+    instance = next(i for i in selected['part_instances'] if i['part_id'] == 'pipe')
+    instance['flexbody_options'] = '{"pos":{"x":0,"y":0,"z":0}}'
+    binding = next(row for row in rows if row.effective.get('mesh') == mesh)
+    source, _ = source_pipe()
+    exact = fitted_placement(core, context, selected, binding, nodes, {'structureSymmetryTolerancePercent': 0})
+    with pytest.raises(ValueError, match=r'0\.0024 mm.*0%.*0\.001 mm'):
+        exact.fit(source)
+    loose = fitted_placement(core, context, selected, binding, nodes, {'structureSymmetryTolerancePercent': 1})
+    _, distance = loose.fit(source)
+    assert distance == pytest.approx(2.4e-6)
+    np.testing.assert_array_equal(loose.generated, np.eye(4))
+    instance['flexbody_options'] = '{"scale":{"x":0,"y":1,"z":1}}'
+    with pytest.raises(ValueError, match='degenerate placement'):
+        fitted_placement(core, context, selected, binding, nodes, {'structureSymmetryTolerancePercent': 100})
 
 
 def test_attachment_roles_require_accepted_motion_and_connected_mesh():

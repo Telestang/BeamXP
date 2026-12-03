@@ -201,7 +201,7 @@ class StructurePlan:
         return body
 
 
-def _read_part_rows(core, part, source, inherited, variables, *, visual_only=False):
+def _read_part_rows(core, part, source, inherited, variables, *, visual_only=False, flexbody_options=""):
     """2026-11-11: Resolve source rows independently of fitted node positions."""
     try:
         document = sjson.decode(source)[part]
@@ -233,7 +233,8 @@ def _read_part_rows(core, part, source, inherited, variables, *, visual_only=Fal
                 refs = tuple(ref for links in _node_links(effective).values() for ref in links)
                 rows.append(StructureRow(part, section, name, [], [], effective, refs, raw))
             continue
-        for index, header, values, raw in _table_rows(table, inherited):
+        section_options = (*inherited, flexbody_options) if section == "flexbodies" and flexbody_options else inherited
+        for index, header, values, raw in _table_rows(table, section_options):
             effective = sjson.decode(core.resolve_jbeam_row_strings(json.dumps(raw), variables))
             if effective.get("disable") is True or (
                 isinstance(effective.get("variables"), dict)
@@ -267,13 +268,16 @@ def _read_graph(core, context, selected, positions, *, inactive_source_rows=None
             unreadable.append(part)
             continue
         inherited = core.part_instance_options(instance)
+        flexbody_options = instance.get("flexbody_options", "")
         variables = core.part_instance_variable_scope(selected, instance)
         if inputs is None:
-            document, part_rows, errors = _read_part_rows(core, part, found[0], inherited, variables)
+            document, part_rows, errors = _read_part_rows(core, part, found[0], inherited, variables,
+                                                         flexbody_options=flexbody_options)
         else:
-            document, part_rows, errors = inputs.get(core, ("structure_rows", part), (found[0], *inherited), variables,
-                lambda part=part, found=found, inherited=inherited, variables=variables:
-                    _read_part_rows(core, part, found[0], inherited, variables))
+            document, part_rows, errors = inputs.get(
+                core, ("structure_rows", part), (found[0], *inherited, flexbody_options), variables,
+                lambda part=part, found=found, inherited=inherited, variables=variables, pose=flexbody_options:
+                    _read_part_rows(core, part, found[0], inherited, variables, flexbody_options=pose))
         unreadable.extend([part] * errors)
         if document is None:
             continue

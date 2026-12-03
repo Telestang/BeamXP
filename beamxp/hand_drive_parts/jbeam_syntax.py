@@ -2028,7 +2028,7 @@ def flexbody_row_source_matrix(
     return matrix
 
 
-def _flexbody_slot_pose(row, inherited_options):
+def _flexbody_slot_pose(row, inherited_options, *, header_size=0):
     # 2026-11-30: slotSystem.unifyParts inserts the fitted slot options as
     # section defaults. Closer slots override their ancestors, then the row
     # overrides the slot, including empty-string resets.
@@ -2036,11 +2036,15 @@ def _flexbody_slot_pose(row, inherited_options):
     if not defaults:
         return row
     values = sjson.decode(row)
-    inline = values[-1] if values and isinstance(values[-1], dict) else {}
+    has_options = len(values) > header_size and isinstance(values[-1], dict)
+    inline = values[-1] if has_options else {}
     defaults = {**defaults, **inline}
-    if values and isinstance(values[-1], dict):
+    if has_options:
         values[-1] = defaults
     else:
+        # 2026-12-03: tableSchema reads emitted options only after every
+        # header column, including nonFlexMaterials on shortened flexbodies.
+        values.extend([None] * max(0, header_size - len(values)))
         values.append(defaults)
     return encode_beamng_json(values)
 

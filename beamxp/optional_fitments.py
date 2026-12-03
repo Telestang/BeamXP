@@ -332,7 +332,7 @@ def _enabled_targets(core, context, selected, requested, owners, *, require_plac
             for row in core.iter_resolved_rows(array, variables):
                 mesh = core.flexbody_row_mesh(row) if section == "flexbodies" else core.prop_row_mesh(row)
                 if mesh in wanted and mesh not in unknown:
-                    if require_placement and unresolved_placement(core, row, core.part_instance_options(instance), variables):
+                    if require_placement and unresolved_placement(core, row, core.part_instance_options(instance, section), variables):
                         continue
                     candidate_rows.append((mesh, section, row))
     if not candidate_rows:
@@ -761,7 +761,7 @@ def optional_fitments(core, context, meshes, config_names=(), *, max_attempts=10
         source, source_selected = _source_selection(core, context, config)
         instances = core.selected_part_instances(source_selected)
         instance_facts = [(str(i.get("part_id") or ""), str(i.get("slot_path") or "/"),
-                           core.part_instance_options(i), core.part_instance_variable_scope(source_selected, i))
+                           core.part_instance_options(i, "flexbodies"), core.part_instance_variable_scope(source_selected, i))
                           for i in instances]
         paths_by_part = defaultdict(list)
         for instance in instances:

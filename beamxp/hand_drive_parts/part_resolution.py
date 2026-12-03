@@ -9,7 +9,7 @@ from __future__ import annotations
 import copy
 import re
 from collections.abc import Iterable
-from functools import cache
+from functools import cache, lru_cache
 from beamxp import transform_helpers
 from beamxp.core import mesh_resolution
 from beamxp.core import sjson
@@ -308,6 +308,78 @@ def vehicle_namespace_main_part(
     return min(candidates) if candidates else None
 
 
+_FLEXBODY_POSE_FIELDS = frozenset(("pos", "rot", "scale"))
+
+
+@lru_cache(maxsize=4096)
+def _pose_fields(text):
+    if not any(key in text for key in _FLEXBODY_POSE_FIELDS):
+        return {}
+    return {key: value for key, value in sjson.decode(text).items() if key in _FLEXBODY_POSE_FIELDS}
+
+
+@lru_cache(maxsize=2048)
+def _flexbody_section_pose(part_body):
+    # 2026-12-03: Inline options belong to one row. Only standalone option
+    # objects change tableSchema.processJbeamTableRow's running localOptions.
+    array = transform_helpers.extract_named_array(part_body, "flexbodies")
+    if not array or not any(key in array for key in _FLEXBODY_POSE_FIELDS):
+        return bool(array), ""
+    result = {}
+    for start, end in _active_top_level_spans(array, modifiers=True):
+        if array[start] == "{":
+            result.update(_pose_fields(array[start:end]))
+    return True, sjson.encode_beamng_json(result) if result else ""
+
+
+def _set_fitted_flexbody_options(instances, lookup, scopes):
+    # 2026-12-03: slotSystem.lua/unifyParts builds one flexbodies table in
+    # depth-first slot order. Each fitted subtree is wrapped in its slot
+    # options, then empty-string resets for those keys only. Other standalone
+    # modifiers survive across part and sibling boundaries until overwritten.
+    children = {}
+    sections = {}
+    populated = set()
+    for instance in reversed(instances):
+        part = instance["part_id"]
+        if part not in sections:
+            found = lookup(part)
+            sections[part] = _flexbody_section_pose(found[0]) if found else (False, "")
+        iid = instance["instance_id"]
+        if sections[part][0] or iid in populated:
+            parent = instance["parent_instance_id"]
+            populated.add(parent)
+            children.setdefault(parent, []).append(instance)
+    if not any(modifier for _, modifier in sections.values()):
+        return
+
+    active = {}
+
+    def visit(instance):
+        iid = instance["instance_id"]
+        # 2026-12-03: The slot accessor already carries each fitted slot's
+        # own keys into its whole subtree. Only other keys need forwarding.
+        slot_keys = {key for text in instance["inherited_options"] for key in _pose_fields(text)}
+        has_rows, outgoing = sections[instance["part_id"]]
+        if has_rows:
+            carried = {key: value for key, value in active.items() if key not in slot_keys}
+            if carried:
+                instance["flexbody_options"] = sjson.encode_beamng_json(carried)
+            if outgoing:
+                for key, value in _pose_fields(resolve_jbeam_row_strings(outgoing, scopes.get(iid))).items():
+                    if value == "":
+                        active.pop(key, None)
+                    else:
+                        active[key] = value
+        for child in reversed(children.get(iid, ())):
+            visit(child)
+        for key in slot_keys:
+            active.pop(key, None)
+
+    for root in reversed(children.get(None, ())):
+        visit(root)
+
+
 def resolve_selected_parts(
     pc: dict[str, object],
     jbeam_texts: dict[str, str],
@@ -442,6 +514,7 @@ def resolve_selected_parts(
     part_instance_variables = build_part_instance_variable_scopes(
         part_instances, jbeam_texts, part_body_index, user_variable_map
     )
+    _set_fitted_flexbody_options(part_instances, lookup, part_instance_variables)
 
     return {
         "main_part": main_part,
@@ -1574,8 +1647,11 @@ def selected_part_instances(selected: dict[str, object]) -> list[dict[str, objec
     return mesh_resolution.selected_part_instances(selected)
 
 
-def part_instance_options(instance: dict[str, object]) -> tuple[str, ...]:
-    return mesh_resolution.part_instance_options(instance)
+def part_instance_options(instance: dict[str, object], section: str = "") -> tuple[str, ...]:
+    options = mesh_resolution.part_instance_options(instance)
+    if section == "flexbodies" and (pose := instance.get("flexbody_options")):
+        return (*options, pose)
+    return options
 
 
 def part_instance_variable_scope(

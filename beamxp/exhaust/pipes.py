@@ -21,33 +21,34 @@ from .mesh_io import load, write_dae
 from .outward import construct_outward
 from .outward_uv import map_extension
 from .pipe_physics import attachment_ends, plan_outward
+from .placement import fitted_placement, transform_mesh
 from .settings import entries, reference
 from .splice import Mesh, combine, intersection_pairs
 
-VERSION = 1
+VERSION = 2  # 2026-12-03: Fit each selected pipe in its JBeam row's frame.
 
 
-def crossing_exhaust(context, mesh, nodes, rows, owner, check):
+def crossing_exhaust(context, mesh, nodes, rows, owner, placement, check):
     """2026-11-15: Dispatch engine-connected centre-plane crossings to the existing route."""
     from .outward import ordered_loops
     from .physics import flow_direction
     try:
         start, finish, *_ = flow_direction(nodes, rows, owner)
     except ValueError:
-        return False
+        return False, None
     obj = context.objects[mesh]
     with temporary_directory() as temporary:
         path = Path(temporary)/'source.dae'
         with zipfile.ZipFile(obj.dae_source_zip or context.source_zip) as archive, path.open('wb') as output:
             copy_member(archive, obj.dae_path, output, check)
-        original = load(path, obj.id)
+        fitted = placement.fit(load(path, obj.id))
         try:
-            loops = ordered_loops(original, nodes[start].position, nodes[finish].position, check)
+            loops = ordered_loops(fitted[0], nodes[start].position, nodes[finish].position, check)
         except ValueError:
-            return False
+            return False, fitted
     centers = np.array([loop.center for loop in loops])
     tolerance = max(float(np.ptp(centers, axis=0).max())*1e-6, 1e-8)
-    return bool(np.any(centers[:, 0] < -tolerance) and np.any(centers[:, 0] > tolerance))
+    return bool(np.any(centers[:, 0] < -tolerance) and np.any(centers[:, 0] > tolerance)), fitted
 
 
 def plans(plan):
@@ -86,17 +87,15 @@ def publish(prepared):
         (prepared.key, prepared.plan, prepared.bodies, prepared.sources), protocol=5))
 
 
-def _obstacles(core, context, conversion, config, selected_meshes, results, work, check):
+def _obstacles(core, context, conversion, config, selected_plans, results, work, check):
     from beamxp.mesh_preview import build_scene
     recipe = {**conversion, 'exhaustReroute': {'enabled': False}}
     payload = core.full_vehicle_preview_payload(context, recipe, config, work, cancel_check=check)
-    from types import SimpleNamespace
-
     from .service import _placement_error
-    for mesh in selected_meshes:
-        problem = _placement_error(payload, SimpleNamespace(mesh=mesh))
+    for plan in selected_plans:
+        problem = _placement_error(payload, plan)
         if problem:
-            raise ValueError(f'{mesh}: {problem}')
+            raise ValueError(f'{plan.mesh}: {problem}')
     scene = build_scene(payload, work/'geometry')
     check()
     xyz = scene.verts_converted[scene.triangles]
@@ -105,8 +104,8 @@ def _obstacles(core, context, conversion, config, selected_meshes, results, work
                            [result.corners[result.regions == 3, :, :3].reshape(-1, 3) for result in results])
     lo, hi = route.min(0)-1e-6, route.max(0)+1e-6
     keep = ((xyz.max(1) >= lo) & (xyz.min(1) <= hi)).all(1)
-    for mesh in selected_meshes:
-        for start, end, *_ in scene.groups.get(mesh, ()):
+    for plan in selected_plans:
+        for start, end, *_ in scene.groups.get(plan.mesh, ()):
             keep[start:end] = False
     xyz = xyz[keep]
     attrs = np.zeros((*xyz.shape[:2], 10)); attrs[:, :, :3] = xyz
@@ -121,8 +120,7 @@ def prepare(core, context, conversion, config, *, inputs, authored, check):
     from beamxp.seat_swaps import plan as plan_seats
     from beamxp.source_structure_cache import source_graph_for_config
 
-    from .service import ExhaustPlan
-    from .service import prepare as prepare_legacy
+    from .service import ExhaustPlan, prepare_fitted_exhaust
 
     selected = core.selected_parts_for_config(context, config)
     _, (nodes, rows, documents, repeated, errors) = source_graph_for_config(core, context, config)
@@ -143,11 +141,12 @@ def prepare(core, context, conversion, config, *, inputs, authored, check):
         if owner in owners or owner in authored or repeated[owner] != 1 or owner in errors:
             raise ValueError(f'Pipe has shared, relocated or unresolved ownership: {mesh}')
         owners.add(owner)
-        if any(k.startswith(('pos', 'rot', 'scale', 'nodeOffset', 'nodeMove', 'nodeRotate')) for k in binding.effective):
-            raise ValueError(f'Pipe has unsupported instance placement: {mesh}')
-        if entry.get('legacyExhaust') or crossing_exhaust(context, mesh, nodes, rows, owner, check):
-            legacy.append(prepare_legacy(core, context, {**conversion, 'exhaustReroute': {'enabled': True, **entry}},
-                                         config, strict=True, check=check))
+        placement = fitted_placement(core, context, selected, binding, nodes, conversion)
+        crossing, fitted = ((True, None) if entry.get('legacyExhaust')
+                            else crossing_exhaust(context, mesh, nodes, rows, owner, placement, check))
+        if crossing:
+            legacy.append(prepare_fitted_exhaust(core, context, conversion, binding, nodes, rows, errors, placement,
+                                                 strict=True, check=check, fitted=fitted))
         else:
             visuals = [r for r in rows if r.part == owner and r.section in ('props', 'flexbodies')]
             if len(visuals) != 1:
@@ -159,7 +158,7 @@ def prepare(core, context, conversion, config, *, inputs, authored, check):
                 for section, value in doc.items():
                     if section not in supported and own.intersection(_strings(value)):
                         raise ValueError(f'{mesh}: unsupported node consumer in {section}')
-            pending.append((entry, owner))
+            pending.append((entry, owner, placement, fitted))
     if not pending and not legacy:
         return None
     legacy_structure = StructurePlan()
@@ -169,7 +168,7 @@ def prepare(core, context, conversion, config, *, inputs, authored, check):
         merge(legacy_structure, plan.structure)
     provisional = copy.copy(inputs)
     provisional.object_modes = dict(inputs.object_modes)
-    for entry, _ in pending:
+    for entry, _, _, _ in pending:
         provisional.object_modes[entry['mesh']] = core.MODE_MIRROR
     seats = plan_seats(core, context, config, selected, provisional.object_modes, inputs.structural_sources,
                        inputs.variant_targets[config], authored | legacy_structure.required_parts)
@@ -191,7 +190,9 @@ def prepare(core, context, conversion, config, *, inputs, authored, check):
         return PipePlans(legacy, legacy_structure, None, seats)
     archives = {context.source_zip, *(obj.dae_source_zip or context.source_zip for obj in context.objects.values())}
     key = identity((VERSION, baseline.key, snapshot_key(context, conversion)[1], [_stamp(path) for path in sorted(archives, key=str)],
-                    [(mesh, mode) for mesh, mode in inputs.object_modes.items()]))
+                    [(mesh, mode) for mesh, mode in inputs.object_modes.items()],
+                    [(entry['mesh'], pose.source.tolist(), pose.generated.tolist(), pose.pivot, pose.slot_path, pose.support_span, pose.percent)
+                     for entry, _, pose, _ in pending]))
     folder = context.project_dir/'exhaust_cache'/key
     generated = []
     with preparation_lock(folder.parent, key, check):
@@ -209,14 +210,16 @@ def prepare(core, context, conversion, config, *, inputs, authored, check):
         with temporary_directory(dir=folder) as temporary:
             work = Path(temporary)
             meshes = []
-            for index, (entry, owner) in enumerate(pending):
+            for index, (entry, owner, placement, fitted) in enumerate(pending):
                 check()
                 mesh = entry['mesh']; obj = context.objects[mesh]
                 start, finish, evidence = attachment_ends(core, nodes, rows, owner, baseline.plan, provisional.object_modes)
-                source = work/'source.dae'
-                with zipfile.ZipFile(obj.dae_source_zip or context.source_zip) as archive, source.open('wb') as output:
-                    copy_member(archive, obj.dae_path, output, check)
-                original = load(source, obj.id)
+                if fitted is None:
+                    source = work/'source.dae'
+                    with zipfile.ZipFile(obj.dae_source_zip or context.source_zip) as archive, source.open('wb') as output:
+                        copy_member(archive, obj.dae_path, output, check)
+                    fitted = placement.fit(load(source, obj.id))
+                original, displacement = fitted
                 result, geometry = construct_outward(original, start, finish, check=check)
                 map_extension(original, result, geometry)
                 path = np.asarray(geometry['source_path'])
@@ -230,22 +233,24 @@ def prepare(core, context, conversion, config, *, inputs, authored, check):
                 structure.decisions.append({'status': 'fixed', 'parts': [owner], 'meshes': [mesh],
                                             'nodes': sorted(structure.positions), 'reason': 'Pipe rerouted between resolved attachments'})
                 geometry.update(geometry_only=False, node=f'{mesh}_xp_pipe_{key[:16]}', source_node=obj.id,
-                                mesh=mesh, version=VERSION)
+                                mesh=mesh, version=VERSION, placement_displacement=displacement,
+                                generated_matrix=placement.generated.tolist())
                 directory = folder/str(index)
-                generated.append(ExhaustPlan(mesh, owner, directory, geometry, structure, physics))
+                generated.append(ExhaustPlan(mesh, owner, directory, geometry, structure, physics, placement))
                 meshes.append(result)
-            obstacles = _obstacles(core, context, conversion, config, {p.mesh for p in legacy+generated}, meshes, work, check)
+            obstacles = _obstacles(core, context, conversion, config, legacy+generated, meshes, work, check)
+            retained = [transform_mesh(load(p.directory/'splice.dae', p.node), np.asarray(p.geometry['generated_matrix']))
+                        for p in legacy]
             for i, (plan, result) in enumerate(zip(generated, meshes)):
                 check()
                 changed = result.subset(np.flatnonzero(np.isin(result.regions, (2, 3))))
-                others = combine(obstacles, *(m for j, m in enumerate(meshes) if j != i),
-                                 *(load(p.directory/'splice.dae', p.node) for p in legacy))
+                others = combine(obstacles, *(m for j, m in enumerate(meshes) if j != i), *retained)
                 if intersection_pairs(changed, others):
                     raise ValueError(f'{plan.mesh}: rerouted elbow or extension intersects the converted vehicle')
                 plan.geometry['obstacles_checked'] = True
                 staged = work/str(i)
                 staged.mkdir()
-                write_dae(staged/'splice.dae', result, plan.node)
+                write_dae(staged/'splice.dae', transform_mesh(result, np.linalg.inv(plan.geometry['generated_matrix'])), plan.node)
                 np.savez_compressed(staged/'mapping.npz', source_path=np.array(plan.geometry['mapping_path']))
                 (staged/'report.json').write_text(json.dumps(plan.geometry, indent=2))
             # 2026-11-15: Validate the complete list before publishing any pipe;

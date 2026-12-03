@@ -67,7 +67,7 @@ def candidates(core, context, selected, modes, authored_parts=(), check=lambda: 
     return reachable & owners
 
 
-def equipped_part(core, context, config, part, check=lambda: None, *, include_selection=False):
+def equipped_part(core, context, config, part, check=lambda: None, *, include_selection=False, include_instance=False):
     """Resolve one real source installation without altering the saved config."""
     source, selected = _source_selection(core, context, config)
     def fit(trial):
@@ -80,6 +80,8 @@ def equipped_part(core, context, config, part, check=lambda: None, *, include_se
         variables = core.part_instance_variable_scope(trial, instance)
         options = tuple(core.resolve_jbeam_row_strings(option, variables)
                         for option in core.part_instance_options(instance))
+        if include_instance:
+            return options, nodes, trial, instance
         return (options, nodes, trial) if include_selection else (options, nodes)
 
     check()

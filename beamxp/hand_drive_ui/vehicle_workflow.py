@@ -639,6 +639,8 @@ class VehicleWorkflowMixin:
         self.structure_tolerance_var.set(f"{tolerance:g}")
 
     def _structure_tolerance_changed(self) -> None:
+        from beamxp.exhaust.settings import selected_meshes
+
         if configuration_locked(self):
             return
         try:
@@ -652,11 +654,11 @@ class VehicleWorkflowMixin:
         if tolerance == self.conversion.get("structureSymmetryTolerancePercent"):
             return
         self.conversion["structureSymmetryTolerancePercent"] = tolerance
-        self._schedule_conversion_preparation()
-        self.status_var.set(
-            f"Structure tolerance {tolerance:g}% of the original bound JBeam structure size"
-            if tolerance else "Structure tolerance 0%: support and shared mesh transforms must match exactly"
-        )
+        if selected_meshes(self.conversion.get("exhaustReroute")):
+            self._schedule_mesh_scene()
+        else:
+            self._schedule_conversion_preparation()
+        self.status_var.set(f"Structure and pipe placement tolerance {tolerance:g}% of the original bound JBeam structure size")
 
     def _fix_jbeam_structures_changed(self) -> None:
         if configuration_locked(self):

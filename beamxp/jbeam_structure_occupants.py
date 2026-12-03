@@ -140,7 +140,9 @@ def prepare(core, context, selected, nodes, rows, documents, seats, names, trans
             raise ValueError('Carried occupant source is missing.')
         variables = core.part_instance_variable_scope(selected, child)
         inherited = core.part_instance_options(child)
-        document, source_rows, errors = _read_part_rows(core, part, found[0], inherited, variables)
+        flexbody_options = child.get('flexbody_options', '')
+        document, source_rows, errors = _read_part_rows(core, part, found[0], inherited, variables,
+                                                       flexbody_options=flexbody_options)
         if (errors or document is None or document.get('slotType') != 'seat_occupant'
                 or set(document) - SECTIONS or not document.get('occupantSlots')):
             raise ValueError('Carried occupant has an unsupported native seat contract.')
@@ -200,7 +202,8 @@ def prepare(core, context, selected, nodes, rows, documents, seats, names, trans
         placement = mirrored_options(core, effective)
         slot_updates = {**placement, 'variables': updates}
         target_inherited = (*inherited, json.dumps(slot_updates))
-        _, target_rows, errors = _read_part_rows(core, part, found[0], target_inherited, scope)
+        _, target_rows, errors = _read_part_rows(core, part, found[0], target_inherited, scope,
+                                                flexbody_options=flexbody_options)
         target_rows = _camera_references(core, target_rows, scope)
         if errors:
             raise ValueError('Mirrored occupant could not be resolved.')

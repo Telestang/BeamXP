@@ -596,7 +596,7 @@ def selected_flexbody_mesh_placements(
         flexbodies = part_named_array_for_context(context, part_id, "flexbodies")
         if not flexbodies:
             continue
-        inherited_options = part_instance_options(instance)
+        inherited_options = part_instance_options(instance, "flexbodies")
         variables = part_instance_variable_scope(selected, instance)
         for row in iter_resolved_rows(flexbodies, variables):
             mesh = flexbody_row_mesh(row)
@@ -707,7 +707,7 @@ def selected_mesh_transform_instances_for_selection(
         flexbodies = part_named_array_for_context(context, part_id, "flexbodies")
         if not flexbodies:
             continue
-        inherited_options = part_instance_options(part_instance)
+        inherited_options = part_instance_options(part_instance, "flexbodies")
         variables = part_instance_variable_scope(selected, part_instance)
         slot_id = str(part_instance.get("slot_id") or "")
         slot_path = str(part_instance.get("slot_path") or "")

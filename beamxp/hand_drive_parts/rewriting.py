@@ -399,21 +399,15 @@ def rewrite_flexbody_meshes_with_transforms(
     shared_bake: SharedBakeContext | None = None,
     variables: dict[str, object] | None = None,
 ) -> str:
-    spans: list[tuple[int, int, str]] = []
-    idx = 1 if array_text.startswith("[") else 0
-    while idx < len(array_text):
-        if array_text[idx] == "[":
-            end = transform_helpers.find_matching(array_text, idx, "[", "]")
-            spans.append((idx, end, array_text[idx:end]))
-            idx = end
-            continue
-        idx += 1
+    spans = [(start, end, array_text[start:end])
+             for start, end in _active_top_level_spans(array_text, modifiers=True) if array_text[start] == "["]
 
     if not spans:
         return rewrite_flexbody_meshes(array_text, mesh_map)
 
     inherited_options = tuple(inherited_options)
     section_rows = _section_node_transform_rows(array_text)
+    header = sjson.decode(spans[0][2]) if inherited_options else ()
     display_offsets = shared_bake.display_offsets if shared_bake is not None else {}
     display_rows = set()
     if display_offsets:
@@ -443,7 +437,7 @@ def rewrite_flexbody_meshes_with_transforms(
                 missing = len(header) - len(sjson.decode(row))
                 if missing > 0:
                     row = row[:-1] + ", null" * missing + "]"
-            row = _flexbody_slot_pose(row, inherited_options)
+            row = _flexbody_slot_pose(row, inherited_options, header_size=len(header))
             if display_shift and vector_from_row(row, "pos") is None:
                 # 2026-12-02: The layout planner accepts a bare row only when
                 # setting its initial pose keeps the same native bind frame.
@@ -4069,6 +4063,7 @@ def clone_part_for_target(
     mirror_rows_crossing: bool = False,
     trigger_variables: dict[str, object] | None = None,
     h_pattern_axes: dict[str, str] | None = None,
+    flexbody_options: str | None = None,
 ) -> str:
     new_part_id = new_part_id or generated_part_name(source_part_id, target_hand)
     out = transform_helpers.replace_first(part_body, f'"{source_part_id}"', f'"{new_part_id}"')
@@ -4082,7 +4077,7 @@ def clone_part_for_target(
             text,
             mesh_map,
             flexbody_row_transforms,
-            inherited_options,
+            (*inherited_options, flexbody_options) if flexbody_options else inherited_options,
             shared_bake,
             trigger_variables,
         ),
