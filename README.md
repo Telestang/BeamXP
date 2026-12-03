@@ -2,11 +2,11 @@
 
 **BeamXP (BeamNG Vehicle eXPort Services)** converts BeamNG.drive vehicles between left-hand drive and right-hand drive, with automatic correction of meshes, textures, controls, cameras, mirrors, lighting, configuration parts, and licence plates.
 
-**[Download BeamXP v0.4.0-alpha](https://github.com/Telestang/BeamXP/releases/tag/v0.4.0-alpha)** for Windows and Linux.
+**[Download BeamXP v0.4.0.1](https://github.com/Telestang/BeamXP/releases/tag/v0.4.0.1)** for Windows and Linux.
 
-- [Windows x64 ZIP](https://github.com/Telestang/BeamXP/releases/download/v0.4.0-alpha/BeamXP-0.4.0-alpha-windows.zip) — extract the folder and run `BeamXP.exe` beside `_internal`.
-- [Ubuntu 24.04 x86-64 installer](https://github.com/Telestang/BeamXP/releases/download/v0.4.0-alpha/beamxp_0.4.0.alpha_amd64.deb) — open the package in your software installer, then launch **BeamXP** from the applications menu.
-- [Portable Linux x86-64 archive](https://github.com/Telestang/BeamXP/releases/download/v0.4.0-alpha/BeamXP-0.4.0-alpha-linux-x86_64.tar.gz) — extract it and run `./BeamXP/BeamXP`.
+- [Windows x64 ZIP](https://github.com/Telestang/BeamXP/releases/download/v0.4.0.1/BeamXP-0.4.0.1-windows.zip) — extract the folder and run `BeamXP.exe` beside `_internal`.
+- [Ubuntu 24.04 x86-64 installer](https://github.com/Telestang/BeamXP/releases/download/v0.4.0.1/beamxp_0.4.0.1_amd64.deb) — open the package in your software installer, then launch **BeamXP** from the applications menu.
+- [Portable Linux x86-64 archive](https://github.com/Telestang/BeamXP/releases/download/v0.4.0.1/BeamXP-0.4.0.1-linux-x86_64.tar.gz) — extract it and run `./BeamXP/BeamXP`.
 
 > BeamXP was previously named **BeamHDC (BeamNG Hand Drive Converter)**.
 
@@ -32,7 +32,7 @@ The old **39 trims in 4 minutes 30 seconds** figure is no longer used as a bench
 
 ## Quick Start
 
-1. [Download BeamXP for your platform](https://github.com/Telestang/BeamXP/releases/tag/v0.4.0-alpha) and launch it, or follow the source instructions under Requirements.
+1. [Download BeamXP for your platform](https://github.com/Telestang/BeamXP/releases/tag/v0.4.0.1) and launch it, or follow the source instructions under Requirements.
 2. Open the app settings and configure:
    - your BeamNG vehicle-content folder;
    - your BeamNG mods folder.
