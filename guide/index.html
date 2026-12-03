@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Build your first left- or right-hand-drive conversion in BeamXP. Set up the app, select one trim, check the preview and drive it in BeamNG.drive.">
+  <title>Convert your first vehicle · BeamXP Quick Start</title>
+  <link rel="stylesheet" href="guide.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to guide</a>
+  <header class="masthead">
+    <div class="wrap bar">
+      <a class="brand" href="https://github.com/Telestang/BeamXP" aria-label="BeamXP repository on GitHub"><img src="images/beamxp_logo.png" width="1718" height="291" alt="BeamXP"></a>
+      <a class="download-link" href="https://github.com/Telestang/BeamXP/releases/latest">Download BeamXP <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+  <main id="main">
+    <div class="hero">
+      <div class="wrap hero-grid">
+        <div class="intro">
+          <p class="eyebrow">Quick start guide</p>
+          <h1>Convert your first vehicle</h1>
+          <p class="lede">Take one Hirochi Sunburst trim from left-hand drive (LHD) to right-hand drive (RHD), then drive it in BeamNG.drive. The same steps also work for an RHD-to-LHD conversion.</p>
+          <a class="start-link" href="#install">Start with installation <span aria-hidden="true">↓</span></a>
+        </div>
+        <fieldset class="comparison">
+          <legend class="sr-only">Compare the Sunburst driving positions</legend>
+          <input class="switch" type="radio" name="cockpit" id="show-original"><label for="show-original">Original LHD</label>
+          <input class="switch" type="radio" name="cockpit" id="show-converted" checked><label for="show-converted">Converted RHD</label>
+          <div class="screens">
+            <figure class="original">
+              <img src="images/sunburst2_lhd.jpg" width="2560" height="1440" alt="Driver’s view inside the original Sunburst, with the navigation screen to the right of the steering wheel.">
+              <figcaption>Original Sunburst · driving position on the left</figcaption>
+            </figure>
+            <figure class="converted">
+              <img src="images/sunburst2_rhd.jpg" width="2560" height="1440" alt="Driver’s view inside the converted Sunburst, with the navigation screen to the left of the steering wheel.">
+              <figcaption>Converted Sunburst · driving position on the right</figcaption>
+            </figure>
+          </div>
+        </fieldset>
+      </div>
+    </div>
+    <div class="wrap manual">
+      <nav class="contents" aria-label="Guide sections">
+        <h2>On this page</h2>
+        <ol>
+          <li><a href="#install">Install BeamXP</a></li>
+          <li><a href="#folders">Connect your folders</a></li>
+          <li><a href="#trim">Choose one trim</a></li>
+          <li><a href="#preview">Check the cockpit</a></li>
+          <li><a href="#drive">Build and drive</a></li>
+          <li><a href="#help">Troubleshooting</a></li>
+        </ol>
+      </nav>
+      <article class="steps" aria-label="Conversion instructions">
+        <section class="step" id="install">
+          <header class="step-heading"><span class="number" aria-hidden="true">01</span><h2>Install BeamXP</h2></header>
+          <p>Start with BeamNG.drive installed. For this walkthrough the Sunburst is included with the game. If you use a mod vehicle instead, keep its original mod installed and enabled.</p>
+          <p>Choose your package from the <a href="https://github.com/Telestang/BeamXP/releases/latest">latest BeamXP release</a>.</p>
+          <dl class="platforms">
+            <dt>Windows x64</dt><dd>Download the Windows ZIP, extract the whole folder, then open <code>BeamXP.exe</code>. Keep <code>_internal</code> beside the executable.</dd>
+            <dt>Ubuntu 24.04 x86-64</dt><dd>Open the <code>.deb</code> in your software installer. After installation, launch <strong>BeamXP</strong> from the applications menu.</dd>
+            <dt>Portable Linux x86-64</dt><dd>Extract the <code>.tar.gz</code> archive and run <code>./BeamXP/BeamXP</code> from the folder you extracted it into.</dd>
+          </dl>
+        </section>
+        <section class="step" id="folders">
+          <header class="step-heading"><span class="number" aria-hidden="true">02</span><h2>Connect your folders</h2></header>
+          <p>In <strong>Set up your BeamNG folders</strong>, check the two paths. Use <strong>Browse...</strong> to change either one, then choose <strong>Done</strong>. If BeamXP already found them, the same folder buttons are at the top of the main window.</p>
+          <dl class="folders">
+            <dt>Game vehicles folder</dt><dd>Open the BeamNG.drive installation and select <code>content/vehicles</code>. You should see vehicle ZIPs directly inside this folder.</dd>
+            <dt>Mods folder</dt><dd>Select <code>mods</code> in your active BeamNG.drive user folder, commonly <code>current/mods</code>. BeamXP looks here for installed mod vehicles and writes your finished conversion here.</dd>
+          </dl>
+        </section>
+        <section class="step" id="trim">
+          <header class="step-heading"><span class="number" aria-hidden="true">03</span><h2>Choose one trim</h2></header>
+          <ol class="instructions">
+            <li>Open the <strong>Model</strong> list and choose <strong>Hirochi Sunburst</strong>. For a mod ZIP stored elsewhere, choose <strong>Load Zip...</strong>. Wait for the <strong>Variants</strong> table to fill.</li>
+            <li>A new project selects every trim for conversion. Choose <strong>Clear Builds</strong>, then click the <strong>Build</strong> cell beside <strong>2.0 Base FWD (CVT)</strong> or another trim you want. Check that this row shows <strong>Y</strong> and the others show <strong>N</strong>.</li>
+            <li>Check <strong>Stock drive side</strong> on that row. It describes the original car. For an LHD Sunburst, leave it at <strong>LHD</strong> to build an RHD conversion. Click the cell if you need to correct the detected side.</li>
+          </ol>
+          <figure class="ui-shot">
+            <img src="images/choose-trim.png" width="458" height="173" loading="lazy" alt="In the Variants table, 2.0 Base FWD (CVT) has Y in the Build column and LHD (default) under Stock drive side. The three trims beneath it show N.">
+            <figcaption>One Sunburst trim selected for conversion in BeamXP.</figcaption>
+          </figure>
+          <aside class="note"><strong>Already available from the factory?</strong> If BeamXP reports that the vehicle has both driving sides, check BeamNG’s Vehicle Configuration menu. You can also continue to convert this particular trim.</aside>
+        </section>
+        <section class="step" id="preview">
+          <header class="step-heading"><span class="number" aria-hidden="true">04</span><h2>Check the cockpit</h2></header>
+          <p>Under <strong>Build Settings → Config</strong>, choose the same trim you marked <strong>Y</strong>. This dropdown selects what you inspect. The <strong>Build</strong> column controls what gets exported.</p>
+          <p>In the preview, left-drag to orbit, right-drag to pan, and scroll to zoom. Toggle <strong>Original layout</strong> to compare the steering wheel, pedals and instrument cluster. Clear it to see the conversion again. Choose <strong>Ignition on</strong> to check supported live screens.</p>
+          <p>BeamXP applies recommended transforms when it creates a project. If a part looks misplaced, select its row in <strong>Mesh Transforms</strong> to inspect it. To review the suggestions again, choose <strong>Recommend Transforms</strong>, then <strong>Apply Selected</strong> for the changes you want.</p>
+        </section>
+        <section class="step" id="drive">
+          <header class="step-heading"><span class="number" aria-hidden="true">05</span><h2>Build and drive</h2></header>
+          <ol class="instructions">
+            <li>Choose <strong>Build + Install</strong>. Allow several minutes for a first build. A single trim from the unusually large Dacia/Renault pack took about 39 minutes on the development PC with an empty correction cache.</li>
+            <li>Wait for <strong>Built and installed</strong> in the status bar. It gives the path to the generated mod ZIP. If a <strong>Build review</strong> opens, choose <strong>Open report</strong> to see what to check in game.</li>
+            <li>Open BeamNG.drive’s vehicle selector and choose the <strong>original vehicle model</strong>. Find your trim with <strong>RHD</strong> or <strong>LHD</strong> at the end of its name. Spawn it, switch to the driver’s camera, and check your view, mirrors and controls.</li>
+          </ol>
+          <aside class="note"><strong>On Windows</strong> you can choose <strong>Build+Install+Test</strong> instead. BeamXP installs the ZIP and launches the selected trim on Gridmap V2 in a temporary game profile. On Linux, use <strong>Build + Install</strong> and launch the game yourself.</aside>
+        </section>
+        <section class="step" id="help">
+          <header class="step-heading"><h2>Troubleshooting</h2></header>
+          <dl class="answers">
+            <dt>My vehicle is missing from the Model list.</dt><dd>Check the two folder buttons, then choose <strong>Refresh</strong>. For a mod archive outside those folders, use <strong>Load Zip...</strong>.</dd>
+            <dt>My converted trim is missing in game.</dt><dd>Check that its <strong>Build</strong> cell was <strong>Y</strong>, that the ZIP landed in the active user folder’s <code>mods</code> directory, and that it is enabled in BeamNG’s Mod Manager. For a mod vehicle, enable the original mod too.</dd>
+            <dt>How do I try another adjustment?</dt><dd>Reopen the same vehicle in BeamXP. Project settings autosave. Change the part, check the preview, then run <strong>Build + Install</strong> again to update the conversion.</dd>
+          </dl>
+        </section>
+      </article>
+    </div>
+  </main>
+  <footer class="site-footer"><div class="wrap"><a href="#main">Back to top ↑</a> <a href="https://github.com/Telestang/BeamXP">BeamXP on GitHub ↗</a></div></footer>
+</body>
+</html>
