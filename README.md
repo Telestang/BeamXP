@@ -6,6 +6,8 @@ BeamXP builds OEM-quality right-hand-drive conversions for BeamNG.drive, from a 
 
 **Linux x86-64** · [Download the Ubuntu installer or portable archive](https://github.com/Telestang/BeamXP/releases/tag/v0.4.0.3) · [Installation instructions](#running-on-linux)
 
+Follow a Percheron conversion from choosing a trim to testing it in BeamNG.drive. [Illustrated Quick Start Guide](https://telestang.github.io/BeamXP/)
+
 The Microsoft Store release is well behind current development, and an update is expected soon.
 
 | Hirochi Sunburst · original left-hand drive | Hirochi Sunburst · BeamXP right-hand drive |
@@ -61,12 +63,19 @@ To build both packages from a source checkout, run `python3 packaging/build_linu
 
 ## Running from source
 
-With Python 3.11 or newer and Tkinter installed, run these commands from the repository folder. The built-in preview and vehicle export work independently of Blender. For an external Blender preview, use Blender 4.2–4.5.
+If antivirus prevents you from starting the packaged executable, you can run the same app with Python. [Download the current source ZIP](https://github.com/Telestang/BeamXP/archive/refs/heads/texture-correction-performance.zip), extract it, and open the folder containing `requirements.txt`.
+
+**Windows.** Install 64-bit Python 3.11 with Tcl/Tk and pip (a newer compatible Python also works). Double-click **Run Hand Drive Conversion Tool.bat**. On the first run, it creates a local `.venv` and installs the dependencies. Allow internet access for setup. Use the same launcher on subsequent runs. It rechecks the requirements when you update your checkout. If you run it from a terminal with a virtual environment already active, it uses that environment. [Python for Windows](https://www.python.org/downloads/windows/)
+
+**Linux or WSL2.** Use Python 3.11 or newer with Tk and venv. On Ubuntu 24.04, install them with `sudo apt install python3 python3-tk python3-venv`. Run the following commands from the extracted source folder.
 
 ```sh
-python -m pip install -r requirements.txt
-python -m beamxp.hand_drive_tool
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m beamxp.hand_drive_tool
 ```
+
+Use the last command to open BeamXP again. The built-in preview and vehicle export work independently of Blender. For an external Blender preview, use Blender 4.2–4.5.
 
 ## Licence and credits
 

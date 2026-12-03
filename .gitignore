@@ -1,5 +1,6 @@
 __pycache__/
 *.py[cod]
+.venv/
 
 # Machine-local settings
 hand_drive_tool_settings.json
