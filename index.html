@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="en-GB">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Start with a step-by-step Ardente conversion. Use the BeamXP reference for mesh and trigger transforms, texture checks, source setup and advanced Percheron truck examples.">
+  <meta name="description" content="Learn how to convert vehicles with BeamXP, from your first automatic conversion to fine-tuning meshes, triggers, textures and more complex parts.">
   <title>Vehicle conversion guide · BeamXP</title>
   <link rel="stylesheet" href="guide.css">
 </head>
@@ -19,10 +19,10 @@
     <div class="hero">
       <div class="wrap hero-grid">
         <div class="intro">
-          <p class="eyebrow">Quick start guide</p>
+          <p class="eyebrow">General user guide</p>
           <h1>Convert a vehicle in BeamXP</h1>
-          <p class="lede">Start with the Ardente for your first conversion. Work from BeamXP’s initial recommendations to the settings used in the BeamXP author’s Ardente project. The reference below uses the Percheron truck to illustrate more involved work, including exhaust rerouting.</p>
-          <a class="start-link" href="ardente.html">Convert the Ardente step by step <span aria-hidden="true">→</span></a>
+          <p class="lede">Convert left-hand-drive vehicles to right-hand drive, or vice versa, without Blender, coding or previous modding experience. BeamXP handles most of the conversion automatically. Inspect the result, refine anything that needs attention and build your mod.</p>
+          <p class="lede">If you’re new to BeamXP, read through this guide first to get familiar with the workflow and controls. At the end, there’s a recommended starter project to put what you’ve learned into practice.</p>
         </div>
         <fieldset class="comparison">
           <legend class="sr-only">Compare the Percheron driving positions</legend>
@@ -47,17 +47,18 @@
         <ol>
           <li><a href="#install">Install BeamXP</a></li>
           <li><a href="#folders">Connect your folders</a></li>
-          <li><a href="#trim">Choose one trim</a></li>
-          <li><a href="#preview">Inspect the layout</a></li>
-          <li><a href="#transforms">Edit meshes and triggers</a></li>
-          <li><a href="#pairs">Pair and swap parts</a></li>
-          <li><a href="#textures">Check texture corrections</a></li>
-          <li><a href="#pipes">Reroute a pipe if needed</a></li>
-          <li><a href="#drive">Build and drive</a></li>
+          <li><a href="#trim">Choose configurations</a></li>
+          <li><a href="#preview">Inspect and refine</a></li>
+          <li><a href="#drive">Build and test</a></li>
         </ol>
+        <h2 class="reference-heading">Feature reference</h2>
         <ul class="reference-links">
+          <li><a href="#transforms">Meshes and triggers</a></li>
           <li><a href="#hotkeys">Keyboard shortcuts</a></li>
-          <li><a href="#offsets">Delta X / Y / Z</a></li>
+          <li><a href="#offsets">Placement offsets</a></li>
+          <li><a href="#pairs">Pair and swap parts</a></li>
+          <li><a href="#textures">Texture corrections</a></li>
+          <li><a href="#pipes">Advanced: pipe rerouting</a></li>
           <li><a href="#source">Run from source</a></li>
           <li><a href="#help">Troubleshooting</a></li>
         </ul>
@@ -81,26 +82,27 @@
             <dt>Game vehicles folder</dt><dd>Open the BeamNG.drive installation and select <code>content/vehicles</code>. You should see vehicle ZIPs directly inside this folder.</dd>
             <dt>Mods folder</dt><dd>Select <code>mods</code> in your active BeamNG.drive user folder, commonly <code>current/mods</code>. BeamXP looks here for installed mod vehicles and writes your finished conversion here.</dd>
           </dl>
-          <p>Ready for your first build? Open the <a href="ardente.html">Ardente walkthrough</a>. For the advanced Percheron truck example, continue below.</p>
+          <p>You’re now ready to open a vehicle. The next three steps explain the basic conversion workflow.</p>
         </section>
         <section class="step" id="trim">
-          <header class="step-heading"><span class="number" aria-hidden="true">03</span><h2>Choose one trim</h2></header>
+          <header class="step-heading"><span class="number" aria-hidden="true">03</span><h2>Choose the configurations to convert</h2></header>
+          <p>Decide what you want your mod to contain before you start refining the conversion. You can convert an entire vehicle range or just the configurations (trims) that interest you. If you’re learning the controls, a single trim is a good starting point.</p>
           <ol class="instructions">
-            <li>Open the <strong>Model</strong> list and choose <strong>Cherrier Percheron</strong>. For a mod ZIP stored elsewhere, choose <strong>Load Zip...</strong>. Wait for the <strong>Variants</strong> table to fill.</li>
-            <li>A new project selects every trim for conversion. Choose <strong>Clear Builds</strong>, then click the <strong>Build</strong> cell beside <strong>L310 6x4 Flatbed (M)</strong> or another trim you want. Check that this row shows <strong>Y</strong> and the others show <strong>N</strong>.</li>
-            <li>Check <strong>Stock drive side</strong> on that row. It describes the original vehicle. For the L310, leave it at <strong>LHD</strong> (left-hand drive) to build a right-hand-drive (RHD) conversion. Click the cell if you need to correct the detected side.</li>
+            <li>Open the <strong>Model</strong> list and choose a vehicle. For a mod ZIP stored elsewhere, use <strong>Load Zip...</strong>. Wait for BeamXP to load the vehicle and populate <strong>Variants</strong>.</li>
+            <li>A new project selects every trim for conversion. Click the <strong>Build</strong> cells to include (<strong>Y</strong>) or exclude (<strong>N</strong>) individual configurations. To start with just one, choose <strong>Clear Builds</strong> and then set the desired trim to <strong>Y</strong>.</li>
+            <li>Check <strong>Stock drive side</strong>. It describes the original configuration, not the one you want to create. <strong>LHD</strong> produces a right-hand-drive (RHD) conversion; <strong>RHD</strong> produces a left-hand-drive (LHD) conversion. Click the cell if BeamXP has detected the original side incorrectly.</li>
           </ol>
           <figure class="ui-shot">
             <img src="images/percheron-variants.png" width="484" height="106" loading="lazy" alt="The Percheron Variants table shows the L310 6x4 Flatbed (M) first, with Y and LHD (default) on all four visible rows.">
-            <figcaption>Before you choose Clear Builds, several trims are marked Y.</figcaption>
+            <figcaption>The Percheron’s Variants table. Each row marked Y will be included in the build.</figcaption>
           </figure>
           <aside class="note"><strong>Already available from the factory?</strong> If BeamXP reports that the vehicle has both driving sides, check BeamNG’s Vehicle Configuration menu. You can also continue to convert this particular trim.</aside>
         </section>
         <section class="step" id="preview">
-          <header class="step-heading"><span class="number" aria-hidden="true">04</span><h2>Inspect the layout</h2></header>
-          <p>Under <strong>Build Settings → Config</strong>, choose the same trim you marked <strong>Y</strong>. This dropdown selects what you inspect. The <strong>Build</strong> column controls what gets exported.</p>
-          <p>Choose <strong>Untextured</strong>. Left-drag to orbit, right-drag to pan and scroll to zoom. Turn on <strong>Original layout</strong> to see how the cockpit was fitted, then turn it off to see the conversion from the same angle. On the RHD L310, look for the wheel on the right, lined up with the instruments and pedals.</p>
-          <p>BeamXP applies recommended transforms when it creates a project. To review them, choose <strong>Recommend Transforms</strong>. In that window, click the <strong>Selected</strong> cells so the changes you want show <strong>Y</strong>, then choose <strong>Apply Selected</strong>. In the converted untextured view, each mesh carries the colour of its transform. Click a part to find its row and read the exact mode.</p>
+          <header class="step-heading"><span class="number" aria-hidden="true">04</span><h2>Inspect and refine the conversion</h2></header>
+          <p>BeamXP applies recommended transformations automatically when it creates a project. Before changing anything, look at the result. Under <strong>Build Settings → Config</strong>, select a configuration to inspect. This dropdown selects what you see; the <strong>Build</strong> column controls what gets exported.</p>
+          <p>Choose <strong>Untextured</strong>. Left-drag to orbit, right-drag to pan and scroll to zoom. Turn on <strong>Original layout</strong> to see how the cockpit was fitted, then turn it off to see the conversion from the same angle. Look for the steering wheel on the new driver’s side, lined up with the instruments and pedals. Check whether the dashboard, door controls and other parts make sense in their new positions.</p>
+          <p>To review or revisit the automatic recommendations, choose <strong>Recommend Transforms</strong>. In that window, click the <strong>Selected</strong> cells so the changes you want show <strong>Y</strong>, then choose <strong>Apply Selected</strong>. In the converted untextured view, each mesh carries the colour of its transform. Click a part to find its row and read the exact mode.</p>
           <ul class="colour-key" aria-label="Untextured mesh colours">
             <li style="--swatch:#9ea3ab"><strong>Grey</strong> · Skip</li>
             <li style="--swatch:#5c9eeb"><strong>Blue</strong> · Move</li>
@@ -113,9 +115,24 @@
               <img src="images/percheron-untextured.webp" width="942" height="579" loading="lazy" alt="Percheron exterior with coloured mesh transforms and red trigger outlines on the cab.">
               <figcaption>Choose <strong>Show</strong> in the Triggers panel to see the clickable areas. Red marks a trigger that stays in its original position. That may be exactly right for a door handle. A switch that moved across the cab should still have a trigger over it.</figcaption>
           </figure>
+          <p>Only change parts that need attention. Use the <a href="#hotkeys">transform reference</a> to decide whether a part should move, mirror, swap with its counterpart or stay where it is. Use <a href="#offsets">offsets</a> for fine adjustments and <a href="#textures">textured preview modes</a> to check lettering and lights. Show the triggers to check interactive controls. If you’re converting several configurations, inspect the different interiors and optional parts too.</p>
+          <p>If everything looks right, you’re ready to build. More involved changes, such as <a href="#pipes">rerouting an exhaust</a>, are covered separately below; they are not routine steps for every conversion.</p>
+        </section>
+        <section class="step" id="drive">
+          <header class="step-heading"><span class="number" aria-hidden="true">05</span><h2>Build and test your conversion</h2></header>
+          <p>When the preview looks right, let BeamXP generate the mod. Before building, you can choose a registration and licence plate design in <strong>Build Settings</strong> to suit your intended market. These are optional finishing touches, not part of changing the driving position.</p>
+          <ol class="instructions">
+            <li>Choose <strong>Build + Install</strong>. Build time depends on the vehicle, the number of selected configurations and the corrections required.</li>
+            <li>Wait for <strong>Built and installed</strong> in the status bar. It gives the path to the generated mod ZIP. If a <strong>Build review</strong> opens, choose <strong>Open report</strong> to see what to check in game.</li>
+            <li>Open BeamNG.drive’s vehicle selector and choose the <strong>original vehicle model</strong>. Find your trim with <strong>RHD</strong> or <strong>LHD</strong> at the end of its name. Spawn it, switch to the driver’s camera, and check your view, mirrors and controls.</li>
+          </ol>
+          <aside class="note"><strong>On Windows</strong> you can choose <strong>Build+Install+Test</strong> instead. BeamXP installs the ZIP and launches the selected trim on Gridmap V2 in a temporary game profile. On Linux, use <strong>Build + Install</strong> and launch the game yourself.</aside>
+          <p>From the driver’s seat, check the steering, instruments, pedals, mirrors and interactive controls. Each click target should sit over its control and operate the expected side. Check lighting, including the dipped-beam pattern for the intended market, and test configurations with different fitted parts. Take the vehicle for a drive. If something needs adjusting, return to the same trim in BeamXP, change the mesh or trigger, and build again.</p>
         </section>
         <section class="step" id="transforms">
-          <header class="step-heading"><span class="number" aria-hidden="true">05</span><h2>Edit meshes and triggers</h2></header>
+          <p class="eyebrow reference-label">Feature reference</p>
+          <header class="step-heading"><h2>Edit meshes and triggers</h2></header>
+          <p>Choose a transformation according to what the part needs to do in the converted vehicle, not just where it needs to go. For example, a steering wheel should move without reversing its buttons, while an asymmetric dashboard needs to be reflected to fit the other side of the cabin.</p>
           <p>A <strong>mesh</strong> is a visible part. A <strong>trigger</strong> is the clickable area that operates a control in game. Choose <strong>Show</strong> in the Triggers panel to see the boxes. Click a mesh or a box in the preview to select its table row. You can also click its name in <strong>Mesh Transforms</strong> or <strong>Triggers</strong>.</p>
           <p><strong>Ctrl+click works across both tables and in the preview.</strong> Click a switch mesh, hold <kbd>Ctrl</kbd> and click its bezel and its trigger box. Release Ctrl and press <kbd>W</kbd> to move all three together. Ctrl+click a selected item to remove just that item. Click empty preview space to clear the selection.</p>
           <h3 id="hotkeys">Keyboard shortcuts</h3>
@@ -124,7 +141,7 @@
               <caption>Shortcuts for the selected rows</caption>
               <thead><tr><th scope="col">Key</th><th scope="col">Meshes</th><th scope="col">Triggers</th><th scope="col">What it does</th></tr></thead>
               <tbody>
-                <tr><th scope="row"><kbd>Q</kbd></th><td>Skip</td><td>Skip</td><td>Keep the authored placement. Use this for a mesh such as the bonnet that already sits correctly.</td></tr>
+                <tr><th scope="row"><kbd>Q</kbd></th><td>Skip</td><td>Skip</td><td>Keep the original placement. Use this for a mesh such as the bonnet that already sits correctly.</td></tr>
                 <tr><th scope="row"><kbd>W</kbd></th><td>Move</td><td>Move</td><td>Slide across the cabin and keep the original orientation. A steering wheel with readable buttons is a common example.</td></tr>
                 <tr><th scope="row"><kbd>E</kbd></th><td>Mirror</td><td>Mirror</td><td>Reflect across the vehicle centreline. Use it when the shape needs to change hands, as with an asymmetric dashboard.</td></tr>
                 <tr><th scope="row"><kbd>R</kbd></th><td>Swap Mesh</td><td>&mdash;</td><td>Select one mesh, then choose its opposite-side partner. Useful for a door card with the driver&rsquo;s switch bank.</td></tr>
@@ -136,6 +153,7 @@
           </div>
           <p>Press a shortcut after you finish typing in a search or offset field, with the table or preview focused. You can also click the <strong>Transform</strong> cell to choose a mode. For <strong>Swap Mesh</strong> and <strong>Replace Source</strong>, select just one mesh. The <strong>Source</strong> cell shows which partner BeamXP will use.</p>
           <h3 id="offsets">Fine-tune placement with &Delta;X, &Delta;Y and &Delta;Z</h3>
+          <p>Use offsets when a part has the right transformation but is not quite in the right place. For instance, the pedals might need slightly different sideways travel from the steering wheel.</p>
           <p><strong>Auto delta X</strong> in Build Settings gives the normal side-to-side travel, based on the steering reference. If several moved parts miss the driver&rsquo;s position by the same amount, check the selected <strong>Steering reference</strong>. For an individual adjustment, click an offset cell on a <strong>Move</strong> or <strong>Mirror</strong> row, enter a distance in metres and press <kbd>Enter</kbd>.</p>
           <ul>
             <li><strong>&Delta;X</strong> runs across the vehicle. Positive goes toward the target driving side. On <strong>Move</strong> it replaces the shared travel distance. On <strong>Mirror</strong> it nudges the reflected result. Clear the cell to restore the default.</li>
@@ -143,7 +161,7 @@
           </ul>
         </section>
         <section class="step" id="pairs">
-          <header class="step-heading"><span class="number" aria-hidden="true">06</span><h2>Pair and swap left and right parts</h2></header>
+          <header class="step-heading"><h2>Pair and swap left and right parts</h2></header>
           <p><strong>Equivalent Parts</strong> records which left and right parts serve the same role. A slot is where BeamNG fits a part, such as the left or right front seat. The pairs are shared across the vehicle&rsquo;s trims, and each trim&rsquo;s fitted parts determine which slots change. For example, a stripped-out trim with a single left seat can use the right seat and its slot in the conversion.</p>
           <p>Review the suggested pairs first. To add one, choose <strong>New</strong> above Equivalent Parts, click one member in <strong>Mesh Transforms</strong> or in the preview, choose its partner under <strong>Equivalent To</strong>, then click <strong>Apply</strong>. For repeated mesh names, check the instance or slot in the picker. Re-pairing a part replaces its old pairing. To delete one pair, select its row and choose <strong>Remove</strong>.</p>
           <h3>Swap a driver&rsquo;s door card</h3>
@@ -155,7 +173,7 @@
           </ol>
         </section>
         <section class="step" id="textures">
-          <header class="step-heading"><span class="number" aria-hidden="true">07</span><h2>Check texture corrections</h2></header>
+          <header class="step-heading"><h2>Check texture corrections</h2></header>
           <p>Choose <strong>Ignition off</strong> and zoom in on something you can read, such as a START button. Compare it with <strong>Original layout</strong>. The converted dashboard can have the right shape while the lettering on one button still reads backwards. Choose <strong>Ignition on</strong> to check illuminated labels and supported screens. <strong>Sidelights</strong>, <strong>Headlights</strong> and <strong>High beam</strong> let you check the lighting states.</p>
           <ol class="instructions">
             <li>With <strong>Original layout</strong> off, click the mesh carrying the backwards label. In <strong>Mesh Transforms</strong>, read its <strong>Transform</strong> and <strong>Texture Fix</strong> cells.</li>
@@ -168,23 +186,13 @@
           </figure>
         </section>
         <section class="step" id="pipes">
-          <header class="step-heading"><span class="number" aria-hidden="true">08</span><h2>Reroute a pipe if the steering needs clearance</h2></header>
-          <p>Most cockpit conversions can go straight to <a href="#drive">Build and drive</a>. On a truck such as the Percheron, inspect the exhaust where it passes the converted steering linkage. If moving the linkage puts it through the downpipe, or an exhaust section now sits on the other side, BeamXP can reshape the pipe between its attachments.</p>
+          <header class="step-heading"><h2>Advanced: reroute a pipe for clearance</h2></header>
+          <p>Pipe rerouting is only needed when a conversion affects the fit of a pipe or its connected parts. On a truck such as the Percheron, inspect the exhaust where it passes the converted steering linkage. If moving the linkage puts it through the downpipe, or an exhaust section now sits on the other side, BeamXP can reshape the pipe between its attachments.</p>
           <ol class="instructions">
             <li>In <strong>Build Settings</strong>, enable <strong>JBeam structures</strong> and tick <strong>Reroute pipes</strong>. With an empty pipe list, click the downpipe in the preview or its mesh row. To add another, open the adjacent pipe list and choose <strong>Add from table / preview</strong>.</li>
             <li>Wait for <strong>Pipe reroute and JBeam correction ready</strong>. In <strong>Untextured</strong>, trace the purple pipe from inlet to outlet. Both ends should meet their attachments, and the bend should clear the steering linkage.</li>
             <li>If BeamXP reports a placement mismatch, compare the measured difference with the stated allowance. <strong>Tolerance %</strong> defaults to 10% and uses the longest span of the pipe’s original supporting JBeam nodes. If you adjust it, check the fit again. For a blocked route or an intersection, recheck the pipe and the transforms on its connected parts.</li>
           </ol>
-        </section>
-        <section class="step" id="drive">
-          <header class="step-heading"><span class="number" aria-hidden="true">09</span><h2>Build and drive</h2></header>
-          <ol class="instructions">
-            <li>Choose <strong>Build + Install</strong>. Allow several minutes for a first build. A single trim from the unusually large Dacia/Renault pack took about 39 minutes on the development PC with an empty correction cache.</li>
-            <li>Wait for <strong>Built and installed</strong> in the status bar. It gives the path to the generated mod ZIP. If a <strong>Build review</strong> opens, choose <strong>Open report</strong> to see what to check in game.</li>
-            <li>Open BeamNG.drive’s vehicle selector and choose the <strong>original vehicle model</strong>. Find your trim with <strong>RHD</strong> or <strong>LHD</strong> at the end of its name. Spawn it, switch to the driver’s camera, and check your view, mirrors and controls.</li>
-          </ol>
-          <aside class="note"><strong>On Windows</strong> you can choose <strong>Build+Install+Test</strong> instead. BeamXP installs the ZIP and launches the selected trim on Gridmap V2 in a temporary game profile. On Linux, use <strong>Build + Install</strong> and launch the game yourself.</aside>
-          <p>From the driver’s seat, turn the wheel and try a door handle and both window switches. Each click target should sit over its control and operate the expected side. If something needs adjusting, return to the same trim in BeamXP, change the mesh or trigger, and build again.</p>
         </section>
         <section class="step" id="source">
           <header class="step-heading"><h2>Run BeamXP from source</h2></header>
@@ -216,6 +224,13 @@
             <dt>My converted trim is missing in game.</dt><dd>Check that its <strong>Build</strong> cell was <strong>Y</strong>, that the ZIP landed in the active user folder’s <code>mods</code> directory, and that it is enabled in BeamNG’s Mod Manager. For a mod vehicle, enable the original mod too.</dd>
             <dt>How do I try another adjustment?</dt><dd>Reopen the same vehicle in BeamXP. Project settings autosave. Change the part, check the preview, then run <strong>Build + Install</strong> again to update the conversion.</dd>
           </dl>
+        </section>
+        <section class="step" id="starter-project">
+          <p class="eyebrow reference-label">Put it into practice</p>
+          <header class="step-heading"><h2>Your first conversion</h2></header>
+          <p>For your first conversion, I recommend starting with the Cherrier Ardente. BeamXP gets most of the conversion right automatically, but the car still provides a good opportunity to practise inspecting different configurations, choosing transformations, adjusting part placement and correcting triggers.</p>
+          <p>The walkthrough takes you through a complete right-hand-drive conversion of the Ardente, explaining why each change is made. Once you’ve built and tested it, come back to this guide and use it as a reference for a vehicle of your own choosing.</p>
+          <a class="start-link" href="ardente.html">How to convert the Cherrier Ardente <span aria-hidden="true">→</span></a>
         </section>
       </article>
     </div>
