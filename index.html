@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Convert a BeamNG.drive vehicle with BeamXP. Choose transforms for meshes and triggers, pair door parts, inspect corrected textures, and build and test a trim. Includes keyboard shortcuts and source setup.">
-  <title>Convert your first vehicle · BeamXP Quick Start</title>
+  <meta name="description" content="Start with a step-by-step Ardente conversion. Use the BeamXP reference for mesh and trigger transforms, texture checks, source setup and advanced Percheron truck examples.">
+  <title>Vehicle conversion guide · BeamXP</title>
   <link rel="stylesheet" href="guide.css">
 </head>
 <body>
@@ -20,9 +20,9 @@
       <div class="wrap hero-grid">
         <div class="intro">
           <p class="eyebrow">Quick start guide</p>
-          <h1>Convert your first vehicle</h1>
-          <p class="lede">Convert the Cherrier Percheron L310 from left-hand drive (LHD) to right-hand drive (RHD), then drive it in BeamNG.drive. You can follow the same steps to convert a vehicle from RHD to LHD.</p>
-          <a class="start-link" href="#install">Start with installation <span aria-hidden="true">↓</span></a>
+          <h1>Convert a vehicle in BeamXP</h1>
+          <p class="lede">Start with the Ardente for your first conversion. Work from BeamXP’s initial recommendations to the settings used in the BeamXP author’s Ardente project. The reference below uses the Percheron truck to illustrate more involved work, including exhaust rerouting.</p>
+          <a class="start-link" href="ardente.html">Convert the Ardente step by step <span aria-hidden="true">→</span></a>
         </div>
         <fieldset class="comparison">
           <legend class="sr-only">Compare the Percheron driving positions</legend>
@@ -65,7 +65,7 @@
       <article class="steps" aria-label="Conversion instructions">
         <section class="step" id="install">
           <header class="step-heading"><span class="number" aria-hidden="true">01</span><h2>Install BeamXP</h2></header>
-          <p>Start with BeamNG.drive installed. The Percheron is included with the game. If you use a mod vehicle, keep its original mod installed and enabled.</p>
+          <p>Start with BeamNG.drive installed. For a mod vehicle, keep its original mod installed and enabled so the conversion can use its parts.</p>
           <p>Choose your package from the <a href="https://github.com/Telestang/BeamXP/releases/latest">latest BeamXP release</a>.</p>
           <dl class="platforms">
             <dt>Windows x64</dt><dd>Download the Windows ZIP, extract the whole folder, then open <code>BeamXP.exe</code>. Keep <code>_internal</code> beside the executable.</dd>
@@ -81,13 +81,14 @@
             <dt>Game vehicles folder</dt><dd>Open the BeamNG.drive installation and select <code>content/vehicles</code>. You should see vehicle ZIPs directly inside this folder.</dd>
             <dt>Mods folder</dt><dd>Select <code>mods</code> in your active BeamNG.drive user folder, commonly <code>current/mods</code>. BeamXP looks here for installed mod vehicles and writes your finished conversion here.</dd>
           </dl>
+          <p>Ready for your first build? Open the <a href="ardente.html">Ardente walkthrough</a>. For the advanced Percheron truck example, continue below.</p>
         </section>
         <section class="step" id="trim">
           <header class="step-heading"><span class="number" aria-hidden="true">03</span><h2>Choose one trim</h2></header>
           <ol class="instructions">
             <li>Open the <strong>Model</strong> list and choose <strong>Cherrier Percheron</strong>. For a mod ZIP stored elsewhere, choose <strong>Load Zip...</strong>. Wait for the <strong>Variants</strong> table to fill.</li>
             <li>A new project selects every trim for conversion. Choose <strong>Clear Builds</strong>, then click the <strong>Build</strong> cell beside <strong>L310 6x4 Flatbed (M)</strong> or another trim you want. Check that this row shows <strong>Y</strong> and the others show <strong>N</strong>.</li>
-            <li>Check <strong>Stock drive side</strong> on that row. It describes the original vehicle. For the L310, leave it at <strong>LHD</strong> to build an RHD conversion. Click the cell if you need to correct the detected side.</li>
+            <li>Check <strong>Stock drive side</strong> on that row. It describes the original vehicle. For the L310, leave it at <strong>LHD</strong> (left-hand drive) to build a right-hand-drive (RHD) conversion. Click the cell if you need to correct the detected side.</li>
           </ol>
           <figure class="ui-shot">
             <img src="images/percheron-variants.png" width="484" height="106" loading="lazy" alt="The Percheron Variants table shows the L310 6x4 Flatbed (M) first, with Y and LHD (default) on all four visible rows.">
