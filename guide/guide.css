@@ -226,3 +226,8 @@ kbd { display: inline-block; padding: .06em .35em; border: 1px solid #d0c9bd; bo
   p, li, dd { orphans: 3; widows: 3; }
   .ui-shot img { width: auto; max-width: 100%; max-height: 100mm; }
 }
+
+/* Separate the main workflow from the feature reference. */
+.contents .reference-heading { margin-top: 1.2rem; margin-bottom: 0; }
+.contents .reference-heading + .reference-links { margin-top: .35rem; }
+.step > .reference-label { margin-top: 0; margin-bottom: .55rem; }
