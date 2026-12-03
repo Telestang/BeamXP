@@ -32,6 +32,8 @@ The old **39 trims in 4 minutes 30 seconds** figure is no longer used as a bench
 
 ## Quick Start
 
+Follow the [illustrated BeamXP Quick Start Guide](https://telestang.github.io/BeamXP/) to convert one trim and find it in BeamNG.drive.
+
 1. [Download BeamXP for your platform](https://github.com/Telestang/BeamXP/releases/tag/v0.4.0.1) and launch it, or follow the source instructions under Requirements.
 2. Open the app settings and configure:
    - your BeamNG vehicle-content folder;
