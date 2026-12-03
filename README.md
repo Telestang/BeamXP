@@ -8,8 +8,6 @@
 - [Ubuntu 24.04 x86-64 installer](https://github.com/Telestang/BeamXP/releases/download/v0.4.0.3/beamxp_0.4.0.3_amd64.deb) — open the package in your software installer, then launch **BeamXP** from the applications menu.
 - [Portable Linux x86-64 archive](https://github.com/Telestang/BeamXP/releases/download/v0.4.0.3/BeamXP-0.4.0.3-linux-x86_64.tar.gz) — extract it and run `./BeamXP/BeamXP`.
 
-> BeamXP was previously named **BeamHDC (BeamNG Hand Drive Converter)**.
-
 ![Automatic texture correction on a converted interior](Screenshots/interior_reveal_720_orange_pingpong.gif)
 
 BeamXP is designed to turn an existing vehicle into a convincing opposite-hand-drive version rather than simply mirror the whole interior. It starts with the parts fitted to your selected trim. You can move or mirror those parts, use a configured left/right part pair, or swap in an opposite-side mesh. The remaining directional texture and relief detail is then corrected automatically.
