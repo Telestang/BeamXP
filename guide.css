@@ -137,7 +137,7 @@ h1 { margin-top: .65rem; font-size: clamp(2.85rem, 5.3vw, 4.85rem); line-height:
 .comparison figure { display: none; }
 #show-original:checked ~ .screens .original,
 #show-converted:checked ~ .screens .converted { display: block; }
-.comparison img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; }
+.comparison img { width: 100%; }
 figcaption { font-size: .9rem; line-height: 1.45; color: var(--muted); }
 .comparison figcaption { padding: .7rem 1rem; color: #e0e2db; }
 
@@ -173,6 +173,7 @@ code, kbd { padding: .08em .28em; border-radius: .2rem; background: #efede7; col
 .note { border-left: 3px solid var(--accent); background: var(--panel); padding: .8rem 1rem; }
 .ui-shot img { width: auto; border: 1px solid var(--rule); border-radius: .35rem; }
 .ui-shot figcaption { margin-top: .5rem; }
+.preview-modes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 1rem; margin-top: 1rem; }
 .site-footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 1rem 2rem; padding-block: 1.45rem; }
 .site-footer a { color: #ffe0cc; }
 

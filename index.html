@@ -21,21 +21,21 @@
         <div class="intro">
           <p class="eyebrow">Quick start guide</p>
           <h1>Convert your first vehicle</h1>
-          <p class="lede">Take one Hirochi Sunburst trim from left-hand drive (LHD) to right-hand drive (RHD), then drive it in BeamNG.drive. The same steps also work for an RHD-to-LHD conversion.</p>
+          <p class="lede">Convert the Cherrier Percheron L310 from left-hand drive (LHD) to right-hand drive (RHD), then drive it in BeamNG.drive. You can follow the same steps to convert a vehicle from RHD to LHD.</p>
           <a class="start-link" href="#install">Start with installation <span aria-hidden="true">↓</span></a>
         </div>
         <fieldset class="comparison">
-          <legend class="sr-only">Compare the Sunburst driving positions</legend>
+          <legend class="sr-only">Compare the Percheron driving positions</legend>
           <input class="switch" type="radio" name="cockpit" id="show-original"><label for="show-original">Original LHD</label>
           <input class="switch" type="radio" name="cockpit" id="show-converted" checked><label for="show-converted">Converted RHD</label>
           <div class="screens">
             <figure class="original">
-              <img src="images/sunburst2_lhd.jpg" width="2560" height="1440" alt="Driver’s view inside the original Sunburst, with the navigation screen to the right of the steering wheel.">
-              <figcaption>Original Sunburst · driving position on the left</figcaption>
+              <img src="images/percheron-lhd.webp" width="1191" height="579" alt="The Percheron’s original steering wheel and blue instrument dials sit to the left of the centre switches.">
+              <figcaption>Original Percheron L310 · left-hand drive</figcaption>
             </figure>
             <figure class="converted">
-              <img src="images/sunburst2_rhd.jpg" width="2560" height="1440" alt="Driver’s view inside the converted Sunburst, with the navigation screen to the left of the steering wheel.">
-              <figcaption>Converted Sunburst · driving position on the right</figcaption>
+              <img src="images/percheron-rhd.webp" width="1191" height="579" alt="The converted Percheron’s steering wheel and blue instrument dials sit to the right of the centre switches.">
+              <figcaption>Converted Percheron L310 · right-hand drive</figcaption>
             </figure>
           </div>
         </fieldset>
@@ -56,7 +56,7 @@
       <article class="steps" aria-label="Conversion instructions">
         <section class="step" id="install">
           <header class="step-heading"><span class="number" aria-hidden="true">01</span><h2>Install BeamXP</h2></header>
-          <p>Start with BeamNG.drive installed. For this walkthrough the Sunburst is included with the game. If you use a mod vehicle instead, keep its original mod installed and enabled.</p>
+          <p>Start with BeamNG.drive installed. The Percheron is included with the game. If you use a mod vehicle, keep its original mod installed and enabled.</p>
           <p>Choose your package from the <a href="https://github.com/Telestang/BeamXP/releases/latest">latest BeamXP release</a>.</p>
           <dl class="platforms">
             <dt>Windows x64</dt><dd>Download the Windows ZIP, extract the whole folder, then open <code>BeamXP.exe</code>. Keep <code>_internal</code> beside the executable.</dd>
@@ -75,13 +75,13 @@
         <section class="step" id="trim">
           <header class="step-heading"><span class="number" aria-hidden="true">03</span><h2>Choose one trim</h2></header>
           <ol class="instructions">
-            <li>Open the <strong>Model</strong> list and choose <strong>Hirochi Sunburst</strong>. For a mod ZIP stored elsewhere, choose <strong>Load Zip...</strong>. Wait for the <strong>Variants</strong> table to fill.</li>
-            <li>A new project selects every trim for conversion. Choose <strong>Clear Builds</strong>, then click the <strong>Build</strong> cell beside <strong>2.0 Base FWD (CVT)</strong> or another trim you want. Check that this row shows <strong>Y</strong> and the others show <strong>N</strong>.</li>
-            <li>Check <strong>Stock drive side</strong> on that row. It describes the original car. For an LHD Sunburst, leave it at <strong>LHD</strong> to build an RHD conversion. Click the cell if you need to correct the detected side.</li>
+            <li>Open the <strong>Model</strong> list and choose <strong>Cherrier Percheron</strong>. For a mod ZIP stored elsewhere, choose <strong>Load Zip...</strong>. Wait for the <strong>Variants</strong> table to fill.</li>
+            <li>A new project selects every trim for conversion. Choose <strong>Clear Builds</strong>, then click the <strong>Build</strong> cell beside <strong>L310 6x4 Flatbed (M)</strong> or another trim you want. Check that this row shows <strong>Y</strong> and the others show <strong>N</strong>.</li>
+            <li>Check <strong>Stock drive side</strong> on that row. It describes the original vehicle. For the L310, leave it at <strong>LHD</strong> to build an RHD conversion. Click the cell if you need to correct the detected side.</li>
           </ol>
           <figure class="ui-shot">
-            <img src="images/choose-trim.png" width="458" height="173" loading="lazy" alt="In the Variants table, 2.0 Base FWD (CVT) has Y in the Build column and LHD (default) under Stock drive side. The three trims beneath it show N.">
-            <figcaption>One Sunburst trim selected for conversion in BeamXP.</figcaption>
+            <img src="images/percheron-variants.png" width="484" height="106" loading="lazy" alt="The Percheron Variants table shows the L310 6x4 Flatbed (M) first, with Y and LHD (default) on all four visible rows.">
+            <figcaption>Before you choose Clear Builds, several trims are marked Y.</figcaption>
           </figure>
           <aside class="note"><strong>Already available from the factory?</strong> If BeamXP reports that the vehicle has both driving sides, check BeamNG’s Vehicle Configuration menu. You can also continue to convert this particular trim.</aside>
         </section>
@@ -90,6 +90,16 @@
           <p>Under <strong>Build Settings → Config</strong>, choose the same trim you marked <strong>Y</strong>. This dropdown selects what you inspect. The <strong>Build</strong> column controls what gets exported.</p>
           <p>In the preview, left-drag to orbit, right-drag to pan, and scroll to zoom. Toggle <strong>Original layout</strong> to compare the steering wheel, pedals and instrument cluster. Clear it to see the conversion again. Choose <strong>Ignition on</strong> to check supported live screens.</p>
           <p>BeamXP applies recommended transforms when it creates a project. If a part looks misplaced, select its row in <strong>Mesh Transforms</strong> to inspect it. To review the suggestions again, choose <strong>Recommend Transforms</strong>, then <strong>Apply Selected</strong> for the changes you want.</p>
+          <div class="preview-modes">
+            <figure class="ui-shot">
+              <img src="images/percheron-untextured.webp" width="942" height="579" loading="lazy" alt="Percheron exterior with coloured mesh transforms and red trigger outlines on the cab.">
+              <figcaption>Use <strong>Untextured</strong> to inspect which meshes move. Choose <strong>Show</strong> in the Triggers panel to see where the controls sit.</figcaption>
+            </figure>
+            <figure class="ui-shot">
+              <img src="images/percheron-high-beam.webp" width="942" height="579" loading="lazy" alt="The same blue Percheron with its black plastic bumper, textured flatbed and headlights lit.">
+              <figcaption>Choose <strong>High beam</strong> to check the headlights and see the cab with its materials applied.</figcaption>
+            </figure>
+          </div>
         </section>
         <section class="step" id="drive">
           <header class="step-heading"><span class="number" aria-hidden="true">05</span><h2>Build and drive</h2></header>
