@@ -32,7 +32,7 @@ The old **39 trims in 4 minutes 30 seconds** figure is no longer used as a bench
 
 ## Quick Start
 
-Follow the [illustrated BeamXP Quick Start Guide](https://telestang.github.io/BeamXP/) to convert one trim and find it in BeamNG.drive.
+Follow the [illustrated BeamXP Quick Start Guide](https://telestang.github.io/BeamXP/) to convert one trim and find it in BeamNG.drive. Jump to [transform shortcuts](https://telestang.github.io/BeamXP/#hotkeys), [pairing and swapping meshes](https://telestang.github.io/BeamXP/#pairs), or [running from source](https://telestang.github.io/BeamXP/#source).
 
 1. [Download BeamXP for your platform](https://github.com/Telestang/BeamXP/releases/tag/v0.4.0.3) and launch it, or follow the source instructions under Requirements.
 2. Open the app settings and configure:
@@ -893,19 +893,7 @@ The application itself does not need to be placed in the BeamNG mods folder. Con
 
 ### Running From Source
 
-- Windows
-- Python 3.11 or newer recommended
-- Tkinter
-- BeamNG.drive installation/source vehicle content
-- Blender 4.2+ optional
-
-Install dependencies with:
-
-```powershell
-pip install -r requirements.txt
-```
-
-Then run BeamXP from source using the repository entry point.
+If the Windows executable is blocked by antivirus, [download and extract the current BeamXP source](https://github.com/Telestang/BeamXP/archive/refs/heads/texture-correction-performance.zip). Install 64-bit Python 3.11 with Tcl/Tk and pip, then double-click **Run Hand Drive Conversion Tool.bat** in the extracted folder. It sets up the Python environment on first launch. The [source setup instructions](https://telestang.github.io/BeamXP/#source) also cover running the commands yourself on Windows, Linux or WSL2.
 
 ### Linux
 
