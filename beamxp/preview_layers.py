@@ -14,7 +14,12 @@ from beamxp.preview_map_specs import MAP_SPECS, stages
 
 
 def layer_plan(recipe):
-    from beamxp.preview_materials import colour_factor, enabled
+    from beamxp.preview_materials import (
+        base_colour_multiplier,
+        colour_factor,
+        enabled,
+        stage_setting,
+    )
 
     material = recipe["material"]
     pbr = float(material.get("version") or 0) >= 1.5
@@ -44,25 +49,31 @@ def layer_plan(recipe):
         # preserve relative intensity without emulating game auto-exposure.
         if "emissiveIntensityNits" in stage:
             emissive = [value * max(0., float(stage["emissiveIntensityNits"])) / 1000 for value in emissive]
+        # 2026-12-03: Material.getField in BeamNG 0.40.6 returns these PBR
+        # defaults with or without a map. Maps multiply the authored factor.
+        metal, rough, coat, coat_rough = (0., 1., 0., 1.) if pbr else (
+            float(bool(maps[4])), 1. if maps[5] else .5, float(bool(maps[8])), 1. if maps[9] else .1)
         # 2026-10-28: materialEditor.lua uses the detail*MapStrength names;
         # defaultMat.hlsl calls these baseColorDetailFactor etc internally.
         layers.append({
             "maps": maps, "uv": uv, "formats": [formats[3], formats[11]],
-            "factor": colour_factor(stage.get("baseColorFactor") or stage.get("diffuseColor")),
-            "surface": [float(stage.get("metallicFactor", 1 if maps[4] else 0)),
-                        float(stage.get("roughnessFactor", 1 if maps[5] else .5)),
+            "factor": base_colour_multiplier(stage, pbr),
+            "surface": [float(stage_setting(stage, "metallicFactor", metal)),
+                        float(stage_setting(stage, "roughnessFactor", rough)),
                         float(stage.get("ambientOcclusionFactor", 1)), float(stage.get("normalMapStrength", 1))],
-            "coat": [float(stage.get("clearCoatFactor", 1 if maps[8] else 0)),
-                     float(stage.get("clearCoatRoughnessFactor", 1 if maps[9] else .1)),
+            "coat": [float(stage_setting(stage, "clearCoatFactor", coat)),
+                     float(stage_setting(stage, "clearCoatRoughnessFactor", coat_rough)),
                      float(stage.get("detailNormalMapStrength", 1)), float(stage.get("specularPower", 32))],
             "emission": [*emissive, float(enabled(stage.get("emissive", False)))],
             "detail": [float(stage.get(name, 1)) for name in
                        ("detailBaseColorMapStrength", "detailMetallicMapStrength", "detailRoughnessMapStrength", "detailAoMapStrength")],
             "misc": [float(stage.get("opacityFactor", 1)), *scale, float(stage.get("detailOpacityMapStrength", 1))],
-            "flags": [float(enabled(stage.get(name, default))) for name, default in
-                      (("paletteBaseColor", True), ("paletteMetallic", False), ("paletteRoughness", False), ("instanceDiffuse", False))],
-            "flags2": [float(enabled(stage.get(name, False))) for name in
-                       ("paletteClearCoat", "paletteClearCoatRoughness", "instanceEmissive", "instanceOpacity")],
+            # 2026-12-03: Materials v1.5 enables the four paint surface multipliers by
+            # default. shadergen.h.hlsl/getColorPalette applies each independently.
+            "flags": [float(enabled(stage_setting(stage, name, default))) for name, default in
+                      (("paletteBaseColor", True), ("paletteMetallic", pbr), ("paletteRoughness", pbr), ("instanceDiffuse", False))],
+            "flags2": [float(enabled(stage_setting(stage, name, default))) for name, default in
+                       (("paletteClearCoat", pbr), ("paletteClearCoatRoughness", pbr), ("instanceEmissive", False), ("instanceOpacity", False))],
             "specular": colour_factor(stage.get("specular", [1, 1, 1] if maps[16] else [.04, .04, .04])),
         })
     keys = tuple(dict.fromkeys(key for layer in layers for key in layer["maps"] if key))

@@ -7,9 +7,8 @@ from threading import Lock
 from beamxp.core.artifact_lock import preparation_lock
 from beamxp.preview_reuse import metadata_cache, metadata_key
 
-# 2026-12-01: Source rasters and composites identified by exact input pixels
-# retain their version when only the correction geometry changes.
-MATERIAL_VERSION = 11
+# 2026-12-03: Recompose PBR colour factors and restore authored paint defaults.
+MATERIAL_VERSION = 12
 _ARCHIVES = OrderedDict()
 _ARCHIVE_LOCK = Lock()
 

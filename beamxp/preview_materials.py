@@ -23,6 +23,11 @@ def enabled(value):
     return str(value).lower() in {"true", "1", "1.0"}
 
 
+def stage_setting(stage, name, default):
+    value = stage.get(name)
+    return default if value is None else value
+
+
 def colour_factor(value):
     if isinstance(value, str):
         value = value.replace(",", " ").split()
@@ -30,6 +35,16 @@ def colour_factor(value):
         return (1.0, 1.0, 1.0, 1.0)
     result = tuple(float(v) for v in value[:4])
     return result if len(result) == 4 else (*result, 1.0)
+
+
+def base_colour_multiplier(stage, pbr):
+    factor = colour_factor(stage.get("baseColorFactor") or stage.get("diffuseColor"))
+    if not pbr:
+        return factor
+    # 2026-12-03: BeamNG 0.40.6 bakeShapeMaterialsPBR calibrates authored
+    # RGB to linear as x^2.2. A (.25, .5, .75) factor bakes to (61, 128, 193)
+    # after the sRGB output transfer in shadergen/permutations.h.hlsl.
+    return (*(max(0., channel) ** 2.2 for channel in factor[:3]), factor[3])
 
 
 def srgb_to_linear(values):
@@ -83,9 +98,9 @@ def compose_material(material, read, paints=None):
         if pbr:
             layer[:, :, :3] = srgb_to_linear(layer[:, :, :3])
             layer[:, :, 3] = 1
-        factor = np.asarray(colour_factor(stage.get("baseColorFactor") or stage.get("diffuseColor")), np.float32)
+        factor = np.asarray(base_colour_multiplier(stage, pbr), np.float32)
         layer *= np.array([*factor[:3], 1 if pbr else factor[3]], np.float32)
-        if palette is not None and (not pbr or enabled(stage.get("paletteBaseColor", True))):
+        if palette is not None and (not pbr or enabled(stage_setting(stage, "paletteBaseColor", True))):
             # 2026-10-27: shadergen.h.hlsl/getColorPalette normalises RGB
             # weights, uses alpha as paint coverage, and leaves the rest white.
             # PBR palette colours are sRGB -> linear; alphaDouble affects only A.

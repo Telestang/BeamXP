@@ -39,6 +39,14 @@ def draw(renderer, materials, stock=True):
     return np.asarray(renderer.render(200, 200, **CAMERA, show_stock=stock, show_textures=True)).astype(float)
 
 
+def test_solid_pbr_colour_renders_like_its_native_baked_texture(textured_renderer):
+    renderer, _ = textured_renderer
+    # 2026-12-03: Measured with BeamNG 0.40.6 bakeShapeMaterialsPBR.
+    solid = material({"baseColorFactor": [42 / 255, 43 / 255, 45 / 255, 1]}, {})
+    baked = material({"baseColorMap": "swatch"}, {"swatch": [37, 39, 41, 255]})
+    np.testing.assert_allclose(draw(renderer, [solid]), draw(renderer, [baked]), atol=2)
+
+
 def test_display_reads_the_same_way_on_both_layouts(textured_renderer):
     renderer, _ = textured_renderer
     scene = renderer.textures.scene
@@ -111,14 +119,16 @@ def test_normal_map_and_authored_normal_change_lighting_without_changing_albedo(
                                         ("clearCoatMap", [255]*4)])
 def test_lighting_companions_affect_render(textured_renderer, field, color):
     renderer, _ = textured_renderer
-    stage = {"baseColorFactor": [.2, .25, .3, 1], "emissiveFactor": [0, 0, 0]}
-    if field == "roughnessMap":
+    stage = {"baseColorFactor": [.2, .25, .3, 1], field: "map"}
+    if field in ("metallicMap", "roughnessMap"):
         stage["metallicFactor"] = 1
-    before = draw(renderer, [material(stage, {})])
-    after_stage = {**stage, field: "map"}
-    if field == "emissiveMap":
-        after_stage["emissiveFactor"] = [1, 1, 1]
-    after = draw(renderer, [material(after_stage, {"map": color})])
+    elif field == "clearCoatMap":
+        stage.update(clearCoatFactor=1, clearCoatRoughnessFactor=.1)
+    elif field == "emissiveMap":
+        stage["emissiveFactor"] = [1, 1, 1]
+    baseline = [255] * 4 if field in ("roughnessMap", "ambientOcclusionMap") else [0, 0, 0, 255]
+    before = draw(renderer, [material(stage, {"map": baseline})])
+    after = draw(renderer, [material(stage, {"map": color})])
     assert np.abs(before[70:130, 70:130] - after[70:130, 70:130]).mean() > 1
 
 
@@ -279,9 +289,37 @@ def test_authored_normal_seams_are_preserved_and_transformed(tmp_path):
     assert {tuple(n) for n in scene.normals_converted} == {(0, 0, 1), (0, -1, 0)}
 
 
+@pytest.mark.parametrize("version, expected", [(1, 0), (1.5, 1)])
+def test_default_paint_surface_flags_follow_material_version(version, expected):
+    recipe = {"material": {"version": version, "activeLayers": 2, "Stages": [
+        {"colorPaletteMap": "mask", "paletteClearCoat": None},
+        {"colorPaletteMap": "mask", "paletteRoughness": False, "paletteClearCoatRoughness": "0"},
+    ]}, "maps": {}}
+    base, override = layer_plan(recipe)["layers"]
+    assert base["flags"] == [1, expected, expected, 0]
+    assert base["flags2"] == [expected, expected, 0, 0]
+    assert override["flags"] == [1, expected, 0, 0]
+    assert override["flags2"] == [expected, 0, 0, 0]
+
+
+@pytest.mark.parametrize("version, bare, mapped", [
+    (1, (0, .5, 0, .1), (1, 1, 1, 1)),
+    (1.5, (0, 1, 0, 1), (0, 1, 0, 1)),
+])
+def test_material_factors_with_and_without_maps(version, bare, mapped):
+    maps = {name: "channel" for name in ("metallicMap", "roughnessMap", "clearCoatMap", "clearCoatRoughnessMap")}
+    recipe = {"material": {"version": version, "activeLayers": 3, "Stages": [
+        {"metallicFactor": None}, maps,
+        {**maps, "metallicFactor": .7, "roughnessFactor": 0, "clearCoatFactor": 1, "clearCoatRoughnessFactor": .2},
+    ]}, "maps": {"channel": {"key": "map"}}}
+    layers = layer_plan(recipe)["layers"]
+    assert [tuple(layer["surface"][:2] + layer["coat"][:2]) for layer in layers] == [
+        bare, mapped, (.7, 0, 1, .2)]
+
+
 def test_paint_surface_properties_only_affect_palette_coverage(textured_renderer):
     renderer, _ = textured_renderer
-    stage = {"baseColorFactor": [.3]*4, "colorPaletteMap": "mask", "paletteMetallic": True, "metallicFactor": 1}
+    stage = {"baseColorFactor": [.3]*4, "colorPaletteMap": "mask", "metallicFactor": 1}
     for alpha in (0, 255):
         source = material(stage, {"mask": [255, 0, 0, alpha]})
         source["recipe"]["paint_surface"] = [[.5, 0, 0, 0]] * 3

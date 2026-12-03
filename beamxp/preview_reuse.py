@@ -31,12 +31,13 @@ def texture_work_identity(scene, prepared=None):
 
 def correction_settings():
     from beamxp.corrected_preview import PREVIEW_VERSION
+    from beamxp.preview_material_cache import MATERIAL_VERSION
     from mesh_segmentation_transform import mirror_texture_for_rhd as rhd
     from mesh_segmentation_transform.correction_work_cache import WORK_VERSION
     from mesh_segmentation_transform.glyph_evidence_cache import CACHE_VERSION
     from mesh_segmentation_transform.prepared_correction import PREPARATION_VERSION
 
-    return json.dumps([PREVIEW_VERSION, PREPARATION_VERSION, WORK_VERSION, CACHE_VERSION, asdict(rhd.DEFAULT_RHD_CONFIG),
+    return json.dumps([PREVIEW_VERSION, MATERIAL_VERSION, PREPARATION_VERSION, WORK_VERSION, CACHE_VERSION, asdict(rhd.DEFAULT_RHD_CONFIG),
                        asdict(rhd.DEFAULT_CONFIG), asdict(rhd.DEFAULT_RELIEF_DETECTION_CONFIG),
                        asdict(rhd.DEFAULT_GLYPH_LAB_CONFIG)], sort_keys=True)
 

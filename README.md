@@ -2,9 +2,9 @@
 
 BeamXP builds OEM-quality right-hand-drive conversions for BeamNG.drive, from a single race car to an entire model range. It converts the cockpit, controls and supporting hardware together, so the finished car looks and drives like a factory right-hand-drive variant. It works with stock vehicles and compatible mods, and can also convert right-hand-drive vehicles to left-hand drive.
 
-**Get BeamXP for Windows** · [Microsoft Store](https://apps.microsoft.com/detail/9msncq8zhp84) · [Download the v0.4.0.2 Windows ZIP](https://github.com/Telestang/BeamXP/releases/download/v0.4.0.2/BeamXP-0.4.0.2-windows.zip)
+**Get BeamXP for Windows** · [Microsoft Store](https://apps.microsoft.com/detail/9msncq8zhp84) · [Download the v0.4.0.3 Windows ZIP](https://github.com/Telestang/BeamXP/releases/download/v0.4.0.3/BeamXP-0.4.0.3-windows.zip)
 
-**Linux x86-64** · [Download the Ubuntu installer or portable archive](https://github.com/Telestang/BeamXP/releases/tag/v0.4.0.2) · [Installation instructions](#running-on-linux)
+**Linux x86-64** · [Download the Ubuntu installer or portable archive](https://github.com/Telestang/BeamXP/releases/tag/v0.4.0.3) · [Installation instructions](#running-on-linux)
 
 The Microsoft Store release is well behind current development, and an update is expected soon.
 
@@ -53,11 +53,11 @@ Design EU, US or Japanese plates with independent front and rear artwork, your o
 
 ## Running on Linux
 
-The Linux packages include Python and Tk. On Ubuntu 24.04 x86-64, open the `.deb` with your software installer, then choose **BeamXP** from the applications menu. To install the GitHub download from a terminal, run `sudo apt install ./beamxp_0.4.0.2_amd64.deb` from the download directory.
+The Linux packages include Python and Tk. On Ubuntu 24.04 x86-64, open the `.deb` with your software installer, then choose **BeamXP** from the applications menu. To install the GitHub download from a terminal, run `sudo apt install ./beamxp_0.4.0.3_amd64.deb` from the download directory.
 
-For a portable copy, extract `BeamXP-0.4.0.2-linux-x86_64.tar.gz` and run `./BeamXP/BeamXP`. Keep the adjacent `_internal` directory with the executable. On first launch, select the game’s `content/vehicles` and mods folders. **Build + Install** writes the converted mod to that folder. The in-game test launcher currently looks for the Windows BeamNG executable.
+For a portable copy, extract `BeamXP-0.4.0.3-linux-x86_64.tar.gz` and run `./BeamXP/BeamXP`. Keep the adjacent `_internal` directory with the executable. On first launch, select the game’s `content/vehicles` and mods folders. **Build + Install** writes the converted mod to that folder. The in-game test launcher currently looks for the Windows BeamNG executable.
 
-To build both packages from a source checkout, run `python3 packaging/build_linux.py 0.4.0.2` on x86-64 Linux or WSL2. The build needs Python 3.11 or newer with Tkinter, venv and pip, plus GNU tar, binutils and dpkg. The packages are written to `release/`.
+To build both packages from a source checkout, run `python3 packaging/build_linux.py 0.4.0.3` on x86-64 Linux or WSL2. The build needs Python 3.11 or newer with Tkinter, venv and pip, plus GNU tar, binutils and dpkg. The packages are written to `release/`.
 
 ## Running from source
 

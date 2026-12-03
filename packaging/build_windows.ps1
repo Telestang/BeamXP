@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.4.0.2",
+    [string]$Version = "0.4.0.3",
     # Signs the MSIX with this certificate (Cert:\CurrentUser\My thumbprint).
     # Left empty the package is packed unsigned, which installs in developer
     # mode with: Add-AppxPackage -Path <msix> -AllowUnsigned
@@ -24,7 +24,7 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 python -m pip install "pyinstaller>=6.0.0"
 
-python -m PyInstaller --noconfirm --clean ".\packaging\BeamXP.spec"
+python -m PyInstaller --noconfirm --clean ".\packaging\BeamXP.spec" -- --windows-version $Version
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller failed with exit code $LASTEXITCODE"
 }

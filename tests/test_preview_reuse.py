@@ -208,6 +208,27 @@ def test_legacy_ready_metadata_remains_readable(tmp_path, monkeypatch):
     assert set(restored.bundles) == {preview_reuse.job_signature(job, prepared) for job in jobs}
 
 
+def test_reopen_rejects_completed_materials_from_an_older_renderer(tmp_path, monkeypatch):
+    from beamxp import preview_material_cache
+
+    path = tmp_path / "car.zip"
+    path.touch()
+    context, scene = SimpleNamespace(source_zip=path), scene_for(path)
+    cache = WorkCache(tmp_path / "metadata")
+    monkeypatch.setattr(preview_reuse, "metadata_cache", lambda: cache)
+    monkeypatch.setattr(preview_reuse, "_READY", None)
+    monkeypatch.setattr(preview_reuse, "_HISTORY", preview_reuse.OrderedDict())
+    prepared = prepared_for(path)
+    jobs = corrected_preview.request_jobs(scene)
+    with monkeypatch.context() as older:
+        older.setattr(preview_material_cache, "MATERIAL_VERSION", preview_material_cache.MATERIAL_VERSION - 1)
+        preview_reuse.remember_preview(context, scene, preview_reuse.archive_stamps([path]), prepared, prepared,
+                                       jobs, [{"geometry": [], "maps": []}])
+    preview_reuse._READY = None
+    preview_reuse._HISTORY.clear()
+    assert preview_reuse.ready_preview(context, scene) is None
+
+
 @pytest.mark.parametrize("change", ["shared", "prop", "glyphs", "paint", "override", "uv", "steering", "source", "archive", "context", "settings"])
 def test_actual_texture_inputs_invalidate_placement_reuse(ready, change, monkeypatch):
     context, scene, path = ready

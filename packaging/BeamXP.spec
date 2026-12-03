@@ -1,5 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -7,6 +9,32 @@ from pathlib import Path
 ROOT = Path(SPECPATH).parent
 sys.path.insert(0, str(ROOT))
 from beamxp.plates.bundled_fonts import bundled_font_datas
+
+arguments = argparse.ArgumentParser()
+arguments.add_argument("--windows-version")
+public_version = arguments.parse_args().windows_version
+exe_version = None
+if sys.platform == "win32" and public_version:
+    from PyInstaller.utils.win32 import versioninfo
+
+    core_version = re.split(r"[-+]", public_version, maxsplit=1)[0]
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,3}", core_version):
+        arguments.error("Windows version must have one to four numeric components")
+    components = tuple(map(int, core_version.split(".")))
+    if max(components) > 65535:
+        arguments.error("Windows version components must fit in 16 bits")
+    numeric_version = components + (0,) * (4 - len(components))
+    strings = {"FileDescription": "BeamXP", "FileVersion": public_version,
+               "OriginalFilename": "BeamXP.exe", "ProductName": "BeamXP", "ProductVersion": public_version}
+    exe_version = versioninfo.VSVersionInfo(
+        ffi=versioninfo.FixedFileInfo(filevers=numeric_version, prodvers=numeric_version),
+        kids=[
+            versioninfo.StringFileInfo([versioninfo.StringTable("040904B0", [
+                versioninfo.StringStruct(key, value) for key, value in strings.items()
+            ])]),
+            versioninfo.VarFileInfo([versioninfo.VarStruct("Translation", [0x0409, 1200])]),
+        ],
+    )
 
 # 2026-12-01: Permission to ship UKNumberPlate.ttf covers packaged Windows apps.
 font_datas = bundled_font_datas() if sys.platform == "win32" else []
@@ -67,6 +95,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="BeamXP",
+    version=exe_version,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

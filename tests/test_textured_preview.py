@@ -67,15 +67,15 @@ def test_material_layers_factors_and_alpha_channel():
     assert (maps["base"][:, :, 0] == 200).all()
 
 
-def test_opacity_only_pbr_material_keeps_mask_resolution_and_linear_factor():
+def test_pbr_solid_colour_matches_native_bake_and_keeps_opacity_mask():
     mask = np.full((16, 32, 4), (255, 0, 0, 255), np.uint8)
     mask[:, :8, 0] = 0
     pixels, _cutoff, _translucent = compose_material(
         {"version": 1.5, "alphaTest": True,
-         "Stages": [{"baseColorFactor": [.214, .214, .214, .1], "opacityMap": "mask"}]},
+         "Stages": [{"baseColorFactor": [.25, .5, .75, .1], "opacityMap": "mask"}]},
         {"mask": mask}.get)
     assert pixels.shape == mask.shape
-    np.testing.assert_allclose(pixels[0, 10, :3], [127, 127, 127], atol=1)
+    np.testing.assert_allclose(pixels[0, 10, :3], [61, 128, 193], atol=1)
     assert not pixels[:, :8, 3].any()
     assert (pixels[:, 8:, 3] == 255).all()
 

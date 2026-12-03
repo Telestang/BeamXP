@@ -61,6 +61,9 @@ def test_palette_paint_only_layer_and_coverage_are_not_skipped():
     np.testing.assert_allclose(pixels[0, 1, :3], [255, 0, 0], atol=1)
     np.testing.assert_allclose(pixels[0, 2, :3], [0, 255, 0], atol=1)
     np.testing.assert_allclose(pixels[0, 3, :3], [255, 255, 255], atol=1)
+    material["Stages"][1]["paletteBaseColor"] = None
+    defaulted, _, _ = compose_material(material, {"palette": palette}.get, colors)
+    np.testing.assert_array_equal(defaulted, pixels)
     material["Stages"][1]["paletteBaseColor"] = False
     untinted, _, _ = compose_material(material, {"palette": palette}.get, colors)
     np.testing.assert_allclose(untinted[:, :, :3], 255, atol=1)
