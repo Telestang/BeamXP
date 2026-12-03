@@ -32,7 +32,7 @@ The old **39 trims in 4 minutes 30 seconds** figure is no longer used as a bench
 
 ## Quick Start
 
-Follow the [illustrated BeamXP Quick Start Guide](https://telestang.github.io/BeamXP/) to convert one trim and find it in BeamNG.drive. Jump to [transform shortcuts](https://telestang.github.io/BeamXP/#hotkeys), [pairing and swapping meshes](https://telestang.github.io/BeamXP/#pairs), or [running from source](https://telestang.github.io/BeamXP/#source).
+Start with the [step-by-step Cherrier Ardente walkthrough](https://telestang.github.io/BeamXP/ardente.html) to build your first right-hand-drive conversion. The [conversion guide](https://telestang.github.io/BeamXP/) covers the controls and more advanced Percheron examples. Jump to [transform shortcuts](https://telestang.github.io/BeamXP/#hotkeys), [pairing and swapping meshes](https://telestang.github.io/BeamXP/#pairs), or [running from source](https://telestang.github.io/BeamXP/#source).
 
 1. [Download BeamXP for your platform](https://github.com/Telestang/BeamXP/releases/tag/v0.4.0.3) and launch it, or follow the source instructions under Requirements.
 2. Open the app settings and configure:
