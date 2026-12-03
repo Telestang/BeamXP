@@ -21,10 +21,12 @@ class PreviewDiagnostics(ttk.Frame):
         scroll = ttk.Scrollbar(self, orient="vertical", command=self.text.yview)
         scroll.grid(row=0, column=1, sticky="ns")
         self.text.configure(yscrollcommand=scroll.set)
+        self.actions = ttk.Frame(self)
+        self.actions.grid(row=0, column=2, padx=(6, 0), sticky='n')
 
     def add_action(self, text, command):
-        button = ttk.Button(self, text=text, command=command, state='disabled')
-        button.grid(row=0, column=2, padx=(6, 0), sticky='n')
+        button = ttk.Button(self.actions, text=text, command=command, state='disabled')
+        button.grid(row=0, column=0, sticky='w')
         return button
 
     def attach(self, key, variable, *, enabled=None):

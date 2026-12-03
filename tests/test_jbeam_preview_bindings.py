@@ -2,13 +2,16 @@
 
 import copy
 from dataclasses import replace
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from test_jbeam_structures import NODE_HEADER, context_for
 
 from beamxp import hand_drive_core as core
 from beamxp.jbeam_preview import from_plan
 from beamxp.jbeam_preview_bindings import describe
+from beamxp.jbeam_preview_scope import scope_to_scene
 from beamxp.jbeam_preview_status import coverage_text
 from beamxp.jbeam_structures import StructurePlan, _read_graph
 
@@ -90,6 +93,26 @@ def test_final_group_membership_and_row_edits_are_used():
     result, _ = describe(core, nodes, rows, plan)
     assert result['body']['status'] == 'jbeam-bound'
     assert '3 JBeam' in result['body']['reason']
+
+
+def test_converted_overlay_follows_rebound_groups_and_prop_frames():
+    _, nodes, rows, plan = fixture(axle=True)
+    for row in rows:
+        if row.effective.get('mesh') == 'body':
+            plan.edits[row.key] = {1: ['live_axle']}
+        elif row.effective.get('mesh') == 'needle':
+            plan.edits[row.key] = {2: 't1', 3: 't2', 4: 't3'}
+        elif row.section == 'nodes' and row.effective.get('id') == 't3':
+            plan.edits[row.key] = {len(row.header): {'group': 'separate'}}
+    model = from_plan(core, nodes, rows, plan, [], modes={'body': core.MODE_TRANSLATE, 'needle': core.MODE_TRANSLATE})
+    vertices = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]])
+    scene = SimpleNamespace(verts_stock=vertices, verts_converted=vertices, triangles=np.array([[0, 1, 2]]),
+                            groups={name: [(0, 1, 0, 3)] for name in ('body', 'needle')})
+    for preview in (model, scope_to_scene(model, scene)):
+        assert set(preview.drawing(['body'])['names']) == {'t1', 't2'}
+        assert set(preview.drawing(['needle'])['names']) == {'t1', 't2', 't3'}
+        assert set(preview.drawing(['body'], original=True)['names']) == {'a', 'b', 'c'}
+        assert set(preview.drawing(['needle'], original=True)['names']) == {'a', 'b', 'c'}
 
 
 @pytest.mark.parametrize('status', ['visual-only', 'separate', 'existing', 'prop-visual'])

@@ -20,7 +20,7 @@ def replace_references(value, aliases):
 
 
 def share_equivalent_parts(bodies, identities, baked_specs, *, selected_ids=None, counterpart_names=None,
-                           selected_uses=None, configuration_variables=None):
+                           selected_uses=None, configuration_variables=None, linked_bakes=()):
     """Return shared counterparts and references without discarding active physics.
 
     2026-10-23: Compare complete decoded bodies within one source part/hand.
@@ -127,6 +127,12 @@ def share_equivalent_parts(bodies, identities, baked_specs, *, selected_ids=None
             aliases[name] = target
         retained_names.difference_update(aliases)
 
+    # 2026-12-02: A trigger can highlight a bake drawn by a different clone.
+    # When equivalent receiver clones share, their highlights and rendered
+    # rows must agree on the same emitted bake even across configurations.
+    linked = {bake_names[name] for name in linked_bakes if name in bake_names}
+    references = {name: canonical for name, canonical in bake_names.items() if canonical in linked and name != canonical}
+    references.update(aliases)
     # 2026-10-23: Replace complete string tokens only; a part id can also be
     # a prefix of a mesh/node id and those references must remain untouched.
     def rewrite(body):
@@ -136,8 +142,8 @@ def share_equivalent_parts(bodies, identities, baked_specs, *, selected_ids=None
                 name = json.loads(match.group(0))
             except json.JSONDecodeError:
                 continue
-            if name in aliases:
-                body = body[:match.start()] + json.dumps(aliases[name]) + body[match.end():]
+            if name in references:
+                body = body[:match.start()] + json.dumps(references[name]) + body[match.end():]
         return body
 
     retained = [rewrite(body) for name, body in original_bodies.items() if name in retained_names]

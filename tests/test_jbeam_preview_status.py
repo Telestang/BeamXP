@@ -84,6 +84,7 @@ def test_selection_updates_status_immediately_and_hover_restore_reuses_summary(m
     viewer.renderer = SimpleNamespace(structures=SimpleNamespace(model=model))
     viewer.selected_ids, viewer.visible_ids = set(), None
     viewer.show_structures = True
+    viewer.show_stock = viewer.show_proposals = False
     viewer.structure_status_var = SimpleNamespace(set=Mock())
     summary = Mock(wraps=coverage_text)
     monkeypatch.setattr(jbeam_preview_status, 'coverage_text', summary)
@@ -94,6 +95,14 @@ def test_selection_updates_status_immediately_and_hover_restore_reuses_summary(m
     viewer.set_selected_ids({'unknown'})
     assert 'no physical assessment' in viewer.structure_status_var.set.call_args.args[0]
     assert summary.call_count == 2
+    viewer.proposals_var = SimpleNamespace(get=lambda: True)
+    viewer.request_render = Mock()
+    viewer._toggle_proposals()
+    assert 'Proposed JBeam positions' in viewer.structure_status_var.set.call_args.args[0]
+    viewer.stock_var = SimpleNamespace(get=lambda: True)
+    viewer._toggle_stock()
+    assert 'Proposals on original JBeam' in viewer.structure_status_var.set.call_args.args[0]
+    assert summary.call_count == 4
 
 
 def test_relocated_preview_selection_uses_its_controlling_rows_result():
@@ -103,6 +112,7 @@ def test_relocated_preview_selection_uses_its_controlling_rows_result():
     viewer.scene = SimpleNamespace(alias_to_mesh={'instance': 'left'}, pick_to_row={'left': 'right'})
     viewer.renderer = SimpleNamespace(structures=SimpleNamespace(model=model))
     viewer.selected_ids, viewer.visible_ids = {'instance', 'right'}, None
+    viewer.show_stock = viewer.show_proposals = False
     viewer.structure_status_var = SimpleNamespace(set=Mock())
     viewer._structure_legend()
     text = viewer.structure_status_var.set.call_args.args[0]

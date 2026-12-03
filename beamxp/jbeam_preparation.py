@@ -17,7 +17,7 @@ from beamxp.jbeam_structure_tolerance import StructureTolerance
 
 # 2026-11-15: Validate static global lights per instance and scalar latch modifiers.
 # 2026-11-15: Re-evaluate assemblies blocked only by mirrored reference corners.
-VERSION = 20  # 2026-11-29: Recalibrate translated hydro-driven sliders on stationary rails.
+VERSION = 21  # 2026-12-02: Re-evaluate latch frames with fixed counterpart anchors.
 _UNSET = object()
 
 

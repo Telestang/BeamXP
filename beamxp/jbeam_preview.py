@@ -30,17 +30,21 @@ class StructurePreview:
     outcomes: dict | None = None
     display_nodes: dict | None = None
     original_display_nodes: dict | None = None
+    converted_bindings: dict | None = None
+    physical_display_nodes: dict | None = None
+    physical_positions: dict | None = None
+    physical_beams: list | None = None
 
-    def drawing(self, selection=(), original=False, visible=None):
+    def drawing(self, selection=(), original=False, visible=None, *, show_proposals=False):
         meshes = set(self.bindings) if self.inspected_meshes is None else set(self.inspected_meshes)
         if selection:
             meshes &= set(selection)
         if visible is not None:
             meshes &= set(visible)
-        key = frozenset(meshes), bool(original)
+        key = frozenset(meshes), bool(original), bool(show_proposals)
         cache = self.__dict__.setdefault('_drawings', OrderedDict())
         if key not in cache:
-            cache[key] = self._drawing(meshes, original)
+            cache[key] = self._drawing(meshes, original, show_proposals)
             while len(cache) > 8:
                 cache.popitem(last=False)
         cache.move_to_end(key)
@@ -49,7 +53,12 @@ class StructurePreview:
     @cached_property
     def _beam_neighbours(self):
         result = []
-        for beams in (self.beams, self.accepted_beams):
+        for beams in (self.beams, self.accepted_beams, self.physical_beams):
+            if beams is None:
+                continue
+            if result and beams is self.beams:
+                result.append(result[0])
+                continue
             neighbours = defaultdict(set)
             for a, b in beams:
                 neighbours[a].add(b)
@@ -57,12 +66,19 @@ class StructurePreview:
             result.append(dict(neighbours))
         return result
 
-    def _drawing(self, meshes, original):
+    def _drawing(self, meshes, original, show_proposals):
         local = self.bindings if self.local_nodes is None else self.local_nodes
         accepted_scope = local if self.accepted_nodes is None else self.accepted_nodes
         display_scope = self.original_display_nodes if original else self.display_nodes
         if display_scope is not None:
             accepted_scope = display_scope
+        physical_scope = self.original_display_nodes if original else self.physical_display_nodes
+        if physical_scope is None:
+            physical_scope = self.bindings if original or self.converted_bindings is None else self.converted_bindings
+            if display_scope is not None:
+                physical_scope = display_scope
+        positions = self.accepted if show_proposals or self.physical_positions is None else self.physical_positions
+        beam_index = 0 if original else 1 if show_proposals or self.physical_beams is None else 2
         layers = []
         moving = defaultdict(set)
         destinations = defaultdict(set)
@@ -94,11 +110,12 @@ class StructurePreview:
                 # 2026-11-14: A rejected assembly can depend on remote or
                 # stationary nodes. Only the local, actually transformed
                 # endpoint is a red marker; never spread red through a beam.
-                if proposed and moved and name in proposal['nodes'] and name in evidence:
+                attempted_move = proposed and tuple(proposal['targets'][name]) != self.source[name]
+                if attempted_move and name in proposal['nodes'] and name in evidence:
                     messages.add(proposal['reason'])
                     if len(destinations[name]) > 1:
                         messages.add('Selected transforms propose different positions for this shared node.')
-                color = PROPOSED if proposed and moved else ACCEPTED if moved else UNCHANGED
+                color = PROPOSED if show_proposals and attempted_move else ACCEPTED if moved else UNCHANGED
                 key = name, position
                 if proposed:
                     proposal_messages[key].add(proposal['reason'])
@@ -119,14 +136,20 @@ class StructurePreview:
                     lines.add(tuple(sorted((pa, pb))))
 
         for mesh in sorted(meshes):
-            names = set(accepted_scope.get(mesh, ())) - moving[mesh]
-            add_layer(names, self.accepted, self._beam_neighbours[0 if original else 1])
+            names = (set(accepted_scope.get(mesh, ())) - moving[mesh] if show_proposals
+                     else set(physical_scope.get(mesh, ())))
+            add_layer(names, positions, self._beam_neighbours[beam_index])
         for mesh, names, proposal, evidence in layers:
+            if not show_proposals:
+                # 2026-12-02: A rejected mesh move can cover a whole parent cage.
+                # Mark its evidence at the emitted node and keep the emitted beams.
+                add_layer(names.intersection(physical_scope.get(mesh, ())), positions, {}, proposal, evidence)
+                continue
             # 2026-11-16: Keep beams to stationary members of the same binding.
             # Surface proximity controls rejection markers, not cage coverage.
             names |= set(accepted_scope.get(mesh, ())) - moving[mesh]
-            positions = {n: proposal['targets'].get(n, self.accepted[n]) for n in names}
-            add_layer(names, positions, self._beam_neighbours[0], proposal, evidence)
+            targets = {n: proposal['targets'].get(n, self.accepted[n]) for n in names}
+            add_layer(names, targets, self._beam_neighbours[0], proposal, evidence)
         point_rows = [(position, color, name, ' '.join(sorted(messages)))
                       for (name, position), (color, messages) in points.items()]
         point_rows.sort(key=lambda item: (bool(item[3]), item[2], item[0]))
@@ -186,7 +209,16 @@ def _with_pipe_plan(core, nodes, rows, plan, exhaust_plan):
     return combined, corrected
 
 
-def from_plan(core, nodes, rows, plan, attempts, *, notes=(), modes=None, exhaust_plan=None):
+def _beam_ends(row, edits, source):
+    if edits:
+        refs = tuple(edits.get(i, row.effective[key]) for i, key in enumerate(row.header)
+                     if key.split(':', 1)[0] in {'id1', 'id2'})
+        if len(refs) == 2 and all(n in source for n in refs):
+            return refs
+    return tuple(row.refs)
+
+
+def from_plan(core, nodes, rows, plan, attempts, *, notes=(), modes=None, exhaust_plan=None, apply_structure=True):
     from beamxp.jbeam_structure_assessment import visual_only_meshes
     from beamxp.jbeam_structure_bindings import groups_for
 
@@ -197,6 +229,10 @@ def from_plan(core, nodes, rows, plan, attempts, *, notes=(), modes=None, exhaus
     groups = groups_for(nodes)
     bindings = defaultdict(set)
     beams, accepted_beams = [], []
+    # 2026-12-02: The diagnostic planner can run with physical fixes disabled.
+    # An independently applied pipe correction still contributes its own edits.
+    pipe_only = not apply_structure and exhaust_plan is not None
+    physical_beams = [] if pipe_only else None
     for row in rows:
         mesh = row.effective.get('mesh')
         if row.section == 'flexbodies' and isinstance(mesh, str):
@@ -205,10 +241,9 @@ def from_plan(core, nodes, rows, plan, attempts, *, notes=(), modes=None, exhaus
             bindings[mesh].update(n for n in row.refs if n in source)
         if row.section in {'beams', 'hydros'} and len(row.refs) == 2 and all(n in source for n in row.refs):
             beams.append(tuple(row.refs))
-            edits = plan.edits.get(row.key, {})
-            refs = [edits.get(i, row.effective[key]) for i, key in enumerate(row.header)
-                    if key.split(':', 1)[0] in {'id1', 'id2'}]
-            accepted_beams.append(tuple(refs) if len(refs) == 2 and all(n in source for n in refs) else tuple(row.refs))
+            accepted_beams.append(_beam_ends(row, plan.edits.get(row.key), source))
+            if pipe_only:
+                physical_beams.append(_beam_ends(row, exhaust_plan.structure.edits.get(row.key), source))
     unresolved = visual_only_meshes(plan)
     unresolved -= {mesh for mesh, evidence in getattr(plan, 'visual_support', {}).items()
                    if evidence['basis'] == 'accepted'}
@@ -258,14 +293,26 @@ def from_plan(core, nodes, rows, plan, attempts, *, notes=(), modes=None, exhaus
     from beamxp.jbeam_preview_status import outcomes_for
 
     outcomes = outcomes_for(plan, proposals)
-    support, declared = describe(core, nodes, rows, plan)
+    converted_bindings = {}
+    support, declared = describe(core, nodes, rows, plan, converted_bindings=converted_bindings)
     for mesh, result in support.items():
         outcomes.setdefault(mesh, result)
     for mesh, names in declared.items():
         bindings[mesh].update(names)
+    physical_positions = None
+    if not apply_structure:
+        physical_positions = source
+        if pipe_only:
+            physical_positions = {**source, **{n: tuple(p) for n, p in exhaust_plan.structure.positions.items()}}
+            converted_bindings = {}
+            describe(core, nodes, rows, exhaust_plan.structure, converted_bindings=converted_bindings)
+        else:
+            physical_beams = beams
+            converted_bindings = dict(bindings)
     return StructurePreview(source, {**source, **{n: tuple(p) for n, p in plan.positions.items()}},
                             beams, accepted_beams, dict(bindings), proposals, tuple(notes), inspected_meshes=inspected,
-                            outcomes=outcomes)
+                            outcomes=outcomes, converted_bindings=converted_bindings if not plan.graph_errors else None,
+                            physical_positions=physical_positions, physical_beams=physical_beams)
 
 
 def prepare(core, context, conversion, config, check=lambda: None, *, scene=None):
@@ -295,7 +342,8 @@ def prepare(core, context, conversion, config, check=lambda: None, *, scene=None
         # schema; the completed physical edits remain valid and reusable.
         pipe_key = (identity((vars(exhaust_plan.structure), [(pipe.mesh, pipe.owner) for pipe in plans(exhaust_plan)]))
                     if exhaust_plan is not None else None)
-        key = key, tuple(getattr(inputs, 'structural_fallbacks', ())), pipe_key, 'pipe-coverage-v1'
+        apply_structure = enabled and preparation_error is None
+        key = key, tuple(getattr(inputs, 'structural_fallbacks', ())), pipe_key, apply_structure
         cache = getattr(context, '_jbeam_preview_cache', {})
         if key in cache:
             output = cache[key]
@@ -315,7 +363,8 @@ def prepare(core, context, conversion, config, check=lambda: None, *, scene=None
             notes.append('Some selected JBeam parts could not be resolved.')
         if set(excluded) - (exhaust_plan.structure.required_parts if exhaust_plan is not None else set()):
             notes.append('Separately managed parts retain their source nodes in this diagnostic view.')
-        output = from_plan(core, nodes, rows, plan, attempts, notes=notes, modes=modes, exhaust_plan=exhaust_plan)
+        output = from_plan(core, nodes, rows, plan, attempts, notes=notes, modes=modes,
+                           exhaust_plan=exhaust_plan, apply_structure=apply_structure)
         cache[key] = output
         while len(cache) > 4:
             cache.pop(next(iter(cache)))
@@ -326,7 +375,7 @@ def prepare(core, context, conversion, config, check=lambda: None, *, scene=None
     diagnostic_recipe = conversion if enabled else {**conversion, 'fixJbeamStructures': True}
     preparation_error = None
     try:
-        authored, exhaust_plan, seats = prepare_support(core, context, diagnostic_recipe, config, inputs=inputs, check=check)
+        authored, exhaust_plan, seats = prepare_support(core, context, conversion, config, inputs=inputs, check=check)
         prepared = prepare_config_structure(core, context, diagnostic_recipe, config, inputs=inputs,
                                             authored_parts=authored, exhaust_plan=exhaust_plan, seat_bodies=seats,
                                             cancel_check=check, planner=planner)
@@ -356,13 +405,12 @@ def prepare(core, context, conversion, config, check=lambda: None, *, scene=None
         from beamxp.exhaust.settings import selected_meshes
         modes.update({mesh: core.MODE_MIRROR for mesh in selected_meshes(conversion.get('exhaustReroute'))})
         output = from_plan(core, nodes, rows, prepared.plan, getattr(prepared.plan, 'fallback_attempts', ()),
-                           modes=modes, exhaust_plan=exhaust_plan)
+                           modes=modes, exhaust_plan=exhaust_plan, apply_structure=enabled and preparation_error is None)
     check()
     if preparation_error is not None and output is not None:
-        output = replace(output, notes=('Pipe correction failed; showing supporting JBeam proposals only. '
-                                        + preparation_error, *output.notes))
+        output = replace(output, notes=('Pipe correction failed. ' + preparation_error, *output.notes))
     if not enabled and output is not None:
-        output = replace(output, notes=('JBeam fixes are disabled; this view shows proposals only.', *output.notes))
+        output = replace(output, notes=('JBeam structure fixes are disabled.', *output.notes))
     if output is not None and scene is not None:
         from beamxp.jbeam_preview_scope import scope_to_scene
         output = scope_to_scene(output, scene, check)

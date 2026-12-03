@@ -191,7 +191,8 @@ class ProcessPreparation:
                 raise RuntimeError("Preparation worker stopped during texture preparation")
 
         try:
-            run_texture_batch(request, self._connection, check=check, progress=progress)
+            run_texture_batch(request, self._connection, check=check, progress=progress,
+                              register_temporary=self._remember_temporary)
         except CancelledError:
             self.close()
             raise

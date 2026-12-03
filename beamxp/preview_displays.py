@@ -45,7 +45,7 @@ def _lua_literal(code, expr):
     return values.pop().strip('"\x27') if len(values) == 1 else None
 
 
-def selected_displays(context, selection):
+def selected_displays(context, selection, *, exclude_controllers=()):
     from beamxp import hand_drive_core as core
     from beamxp.jbeam_structures import _table_rows
 
@@ -74,6 +74,8 @@ def selected_displays(context, selection):
         custom = {}
     displays = {}
     for name, (controller, row) in controllers.items():
+        if name in exclude_controllers:
+            continue
         options = {**row, **sections.get(name, {})}
         config = dict(options['configuration']) if isinstance(options.get('configuration'), dict) else {}
         for k, value in options.items():

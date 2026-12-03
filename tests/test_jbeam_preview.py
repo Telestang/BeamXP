@@ -37,12 +37,16 @@ def test_rejection_retains_target_and_precise_mount_evidence():
     assert plan.rewrite('net', context.part_body_index['net'][0]) == context.part_body_index['net'][0]
 
 
-def test_original_layout_keeps_flags_and_switches_positions():
+def test_rejected_move_preserves_exported_nodes_and_beams_until_proposals_are_requested():
     model, *_ = rejected_model()
     before = model.drawing(['net_mesh'], original=True)
-    after = model.drawing(['net_mesh'])
+    converted = model.drawing(['net_mesh'])
+    after = model.drawing(['net_mesh'], show_proposals=True)
     assert before['reasons'] == after['reasons']
-    for drawing, expected_x in [(before, 1), (after, -1)]:
+    np.testing.assert_array_equal(before['points'], converted['points'])
+    np.testing.assert_array_equal(before['lines'], converted['lines'])
+    assert not np.array_equal(converted['lines'], after['lines'])
+    for drawing, expected_x in [(before, 1), (converted, 1), (after, -1)]:
         index = drawing['names'].index('n1')
         assert drawing['points'][index, 0] == expected_x
         np.testing.assert_allclose(drawing['points'][index, 3:], REJECTED)
@@ -59,6 +63,29 @@ def test_accepted_structure_uses_rewritten_beam_endpoints():
     assert ('n1', 'a') in model.beams
     drawn = model.drawing(['net_mesh'])
     np.testing.assert_allclose(drawn['points'][drawn['names'].index('n1'), 3:], ACCEPTED)
+
+
+def test_disabled_fixes_draw_source_positions_but_can_inspect_the_plan(tmp_path, monkeypatch):
+    from test_jbeam_structures import context_for
+
+    from beamxp import jbeam_preview, prepared_build, prepared_support
+
+    context, selected = context_for(window_net())
+    selected['parts'] = ['frame', 'net']
+    context.project_dir = tmp_path
+    inputs = SimpleNamespace(variant_targets={'config': core.HAND_RHD}, authored_groups={}, slot_pair_plans={},
+                             object_modes={'net_mesh': core.MODE_MIRROR}, structural_sources={},
+                             node_mirror_map={}, translate_magnitudes={})
+    monkeypatch.setattr(prepared_build, 'prepare_inputs', lambda *args: (inputs, None))
+    monkeypatch.setattr(prepared_support, 'prepare_support', lambda *args, **kwargs: (set(), None, {}))
+    for enabled in (False, True, False):
+        model = jbeam_preview.prepare(core, context, {'fixJbeamStructures': enabled}, 'config')
+        built = model.drawing(['net_mesh'])
+        diagnostic = model.drawing(['net_mesh'], show_proposals=True)
+        assert built['points'][built['names'].index('n1'), 0] == (-1 if enabled else 1)
+        assert diagnostic['points'][diagnostic['names'].index('n1'), 0] == -1
+        if not enabled:
+            np.testing.assert_array_equal(built['lines'], model.drawing(['net_mesh'], original=True)['lines'])
 
 
 def test_collector_is_thread_local_and_does_not_change_plain_reasons():
@@ -92,7 +119,11 @@ def test_conflicting_proposals_remain_visible_at_both_destinations():
                  for x, mesh in [(-1, 'one'), (-2, 'two')]]
     model = StructurePreview(source, source, [('a', 'anchor')], [('a', 'anchor')],
                              {'one': {'a'}, 'two': {'a'}}, proposals)
-    drawn = model.drawing()
+    built = model.drawing()
+    assert built['names'] == ['a']
+    np.testing.assert_allclose(built['points'][0, :3], source['a'])
+    assert 'different positions' in built['reasons']['a']
+    drawn = model.drawing(show_proposals=True)
     assert set(drawn['points'][[i for i, n in enumerate(drawn['names']) if n == 'a'], 0]) == {-1, -2}
     assert 'different positions' in drawn['reasons']['a']
     assert 'different positions' not in model.drawing(['one'])['reasons']['a']
@@ -137,7 +168,7 @@ def test_changed_revision_clears_stale_overlay_before_new_mesh_is_ready():
                           _mesh_scene_snapshot=lambda: 'new', _cancel_jbeam_preview=Mock())
     JbeamPreviewMixin._invalidate_jbeam_preview(app)
     app._cancel_jbeam_preview.assert_called_once()
-    app.viewer.set_structure_preview.assert_called_once_with(None, 'Updating JBeam proposals…', state='working')
+    app.viewer.set_structure_preview.assert_called_once_with(None, 'Updating JBeam overlay…', state='working')
 
 
 @pytest.mark.parametrize('failure', [False, True])
@@ -189,7 +220,10 @@ def test_failed_pipe_keeps_real_support_diagnostics_without_changing_recipe_or_c
     result = prepare(core, context, recipe, 'config')
     assert len(result.drawing()['points']) > 0
     assert result.accepted['n1'] == (-1, .1, .1)
-    assert 'Pipe correction failed; showing supporting JBeam proposals only.' in result.notes[0]
+    assert 'Pipe correction failed.' in result.notes[0]
+    for inspect, expected in [(False, result.source), (True, result.accepted)]:
+        drawn = result.drawing(['net_mesh'], show_proposals=inspect)
+        np.testing.assert_allclose(drawn['points'][drawn['names'].index('n1'), :3], expected['n1'])
     assert 'no accepted moving attachment' in result.notes[0]
     assert all(not model.notes for model in context._jbeam_preview_cache.values())
     assert recipe == original and inputs.object_modes == {'net_mesh': core.MODE_SKIP}
@@ -216,12 +250,15 @@ def test_gl_overlay_toggles_and_hover_without_changing_normal_render():
         camera = {'target': (0, .2, .3), 'yaw': 0, 'pitch': .1, 'distance': 4}
         initial = np.asarray(renderer.render(320, 240, **camera))
         renderer.structures.set_model(model)
-        proposed = np.asarray(renderer.render(320, 240, show_structures=True, **camera))
+        built = np.asarray(renderer.render(320, 240, show_structures=True, **camera))
+        proposed = np.asarray(renderer.render(320, 240, show_structures=True, show_proposals=True, **camera))
         i = renderer.structures.drawing['names'].index('n1')
         assert renderer.structures.hover(*renderer.structures.screen[i]).startswith('n1:')
         original = np.asarray(renderer.render(320, 240, show_stock=True, show_structures=True, **camera))
-        assert not np.array_equal(initial, proposed)
+        assert not np.array_equal(initial, built)
+        assert not np.array_equal(built, proposed)
         assert not np.array_equal(original, proposed)
+        np.testing.assert_array_equal(built, np.asarray(renderer.render(320, 240, show_structures=True, **camera)))
         np.testing.assert_array_equal(initial, np.asarray(renderer.render(320, 240, **camera)))
         renderer.structures.set_model(None)
         assert not renderer.structures.buffers

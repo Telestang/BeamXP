@@ -26,15 +26,15 @@ class StructureRenderer:
             self.model = model
             self.drawing = None
 
-    def draw(self, mvp, width, height, selection, original, visible=None):
+    def draw(self, mvp, width, height, selection, original, visible=None, show_proposals=False):
         if self.model is None:
             return
-        key = frozenset(selection), original, None if visible is None else frozenset(visible)
+        key = frozenset(selection), original, None if visible is None else frozenset(visible), show_proposals
         renderer, ctx = self.renderer, self.renderer.ctx
         gl = renderer._moderngl
         if key != self.key:
             self.release()
-            self.drawing = self.model.drawing(selection, original, visible)
+            self.drawing = self.model.drawing(selection, original, visible, show_proposals=show_proposals)
             flags = np.asarray([bool(reason) for reason in self.drawing['point_reasons']], dtype=bool)
             self.draw_arrays = (self.drawing['lines'], self.drawing['points'][~flags], self.drawing['points'][flags])
             for values in self.draw_arrays:

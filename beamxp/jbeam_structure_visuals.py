@@ -247,7 +247,10 @@ def _preserve_trigger(core, header, values, resolved, target, before_positions, 
     # 2026-11-18: Final visual correction is applied after physical planning.
     # Its attached trigger must express orientation in the final live frame.
     if isinstance(resolved.get('beamxpFollow'), dict):
-        _set_field(values, header, 'beamxpFollow', {**resolved['beamxpFollow'], 'frame': new_frame.T.tolist()})
+        attachment = {**resolved['beamxpFollow'], 'frame': new_frame.T.tolist()}
+        if attachment.get('swap_frame'):
+            attachment['swap_frame'] = _frame_ids(target)
+        _set_field(values, header, 'beamxpFollow', attachment)
     for key in resolved:
         if key.split(":", 1)[0] in {"idRef", "idX", "idY"} and ":" in key:
             matching = next((value for source_key, value in target.items()
@@ -273,8 +276,21 @@ def _resolved_rows(core, table, inherited_options, variables):
         yield (name, occurrence), header, values, resolved
 
 
+def _physical_trigger_frame(row, before, after, mappings, section, part):
+    source_ids = _frame_ids(row)
+    targets = {tuple(item['targetNodes']) for item in mappings if (part is None or item['part'] == part)
+               and item['section'] == section and tuple(item['sourceNodes']) == source_ids}
+    if len(targets) > 1:
+        raise ValueError("Conflicting physical trigger mappings")
+    target_ids = next(iter(targets), source_ids)
+    mapped_after = {n: after[t] for n, t in zip(source_ids, target_ids)}
+    if not _frame_transform_supported(row, before, mapped_after):
+        raise ValueError("Original trigger frame is only partially transformed")
+    return target_ids
+
+
 def preserve_structure_visuals(core, body, before_positions, after_positions, inherited_options=(), variables=None,
-                               source_body=None, frame_mappings=(), slider_frames=None):
+                               source_body=None, frame_mappings=(), slider_frames=None, frame_part=None):
     from beamxp.jbeam_structures import _node_links
 
     changed_nodes = {name for name, point in after_positions.items() if before_positions.get(name) != point}
@@ -293,16 +309,29 @@ def preserve_structure_visuals(core, body, before_positions, after_positions, in
                 refs = {name for names in _node_links(resolved).values() for name in names}
                 target = resolved
                 source = source_rows.get(identity)
-                if source is not None and set(_frame_ids(source)) & changed_nodes:
-                    source_ids = _frame_ids(source)
-                    mappings = {tuple(item["targetNodes"]) for item in frame_mappings
-                                if item["section"] == section and tuple(item["sourceNodes"]) == source_ids}
-                    if len(mappings) > 1:
-                        raise ValueError("Conflicting physical trigger mappings")
-                    target_ids = next(iter(mappings), source_ids)
-                    mapped_after = {**after_positions, **{n: after_positions[t] for n, t in zip(source_ids, target_ids)}}
-                    if not _frame_transform_supported(source, before_positions, mapped_after):
-                        raise ValueError("Original trigger frame is only partially transformed")
+                # 2026-12-02: A switch transplanted onto a second door belongs
+                # to that door's live frame. Physical planning may remap that
+                # frame in another part, including when the old door also moves.
+                follow = resolved.get('beamxpFollow')
+                swapped = isinstance(follow, dict) and bool(follow.get('swap_frame'))
+                target_ids = None
+                if swapped and set(_frame_ids(resolved)) & changed_nodes:
+                    try:
+                        target_ids = _physical_trigger_frame(resolved, before_positions, after_positions,
+                                                             frame_mappings, section, None)
+                    except (KeyError, ValueError):
+                        # 2026-12-02: A new receiving triad is absent from the
+                        # original physical plan. If its nodes separate or
+                        # collapse, retain the world pose on the verified source
+                        # frame instead of attaching to a deformed cage.
+                        if source is None:
+                            raise
+                        target_ids = _physical_trigger_frame(source, before_positions, after_positions,
+                                                             frame_mappings, section, frame_part)
+                elif not swapped and source is not None and set(_frame_ids(source)) & changed_nodes:
+                    target_ids = _physical_trigger_frame(source, before_positions, after_positions,
+                                                         frame_mappings, section, frame_part)
+                if target_ids is not None:
                     # 2026-10-21: Visual-only conversion may have borrowed a
                     # far-side frame or twins. Reattach to the physical source
                     # nodes while preserving the converted trigger's world pose.

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from test_jbeam_structures import context_for, window_net
+from test_jbeam_structures import context_for, fixed_receiver_net, window_net
 
 from beamxp import hand_drive_core as core
 from beamxp import jbeam_structures
@@ -34,6 +34,28 @@ def prepare(context, selected, **changes):
             "magnitudes": {}, "hand": core.HAND_RHD}
     args.update(changes)
     return prepare_structure_plan(core, context, **args)
+
+
+def test_prepared_latch_keeps_separate_controller_sections_and_force_modifiers(tmp_path):
+    docs = fixed_receiver_net()
+    docs["mechanism"] = {"slotType": "mechanism", "lidLatch": docs["net"].pop("lidLatch")}
+    pairs = docs["mechanism"]["lidLatch"]["couplerNodes"]
+    pairs.insert(1, {"forceCid1": "b"})
+    pairs[2].append({"forceCid2": "c"})
+    docs["trim"] = {"slotType": "trim", "lidLatch": {"$+openForceMagnitude": 2}}
+    context, selected = context_for(docs)
+    context.project_dir = tmp_path
+    prepared = prepare(context, selected)
+    assert prepared.plan.required_parts == {"net", "mechanism"}
+    source = context.part_body_index["mechanism"][0]
+    for result in (prepared, prepare(context, selected)):
+        definition = sjson.decode(result.rewrite("mechanism", source))["mechanism"]["lidLatch"]
+        assert definition["couplerNodes"][1:] == [
+            {"forceCid1": "b_target"}, ["a_target", "n1", 0.03, "a", {"forceCid2": "c_target"}],
+        ]
+        assert definition["soundNode:"] == ["a_target"]
+        original_trim = context.part_body_index["trim"][0]
+        assert result.rewrite("trim", original_trim) == original_trim
 
 
 def test_completed_plan_and_bodies_are_reused_with_independent_snapshots(tmp_path, monkeypatch):

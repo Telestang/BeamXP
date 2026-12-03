@@ -27,6 +27,14 @@ def trigger_edits(core, context, scene, old, new, meshes, delta_changed):
         if box.get('follow_unresolved') and (record is None or action == 'follow') and (meshes or delta_changed):
             return None
         if action == 'follow':
+            # 2026-12-02: The source follows the receiving mesh's fitted row.
+            # A change at either end needs a fresh attachment and node frame.
+            receiver = follow.get('swap_receiver') if follow else None
+            if receiver:
+                dependencies = {host, receiver, host.split('@@', 1)[0], receiver.split('@@', 1)[0]}
+                if before.get(key) != record or not changed_sources.isdisjoint(dependencies):
+                    return None
+                continue
             # 2026-11-28: An edit to either tied mesh can invalidate their
             # shared stationary pose. Resolve again when re-enabling Follow too.
             frame_meshes = follow.get('frame_meshes') if follow else None

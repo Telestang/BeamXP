@@ -3,10 +3,12 @@
 import json
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
 from beamxp.core import sjson
+from beamxp.core.geometry import swapped_mesh_matrix
 from beamxp.core.surfaces import surface_distance, surface_intersects_box
 
 REFLECTION = np.diag([-1., 1., 1., 1.])
@@ -32,7 +34,9 @@ def needs_rewrite(data):
     """2026-11-21: Follow is an attachment, not necessarily a change of pose."""
     # 2026-11-21: Mirrored geometry can still receive adoption/segmentation
     # corrections after generation. Keep its attachment for that final pass.
-    return data['mode'] == 'mirror' or not np.allclose(data['transform'], np.eye(4), atol=1e-12, rtol=0)
+    # 2026-12-02: Even a co-located swap can change the live frame or highlight.
+    return (bool(data.get('swap_receiver')) or data['mode'] == 'mirror'
+            or not np.allclose(data['transform'], np.eye(4), atol=1e-12, rtol=0))
 
 
 def source_geometry(core, context, mesh):
@@ -77,20 +81,20 @@ def triangles_for(geometry, mesh, *, prop=False):
     return np.concatenate(surfaces) if surfaces else np.empty((0, 3, 3))
 
 
-def bindings(core, context, body, positions, wanted=(), inherited=(), variables=None, *, declared=None):
-    found = []
+def _indexed_bindings(core, context, body, positions, wanted, inherited, variables, *, declared=None,
+                      swap_sources=None):
     for kind, section, reader in [('prop', 'props', core.prop_row_mesh), ('flex', 'flexbodies', core.flexbody_row_mesh)]:
         array = core.transform_helpers.extract_named_array(body, section)
         # 2026-11-18: A named optional control and its disabled trigger still
         # ship in generated JBeam. Preserve their binding without enabling it.
-        if wanted:
+        if wanted and swap_sources is None:
             array = array or '[]'
             transformed = core._section_node_transform_rows(array)
-            rows = [core.resolve_jbeam_row_strings(transformed.get(start, array[start:end]), variables or {})
-                    for start, end in core._active_top_level_spans(array, modifiers=False)]
+            rows = ((index, core.resolve_jbeam_row_strings(transformed.get(start, array[start:end]), variables or {}))
+                    for index, (start, end) in enumerate(core._active_top_level_spans(array, modifiers=False)))
         else:
-            rows = core.iter_resolved_rows(array or '[]', variables or {})
-        for row in rows:
+            rows = core.indexed_resolved_rows(array or '[]', variables or {})
+        for index, row in rows:
             mesh = reader(row)
             if not mesh or mesh not in context.objects or wanted and mesh not in wanted:
                 continue
@@ -103,10 +107,15 @@ def bindings(core, context, body, positions, wanted=(), inherited=(), variables=
                 rotation, _ = core.prop_rest_rotation_override(row, positions)
                 matrix = core.prop_row_world_matrix(row, positions, context.mesh_pivots.get(mesh), inherited, rotation, variables)
             else:
-                matrix = core.flexbody_row_source_matrix(row, inherited, variables, source_object=context.objects[mesh])
+                source = swap_sources[mesh] if swap_sources is not None else mesh
+                matrix = core.flexbody_row_source_matrix(row, inherited, variables, source_object=context.objects[source])
             if matrix is not None:
-                found.append((mesh, kind, np.asarray(matrix), row))
-    return found
+                yield index, (mesh, kind, np.asarray(matrix), row)
+
+
+def bindings(core, context, body, positions, wanted=(), inherited=(), variables=None, *, declared=None):
+    return [binding for _, binding in _indexed_bindings(core, context, body, positions, wanted, inherited, variables,
+                                                        declared=declared)]
 
 
 def _placed_surfaces(core, context, candidates, centre, wanted, shifts, *, frame_rows=(), frame_reach=0.):
@@ -253,7 +262,77 @@ def _stationary_frame(core, context, conversion, local, mesh_groups, ranked, mou
                         'frame_meshes': sorted({sources.get(mesh, mesh) for mesh in tied})})
 
 
-def resolve(core, context, conversion, body, trigger_id, positions, target_hand, *, record=None, selected=None):
+class SwapReceiver(NamedTuple):
+    mesh: str
+    kind: str
+    matrix: np.ndarray
+    row: str
+    part: str
+    index: int
+
+
+class FittedSwaps:
+    """Receiving rows that actually render the source control in this selection."""
+
+    def __init__(self, core, context, conversion, selected, positions, *, swap_cache=None):
+        modes = core.active_part_modes(conversion)
+        sources = {receiver: donor for receiver, donor in core.structural_mirror_sources(context, conversion, modes).items()
+                   if modes[receiver] == core.MODE_MIRROR_STRUCTURAL}
+        self.by_source = {}
+        self.fitted = set()
+        if not sources or selected is None:
+            return
+        if swap_cache is None:
+            swap_cache = {}
+        groups = core.node_groups_for_selection(selected, lambda part, section:
+            core.part_named_array_for_context(context, part, section))
+        for instance in core.selected_part_instances(selected):
+            part = str(instance.get('part_id') or '')
+            found = core.part_body_for_context(context, part)
+            if not found:
+                continue
+            names = core.transform_helpers.extract_part_mesh_names(found[0])
+            if sources.keys().isdisjoint(names) and not any(name.startswith('$') for name in names):
+                continue
+            rows = _indexed_bindings(core, context, found[0], positions, sources, core.part_instance_options(instance),
+                                     core.part_instance_variable_scope(selected, instance), swap_sources=sources)
+            for index, (receiver, kind, matrix, row) in rows:
+                if kind == 'flex' and not core.flexbody_row_is_bound(row, groups):
+                    continue
+                if kind == 'prop' and not core.prop_row_nodes_present(
+                        row, _swap_node_groups(core, context, selected, swap_cache)):
+                    continue
+                self.fitted.add((receiver, kind))
+                target = SwapReceiver(receiver, kind, matrix, row, part, index)
+                self.by_source.setdefault(sources[receiver], []).append(target)
+
+    def destination(self, mesh, kind, stock_matrix, pivot, rebase, shifts):
+        # 2026-12-02: A one-way copy leaves its original control in place. A
+        # source drawn by several fitted rows has no unique receiving control.
+        targets = self.by_source.get(mesh, ())
+        if (mesh, kind) not in self.fitted or len(targets) != 1:
+            return None
+        receiver = targets[0]
+        if receiver.kind != kind:
+            return None
+        target = receiver.matrix.copy()
+        if kind == 'prop':
+            target[:3, 3] += target[:3, :3] @ shifts.get(receiver.mesh, (0., 0., 0.))
+        elif rebase:
+            target[:3, 3] -= target[:3, :3] @ pivot
+        target = np.asarray(swapped_mesh_matrix(target.tolist(), kind))
+        try:
+            relative = target @ np.linalg.inv(stock_matrix)
+        except np.linalg.LinAlgError:
+            return None
+        if not np.isfinite(relative).all() or not np.allclose(relative[:3, :3].T @ relative[:3, :3], np.eye(3),
+                                                            rtol=0, atol=1e-5):
+            return None
+        return receiver, relative
+
+
+def resolve(core, context, conversion, body, trigger_id, positions, target_hand, *, record=None, selected=None,
+            swap_cache=None):
     """2026-11-18: Authoritative highlight first, saved geometric host otherwise."""
     from beamxp.jbeam_structures import _table_rows
 
@@ -351,17 +430,38 @@ def resolve(core, context, conversion, body, trigger_id, positions, target_hand,
     _, _, mesh, kind, matrix, geometry = best
     mode = core.active_part_modes(conversion).get(mesh, core.MODE_SKIP)
     transform = np.eye(4)
-    if mode in {core.MODE_MIRROR, core.MODE_TRANSLATE, core.MODE_MIRROR_POSITION}:
+    node = getattr(context, '_instance_mesh_sources', {}).get(mesh, mesh)
+    pivot = geometry.node_matrices[node][:3, 3]
+    attachment = {}
+    if mode == core.MODE_MIRROR_STRUCTURAL and selected is not None:
+        from beamxp.trigger_latches import operates_part_latch
+
+        if not operates_part_latch(core, context, body, trigger_id):
+            if swap_cache is None:
+                swap_cache = {}
+            if 'rows' not in swap_cache:
+                swap_cache['rows'] = FittedSwaps(core, context, conversion, selected, positions, swap_cache=swap_cache)
+            rebase = kind == 'flex' and not core.flexbody_row_needs_node_translation(context, mesh)
+            target = swap_cache['rows'].destination(mesh, kind, matrix, pivot, rebase, shifts)
+            if target is not None:
+                receiver, transform = target
+                attachment.update(swap_receiver=receiver.mesh, swap_receiver_part=receiver.part,
+                                  swap_receiver_index=receiver.index)
+                refs = swap_frame_nodes(core, context, selected, effective_row, positions, receiver.row, kind,
+                                        swap_cache=swap_cache)
+                if refs is not None:
+                    attachment['swap_frame'] = refs
+    elif mode in {core.MODE_MIRROR, core.MODE_TRANSLATE, core.MODE_MIRROR_POSITION}:
         delta = core.signed_delta_for_target(target_hand, core.part_translate_magnitude(context, conversion, mesh, mode))
         transform[:3, 3] = core.add_offset((delta, 0., 0.), core.additional_translation(conversion, mesh, mode))
         if mode == core.MODE_MIRROR:
             transform[0, 0] = -1.
         elif mode == core.MODE_MIRROR_POSITION:
             transform[0, 3] -= 2 * matrix[0, 3]
-    node = getattr(context, '_instance_mesh_sources', {}).get(mesh, mesh)
     return FollowOwner({'host': mesh, 'kind': kind, 'mode': mode, 'transform': transform.tolist(),
+                        **attachment,
                         **({'source_mesh': node} if node != mesh else {}),
-                        'matrix': matrix.tolist(), 'pivot': geometry.node_matrices[node][:3, 3].tolist(),
+                        'matrix': matrix.tolist(), 'pivot': pivot.tolist(),
                         'point': list(centre), 'anchor': list(anchor)})
 
 
@@ -461,6 +561,92 @@ def write_pose(core, row, columns, data, transform, frame, *, mark=True):
     return json.dumps(values, separators=(',', ':'))
 
 
+def _fitted_swap_node_groups(core, context, selected):
+    from beamxp.jbeam_structures import _table_rows
+    from beamxp.source_analysis_inputs import source_analysis_inputs
+
+    # 2026-12-02: A child control often uses nodes declared in its parent door.
+    # The global position index can include unfitted parts; use only the final
+    # fitted declaration of each node, with its table and slot group options.
+    inputs = source_analysis_inputs(context)
+    memberships = {}
+    for instance in core.selected_part_instances(selected):
+        part_id = str(instance.get('part_id') or '')
+        array = core.part_named_array_for_context(context, part_id, 'nodes')
+        if not array:
+            continue
+        inherited = core.part_instance_options(instance)
+        variables = core.part_instance_variable_scope(selected, instance)
+        def node_groups(array=array, inherited=inherited, variables=variables):
+            try:
+                table = sjson.decode(core.resolve_jbeam_row_strings(array, variables))
+            except ValueError:
+                return {}
+            inherited = tuple(core.resolve_jbeam_row_strings(text, variables) for text in inherited)
+            return {row['id']: core.jbeam_group_names(row.get('group'))
+                    for *_, row in _table_rows(table, inherited) if isinstance(row.get('id'), str)
+                    and row.get('disable') is not True
+                    and not (isinstance(row.get('variables'), dict) and row['variables'].get('disable') is True)}
+        memberships.update(inputs.get(core, 'trigger-swap-node-groups', (array, *inherited), variables, node_groups))
+    return memberships
+
+
+def _swap_node_groups(core, context, selected, swap_cache):
+    if 'node_groups' not in swap_cache:
+        swap_cache['node_groups'] = _fitted_swap_node_groups(core, context, selected)
+    return swap_cache['node_groups']
+
+
+def swap_frame_nodes(core, context, selected, trigger, positions, receiver_row, kind, *, swap_cache=None):
+    """2026-12-02: Locate the live node frame of a fitted Swap Mesh receiver."""
+    source = tuple(trigger.get(key) for key in ('idRef:', 'idX:', 'idY:'))
+    if selected is None or not all(isinstance(n, str) and n in positions for n in source):
+        return None
+    groups = set(core.flexbody_row_groups(receiver_row) or ()) if kind == 'flex' else set()
+    prop_refs = ()
+    if kind == 'prop':
+        try:
+            values = sjson.decode(receiver_row)
+        except ValueError:
+            return None
+        prop_refs = tuple(values[2:5]) if isinstance(values, list) else ()
+        if (len(prop_refs) != 3 or not all(isinstance(n, str) and n in positions for n in prop_refs)
+                or len(set(prop_refs)) != 3 or prop_refs == source):
+            return None
+    if not groups and not prop_refs:
+        return None
+
+    if swap_cache is None:
+        swap_cache = {}
+    memberships = _swap_node_groups(core, context, selected, swap_cache)
+
+    if kind == 'prop':
+        target = prop_refs
+    else:
+        # 2026-12-02: Prefer authored lateral IDs on the receiving group. For
+        # arbitrary IDs accept only a unique geometric match on that same group.
+        candidates = {n: positions[n] for n, joined in memberships.items()
+                      if n in positions and not groups.isdisjoint(joined)}
+        target = []
+        for ref in source:
+            twin = core.mirror_lateral_node_id(ref)
+            if twin != ref and twin in candidates:
+                target.append(twin)
+                continue
+            x, y, z = positions[ref]
+            near = [n for n, p in candidates.items()
+                    if max(abs(p[0]+x), abs(p[1]-y), abs(p[2]-z)) <= core.rewriting._MIRROR_NODE_TOLERANCE]
+            if len(near) != 1:
+                return None
+            target.append(near[0])
+        if not groups.intersection(*[memberships[n] for n in target]):
+            return None
+    if (len(target) != 3 or not all(isinstance(n, str) and n in memberships and n in positions for n in target)
+            or len(set(target)) != 3 or tuple(target) == source or core.trigger_frame(*(positions[n] for n in target)) is None):
+        return None
+    return tuple(target)
+
+
 def rewrite(core, row, columns, positions, owner, inherited_options=(), variables=None):
     from beamxp.jbeam_structures import _table_rows
 
@@ -488,6 +674,15 @@ def rewrite(core, row, columns, positions, owner, inherited_options=(), variable
     anchor = np.asarray(anchor) + np.asarray(placement[1:]).T @ translation
     data = {**owner.data, 'anchor_world': anchor.tolist(), 'axes': core.trigger_box_axes(frame, base, rotation),
             'rotation': rotation, 'size': effective.get('size', {}), 'node_transforms': node_transforms}
+    if target := data.get('swap_frame'):
+        # 2026-12-02: events.lua/processTriggers calls set(idRef,idX,idY)
+        # before applying the global rest anchor. Rebind all three or the
+        # control still travels with the old door once either door opens.
+        output = sjson.decode(row)
+        for key, node in zip(('idRef', 'idX', 'idY'), target):
+            _set(core, output, columns, key, node)
+        row = json.dumps(output, separators=(',', ':'))
+        frame = core.trigger_frame(*(positions[n] for n in target))
     return write_pose(core, row, columns, data, owner[2], frame[1:])
 
 

@@ -70,7 +70,7 @@ def wheel_groups(core, rows, positions, edits):
     return generated, unresolved - generated
 
 
-def describe(core, nodes, rows, plan):
+def describe(core, nodes, rows, plan, *, converted_bindings=None):
     """Supplement missing results; a binding alone never overrides a rejection."""
     if plan.graph_errors:
         return {}, {}
@@ -96,22 +96,26 @@ def describe(core, nodes, rows, plan):
         effective = effective_row(row, plan.edits)
         if row.section == 'props':
             bound = set(row.refs) & nodes.keys()
+            # 2026-12-02: meshs.lua/processProps sets the exported frame from
+            # the three fitted node links. A rebind can change all three IDs
+            # without moving any node in the vehicle.
+            try:
+                refs = _frame_ids(effective)
+            except ValueError:
+                refs = ()
+            final = set(refs) if all(ref in nodes for ref in refs) else set()
             valid = supported_structure_visual_frame(core, 'props', row.header, effective, positions)
             status = 'jbeam-bound' if valid else 'jbeam-unresolved'
             reason = ('This animated prop has a valid three-node JBeam reference frame.' if valid else
                       'The prop reference frame could not be verified in this configuration.')
-            if not valid and effective.get('optional') is True:
-                # 2026-11-24: links.lua::prepareLinksDestructive drops an optional
-                # row with a missing named link. A second mounting on the same
-                # Ardente handbrake mesh can still have a fully fitted frame.
-                try:
-                    refs = _frame_ids(effective)
-                except ValueError:
-                    refs = ()
-                if any(name and not name.startswith('$') and name not in positions for name in refs):
-                    bound = set()
-                    status = 'jbeam-inactive'
-                    reason = 'BeamNG skips this optional prop mounting because a reference node is absent in this configuration.'
+            # 2026-11-24: links.lua::prepareLinksDestructive drops an optional
+            # row with a missing named link. A second mounting on the same
+            # Ardente handbrake mesh can still have a fully fitted frame.
+            if (not valid and effective.get('optional') is True
+                    and any(name and not name.startswith('$') and name not in positions for name in refs)):
+                bound = set()
+                status = 'jbeam-inactive'
+                reason = 'BeamNG skips this optional prop mounting because a reference node is absent in this configuration.'
         else:
             source_groups = core.jbeam_group_names(row.effective.get('[group]:'))
             bound = {n for g in source_groups for n in original_groups.get(g, ())}
@@ -133,6 +137,8 @@ def describe(core, nodes, rows, plan):
         for name in names:
             entries[name].append((status, reason))
             bindings[name].update(bound)
+            if converted_bindings is not None:
+                converted_bindings.setdefault(name, set()).update(final)
     outcomes = {}
     for mesh, instances in entries.items():
         for status in ('jbeam-unresolved', 'jbeam-generated', 'jbeam-bound', 'jbeam-inactive'):

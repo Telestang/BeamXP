@@ -418,6 +418,10 @@ def _correction_bundle_locked(job, assets, cancelled, progress, root, destinatio
         texture_directories = set()
         temporary_directories = set()
 
+        def remember_temporary(value):
+            path = Path(value).resolve()
+            temporary_directories.add((path, path.parent))
+
         def check():
             check_cancelled(cancelled)
             if not process.is_alive():
@@ -441,14 +445,14 @@ def _correction_bundle_locked(job, assets, cancelled, progress, root, destinatio
                     completed = True
                     break
                 if kind == 'temporary_directory':
-                    path = Path(value).resolve()
-                    temporary_directories.add((path, path.parent))
+                    remember_temporary(value)
                     continue
                 if kind == "texture_batch":
                     if directory := value[0].get("temporary_directory"):
                         texture_directories.add(directory)
                     try:
-                        run_texture_batch(value, parent, check=check, progress=progress)
+                        run_texture_batch(value, parent, check=check, progress=progress,
+                                          register_temporary=remember_temporary)
                     except CancelledError:
                         raise
                     except Exception as exc:

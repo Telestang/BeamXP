@@ -50,21 +50,26 @@ def outcomes_for(plan, proposals):
     return outcomes
 
 
-def coverage_text(model, selection=(), visible=None):
+def coverage_text(model, selection=(), visible=None, *, original=False, show_proposals=False):
     # 2026-11-14: Counts use the final planner outcomes, just like the build
     # report. Hide/Solo and the surface envelope only limit the node overlay.
     outcomes = model.outcomes or {}
     blocked = {mesh for mesh, result in outcomes.items() if result['status'] == 'visual-only'}
-    red = len(model.drawing(selection, visible=visible)['reasons'])
-    count = f'{len(blocked)} visual-only mesh(es) in this config' if model.outcomes is not None else 'JBeam proposals'
-    message = f'{count} · {red} local red node(s) shown. Red marks local rejection evidence only.'
+    red = len(model.drawing(selection, visible=visible, original=original, show_proposals=show_proposals)['reasons'])
+    layout = 'Original JBeam' if original else 'Converted JBeam'
+    if show_proposals:
+        layout = 'Proposals on original JBeam' if original else 'Proposed JBeam positions'
+    if model.outcomes is not None:
+        layout += f' · {len(blocked)} visual-only mesh(es) in this config'
+    message = f'{layout} · {red} local red node(s) shown. Red marks local rejection evidence only.'
     selected = set(selection)
     if len(selected) == 1:
         result = outcomes.get(next(iter(selected)))
         if result is None:
             message += '\nSelected mesh: no physical assessment for this configuration.'
         else:
-            message += f"\nSelected mesh: {LABELS[result['status']]}."
+            assessment = 'Planner assessment for selected mesh' if getattr(model, 'physical_positions', None) is not None else 'Selected mesh'
+            message += f"\n{assessment}: {LABELS[result['status']]}."
             if result['status'] != 'separate':
                 message += ' ' + result['reason']
             dependencies = result.get('dependencies', [])

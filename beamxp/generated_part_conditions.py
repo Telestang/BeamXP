@@ -17,6 +17,22 @@ def _disabled_expression(value):
     return "false"
 
 
+def _private_event_tables(versions):
+    # 2026-12-02: A switch may acquire private events only in trims with a
+    # fitted opposite switch. An empty branch has the same header and no rows.
+    if all("events" in v for v in versions):
+        return versions
+    present = [v["events"] for v in versions if "events" in v]
+    if not present:
+        return versions
+    for table in present:
+        rows = list(_table_rows(table))
+        if (not rows or len(rows) != len(table) - 1 or table[0] != present[0][0]
+                or not all(str(row.get("id", "")).startswith("beamxp_control_") for *_, row in rows)):
+            return versions
+    return [v if "events" in v else {**v, "events": [present[0][0]]} for v in versions]
+
+
 def _conditional_row(header, values, effective, gate, branch):
     # 2026-10-24: tableSchema.processJbeamTableRow merges persistent/inline
     # options before header cells, then drops disabled rows before CIDs/links.
@@ -56,6 +72,7 @@ def conditional_counterpart(identity, documents, uses):
             if config in choices and choices[config] != branch:
                 raise ValueError("One configuration requires incompatible uses of a shared counterpart")
             choices[config] = branch
+    versions = _private_event_tables(versions)
     first = versions[0]
     if any(document.keys() != first.keys() for document in versions):
         raise ValueError("Conditional counterpart sections differ")

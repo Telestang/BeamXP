@@ -118,6 +118,7 @@ class SharedBakeContext:
     translate_magnitudes: dict[str, float]
     baked_specs: list[BakedMeshSpec]
     translation_offsets: dict[str, tuple[float, float, float]] = field(default_factory=dict)
+    display_offsets: dict[str, tuple[float, float, float]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

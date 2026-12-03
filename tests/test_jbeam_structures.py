@@ -333,6 +333,157 @@ def test_controller_latch_and_ungrouped_actuator_arm_follow_the_moving_assembly(
     assert result["torsionHydros"][1][-1]["factor"] == -0.2
 
 
+def fixed_receiver_net():
+    documents = window_net()
+    # 2026-12-02: The Sandero lid's lock and its fixed receiver coincide
+    # when closed. Other nodes on the lid are braced to the same receiver.
+    for node in documents["frame"]["nodes"][2:4]:
+        node[2:] = [0.1, 0.1]
+    door = documents["net"]
+    door["beams"][2] = ["n2", "a"]
+    door["controller"] = [["fileName"], ["advancedCouplerControl", {"name": "lidLatch"}]]
+    door["lidLatch"] = {
+        "couplerNodes": [
+            ["cid1", "cid2", "autoCouplingLockRadius", "breakGroup"],
+            ["a", "n1", 0.03, "a"],
+        ],
+        "soundNode:": ["a"],
+        "openForceMagnitude": 2,
+    }
+    return documents
+
+
+@pytest.mark.parametrize("mode", [core.MODE_MIRROR, core.MODE_TRANSLATE])
+def test_moving_lid_rebinds_fixed_receiver_and_sound_in_exported_controller(mode):
+    documents = fixed_receiver_net()
+    offsets = {"net_mesh": 2} if mode == core.MODE_TRANSLATE else {}
+    plan, context = planned(documents, modes={"net_mesh": mode}, magnitudes=offsets)
+    assert set(plan.positions) == {"n1", "n2", "n3", "n4"}
+    assert plan.required_parts == {"net"}
+    result = rewritten(plan, context)
+    expected = copy.deepcopy(documents["net"]["lidLatch"])
+    expected["couplerNodes"][1][0] = "a_target"
+    expected["soundNode:"] = ["a_target"]
+    assert result["lidLatch"] == expected
+    assert result["beams"][2] == ["n2", "a_target"]
+    assert result["controller"] == documents["net"]["controller"]
+    assert documents["frame"]["nodes"][3] == ["a_target", *plan.positions["n1"]]
+    assert rewritten(plan, context, "frame") == documents["frame"]
+
+
+def test_indexed_latch_keeps_clone_fragment_and_ignores_nested_names():
+    documents = fixed_receiver_net()
+    plan, _ = planned(documents)
+    shadow = 'metadata = { /* author note */ "lidLatch": {"soundNode:": ["a"]} }'
+    text = json.dumps({"net": documents["net"]})[:-2] + ',' + shadow + '}}'
+    source = core.build_part_body_index({'doors.jbeam': text})['net'][0]
+    physical = plan.rewrite('net', source)
+    clone = core.clone_part_for_target(physical, 'net', core.HAND_RHD, 'net_rhd', {}, {}, {}, {}, {}, {})
+    assert clone.lstrip().startswith('"net_rhd"')
+    assert shadow in clone
+    body = sjson.decode('{' + clone + '}')['net_rhd']
+    assert body['lidLatch']['soundNode:'] == ['a_target']
+    assert body['lidLatch']['couplerNodes'][1][:2] == ['a_target', 'n1']
+    assert body['metadata']['lidLatch']['soundNode:'] == ['a']
+
+
+def test_multipoint_latch_preserves_pair_order_force_nodes_and_stationary_controller():
+    documents = fixed_receiver_net()
+    door = documents["net"]
+    door["lidLatch"] = {
+        "groupType": "manualCloseMultiPoint",
+        "couplerNodes": [
+            ["cid1", "cid2", "forceCid1", "forceCid2"],
+            ["n1", ["a", "b"], "n2", "c"],
+            ["c", "n3", "b", "n4"],
+        ],
+        "soundNode:nodes": ["b"],
+    }
+    door["controller"].append(["advancedCouplerControl", {"name": "fixedLatch"}])
+    door["fixedLatch"] = {"couplerNodes": [["cid1", "cid2"], ["a", "c"]], "soundNode:": ["b"]}
+    plan, context = planned(documents)
+    assert set(plan.positions) == {"n1", "n2", "n3", "n4"}
+    result = rewritten(plan, context)
+    assert result["lidLatch"]["couplerNodes"][1:] == [
+        ["n1", ["a_target", "b_target"], "n2", "c_target"],
+        ["c_target", "n3", "b_target", "n4"],
+    ]
+    assert result["lidLatch"]["soundNode:nodes"] == ["b_target"]
+    assert result["fixedLatch"] == door["fixedLatch"]
+
+
+@pytest.mark.parametrize("quoted", [True, False])
+def test_only_part_level_latch_definition_changes(quoted):
+    docs = fixed_receiver_net()
+    door = docs["net"]
+    latch = door.pop("lidLatch")
+    door["information"] = {
+        "shadow": {"lidLatch": {"couplerNodes": [["cid1", "cid2"], ["a", "b"]], "soundNode:": ["a"]}},
+        "example": {"lidLatch": [["name"], ["unrelated"]]},
+    }
+    door["lidLatch"] = latch
+    plan, context = planned(docs)
+    source = context.part_body_index["net"][0]
+    if not quoted:
+        source = source.replace('"lidLatch":', "lidLatch:")
+    result = sjson.decode(plan.rewrite("net", source))["net"]
+    assert result["lidLatch"]["couplerNodes"][1] == ["a_target", "n1", 0.03, "a"]
+    assert result["lidLatch"]["soundNode:"] == ["a_target"]
+    assert result["information"] == door["information"]
+
+
+def test_fixed_receiver_already_used_by_another_fitted_latch_is_preserved():
+    docs = fixed_receiver_net()
+    frame = docs["frame"]
+    frame["controller"] = [["fileName"], ["advancedCouplerControl", {"name": "otherDoor"}]]
+    frame["otherDoor"] = {"couplerNodes": [["cid1", "cid2"], ["a_target", "b_target"]]}
+    plan, context = planned(docs)
+    assert not plan.positions and not plan.edits
+    assert "another latch" in reasons(plan)
+    assert rewritten(plan, context) == docs["net"]
+    assert rewritten(plan, context, "frame") == frame
+
+
+def test_fixed_latch_uses_effective_inline_break_group_for_damage_coupling():
+    docs = fixed_receiver_net()
+    pair = docs["net"]["lidLatch"]["couplerNodes"][1]
+    pair.append({"breakGroup": "source_damage"})
+    docs["net"]["beams"][2].append({"breakGroup": "source_damage"})
+    docs["frame"]["beams"] = [BEAM_HEADER, ["a", "b", {"breakGroup": "source_damage"}],
+                              ["a_target", "b_target", {"breakGroup": "opposite_damage"}]]
+    plan, context = planned(docs)
+    assert not plan.positions and not plan.edits
+    assert "coupler's breakGroup" in reasons(plan)
+    assert rewritten(plan, context) == docs["net"]
+
+
+@pytest.mark.parametrize("problem", [None, "missing", "ambiguous", "property_mismatch", "inexact", "unresolved_force"])
+def test_controller_only_force_pin_requires_a_unique_exact_compatible_mount(problem):
+    documents = fixed_receiver_net()
+    nodes = documents["frame"]["nodes"]
+    nodes.extend([["force_pin", 1.1, 0.1, 0.1], ["opposite_pin", -1.1, 0.1, 0.1]])
+    table = documents["net"]["lidLatch"]["couplerNodes"]
+    table[0].append("forceCid1")
+    table[1].append("force_pin")
+    if problem == "missing":
+        nodes.pop()
+    elif problem == "ambiguous":
+        nodes.append(["another_pin", *nodes[-1][1:]])
+    elif problem == "property_mismatch":
+        nodes[-1].append({"nodeWeight": 5})
+    elif problem == "inexact":
+        nodes[-1][2] += 0.005
+    elif problem == "unresolved_force":
+        table[1][-1] = "missing_force_node"
+    plan, context = planned(documents, symmetry_tolerance=0.1)
+    if problem is None:
+        assert rewritten(plan, context)["lidLatch"]["couplerNodes"][1][-1] == "opposite_pin"
+        assert set(plan.positions) == {"n1", "n2", "n3", "n4"}
+        return
+    assert not plan.positions and not plan.edits
+    assert rewritten(plan, context) == documents["net"]
+
+
 def latched_net(break_group):
     documents = window_net()
     documents["net"]["nodes"].append(["latch", 1, 0.1, 0.1, {"group": ""}])

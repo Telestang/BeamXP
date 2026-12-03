@@ -379,12 +379,25 @@ def flexbody_row_can_carry_transform(row: str, action: str, delta_x: float = 0.0
     return False
 
 
+def _set_display_position(row, header, position):
+    from copy import deepcopy
+
+    from beamxp.jbeam_copy_edit import edit_value
+    from beamxp.jbeam_structure_visuals import _set_field
+
+    original = sjson.decode(row)
+    values = deepcopy(original)
+    _set_field(values, header, "pos", dict(zip("xyz", position, strict=True)))
+    return edit_value(row, original, values)
+
+
 def rewrite_flexbody_meshes_with_transforms(
     array_text: str,
     mesh_map: dict[str, str],
     row_transforms: dict[str, tuple[str, float]],
     inherited_options: Iterable[str] = (),
     shared_bake: SharedBakeContext | None = None,
+    variables: dict[str, object] | None = None,
 ) -> str:
     spans: list[tuple[int, int, str]] = []
     idx = 1 if array_text.startswith("[") else 0
@@ -401,6 +414,17 @@ def rewrite_flexbody_meshes_with_transforms(
 
     inherited_options = tuple(inherited_options)
     section_rows = _section_node_transform_rows(array_text)
+    display_offsets = shared_bake.display_offsets if shared_bake is not None else {}
+    display_rows = set()
+    if display_offsets:
+        from beamxp import hand_drive_core as core
+
+        enabled = [(start, end) for start, end, active in core.jbeam_syntax._gated_row_spans(array_text, variables)
+                   if active]
+        if enabled:
+            first, last = enabled[0]
+            header = sjson.decode(array_text[first:last])
+            display_rows = {start for start, _ in enabled[1:]}
     out: list[str] = []
     cursor = 0
     for start, end, row in spans:
@@ -409,8 +433,22 @@ def rewrite_flexbody_meshes_with_transforms(
         new_row = row
         baked_mesh = None
         row_transform: tuple[str, float] | None = row_transforms.get(mesh) if mesh else None
+        display_shift = (display_offsets.get(mesh)
+                         if start in display_rows and row_transform and row_transform[0] == "mirror" else None)
         if row_transform is not None:
-            row = _flexbody_slot_pose(section_rows.get(start, row), inherited_options)
+            row = section_rows.get(start, row)
+            if display_shift:
+                # 2026-12-02: tableSchema.processJbeamTableRow requires all
+                # header columns before options, even omitted nonFlexMaterials.
+                missing = len(header) - len(sjson.decode(row))
+                if missing > 0:
+                    row = row[:-1] + ", null" * missing + "]"
+            row = _flexbody_slot_pose(row, inherited_options)
+            if display_shift and vector_from_row(row, "pos") is None:
+                # 2026-12-02: The layout planner accepts a bare row only when
+                # setting its initial pose keeps the same native bind frame.
+                # Its position can then carry both user nudges and the overlay.
+                row = _set_display_position(row, header, (0.0, 0.0, 0.0))
             new_row = row
         bake_transform_into_dae = True
         if row_transform is not None:
@@ -460,6 +498,11 @@ def rewrite_flexbody_meshes_with_transforms(
                 target = add_offset(pos_after_node_transforms(new_row, pos, inherited_options), correction)
                 new_row = replace_or_append_inline_vector(
                     new_row, "pos", pos_before_node_transforms(new_row, target, inherited_options))
+            if display_shift:
+                pos = vector_from_row(new_row, "pos")
+                target = add_offset(pos_after_node_transforms(new_row, pos, inherited_options), display_shift)
+                new_row = _set_display_position(
+                    new_row, header, pos_before_node_transforms(new_row, target, inherited_options))
         if baked_mesh is not None:
             new_row = re.sub(
                 rf'(\[\s*)"{re.escape(mesh)}"(?=\s*(?:,|\[|\{{))',
@@ -4041,6 +4084,7 @@ def clone_part_for_target(
             flexbody_row_transforms,
             inherited_options,
             shared_bake,
+            trigger_variables,
         ),
     ))
     edits.append((

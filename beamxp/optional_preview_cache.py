@@ -11,7 +11,7 @@ from beamxp.core.work_cache import WorkCache
 
 INVENTORY_VERSION = 3
 FITMENT_VERSION = 5  # 2026-11-29: Cached slot selections separate missing defaults from fitted parts.
-PLACEMENT_VERSION = 1
+PLACEMENT_VERSION = 2  # 2026-12-02: Optional display layers carry their fitted screen relationship.
 
 
 def record_key(*values):

@@ -1,9 +1,10 @@
 param(
-    [string]$Version = "0.3.5-alpha",
+    [string]$Version = "0.4.0.1",
     # Signs the MSIX with this certificate (Cert:\CurrentUser\My thumbprint).
     # Left empty the package is packed unsigned, which installs in developer
     # mode with: Add-AppxPackage -Path <msix> -AllowUnsigned
-    [string]$SignThumbprint = ""
+    [string]$SignThumbprint = "",
+    [string]$StoreVersion = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -101,18 +102,20 @@ function Find-SdkTool {
     return $candidate
 }
 
-# MSIX identities take a strictly numeric four-part version, so "0.3.5-alpha"
-# packages as "0.3.5.0". The revision (fourth) part must be 0 for the Store.
+# 2026-12-03: The Store reserves the fourth field. Give a four-part public
+# release its own increasing Store identity and retain its public filename.
 $MsixVersion = $null
 $VersionCore = ($Version -split '[-+]')[0]
 $VersionParts = @($VersionCore -split '\.')
 if ($VersionParts.Count -ge 1 -and $VersionParts.Count -le 4 -and
         ($VersionParts | Where-Object { $_ -notmatch '^\d+$' }).Count -eq 0) {
-    while ($VersionParts.Count -lt 4) {
-        $VersionParts += "0"
+    if ($StoreVersion) {
+        $MsixVersion = $StoreVersion
+    } elseif ($Version -eq "0.4.0.1") {
+        $MsixVersion = "1.4.1.0"
+    } elseif ($VersionParts.Count -lt 4 -or $VersionParts[3] -eq "0") {
+        $MsixVersion = ($VersionParts + @("0", "0", "0"))[0..3] -join '.'
     }
-    $VersionParts[3] = "0"
-    $MsixVersion = $VersionParts -join '.'
 }
 
 $MsixNote = $null
@@ -120,14 +123,15 @@ $ReleaseMsix = $null
 
 if (!(Test-Path $MsixManifest) -or !(Test-Path $MsixAssets)) {
     $MsixNote = "SKIPPED (no $MsixSourceDir manifest/Assets)"
-} elseif (!$MsixVersion) {
-    $MsixNote = "SKIPPED (cannot derive an MSIX version from '$Version')"
+} elseif ($MsixVersion -notmatch '^[1-9]\d*\.\d+\.\d+\.0$' -or
+        @($MsixVersion -split '\.' | Where-Object { [double]$_ -gt 65535 }).Count) {
+    throw "Pass -StoreVersion with an increasing four-part MSIX identity, first field above zero and fourth field zero."
 } else {
     $MakeAppx = Find-SdkTool "makeappx.exe"
     if (!$MakeAppx) {
         $MsixNote = "SKIPPED (makeappx.exe not found; install the Windows 10/11 SDK)"
     } else {
-        $ReleaseMsix = Join-Path $ReleaseDir "BeamXP-$($VersionParts[0..2] -join '.')-x64.msix"
+        $ReleaseMsix = Join-Path $ReleaseDir "BeamXP-$VersionCore-x64.msix"
 
         if (Test-Path $MsixStageDir) {
             Remove-Item -LiteralPath $MsixStageDir -Recurse -Force

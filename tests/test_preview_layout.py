@@ -71,7 +71,7 @@ def test_diagnostics_keep_preview_size_and_long_text_scrolls(width, monkeypatch,
             root.update()
             assert viewer.structure_label_var.get() == 'JBeam / Nodes' + label
             assert (viewer.canvas.winfo_width(), viewer.canvas.winfo_height()) == initial
-        viewer.set_structure_preview(None, 'Updating JBeam proposals…', state='working')
+        viewer.set_structure_preview(None, 'Updating JBeam overlay…', state='working')
         viewer.structure_var.set(False)
         viewer._toggle_structures()
         assert viewer.structure_label_var.get() == 'JBeam / Nodes'
@@ -83,11 +83,21 @@ def test_diagnostics_keep_preview_size_and_long_text_scrolls(width, monkeypatch,
             viewer._toggle_structures()
             root.update()
             assert (viewer.canvas.winfo_width(), viewer.canvas.winfo_height()) == initial
+            assert bool(viewer.proposals_check.winfo_ismapped()) == bool(message)
             if message:
                 assert app.preview_diagnostics.text.yview()[1] < 1
                 assert "Selected mesh" in app.preview_diagnostics.text.get("1.0", "end")
             else:
                 assert app.preview_diagnostics.text.get("1.0", "end").strip() == ""
+        viewer.on_structure_toggle = Mock()
+        viewer.structure_var.set(True)
+        viewer._toggle_structures()
+        viewer.proposals_check.invoke()
+        assert viewer.show_proposals
+        viewer.on_structure_toggle.assert_called_once()
+        viewer.structure_var.set(False)
+        viewer._toggle_structures()
+        assert not viewer.show_proposals
         texture_var = viewer.texture_status_var
         viewer.destroy()
         viewer = None

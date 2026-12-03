@@ -18,6 +18,7 @@ from xml.etree import ElementTree as ET
 from beamxp import transform_helpers
 from beamxp.core.dae import dae_unit_scale, ensure_dae_node_matrix
 from beamxp.core.dae_scene import node_local_matrix
+from beamxp.core.geometry import swapped_mesh_matrix
 from beamxp.translation_offsets import additional_translation, additional_translations, offset_vector, add_offset
 from beamxp.core.beam_json import (
     add_missing_json_commas,
@@ -1195,7 +1196,7 @@ def trigger_modes_for_part(
     part_body: str,
     node_positions: dict[str, tuple[float, float, float]],
     target_hand: str,
-    *, selected: dict[str, object] | None = None, answer_keys=None,
+    *, selected: dict[str, object] | None = None, answer_keys=None, swap_cache=None,
 ) -> dict[str, tuple[str, float, list[list[float]] | None] | None]:
     """The user's answers for one part's triggers, as owner transforms.
 
@@ -1219,6 +1220,8 @@ def trigger_modes_for_part(
     resolved: dict[str, tuple[str, float, list[list[float]] | None] | None] = {}
     if answer_keys is None:
         answer_keys = _trigger_answer_keys(context, part_body, node_positions, chosen)
+    if swap_cache is None:
+        swap_cache = {}
     for trigger_id, key in answer_keys.items():
         mode = chosen[key]
         if mode == MODE_FOLLOW:
@@ -1226,7 +1229,8 @@ def trigger_modes_for_part(
             from beamxp.trigger_follow import resolve
 
             resolved[trigger_id] = resolve(core, context, conversion, part_body, trigger_id,
-                                           node_positions, target_hand, record=records.get(key), selected=selected) or ('follow-unresolved', 0., None)
+                                           node_positions, target_hand, record=records.get(key), selected=selected,
+                                           swap_cache=swap_cache) or ('follow-unresolved', 0., None)
             continue
         if mode == MODE_TRANSLATE:
             # The box's own Move X wins over the shared delta, and carries a
@@ -1986,7 +1990,7 @@ def _generated_clone_plan(
     required_structure_parts: set[str] | None = None,
     swapped_seat_parts: Iterable[str] = (),
     carried_seat_parts: Iterable[str] = (),
-    *, optional_parts: set[str] | None = None,
+    *, optional_parts: set[str] | None = None, swap_cache=None, display_layout_meshes=(), optional_display_meshes=(),
 ) -> dict[str, str]:
     """Generated source part -> output part id for one config.
 
@@ -2005,6 +2009,7 @@ def _generated_clone_plan(
     generated_parts: dict[str, str] = {}
     bridge_required_parts: set[str] = set()
     follow_required_parts: set[str] = set()
+    display_parts: set[str] = set()
     parts_with_child_slots: set[str] = set()
     part_children: dict[str, set[str]] = {}
     selected_part_ids = {str(part_id) for part_id in selected["parts"]}
@@ -2032,6 +2037,8 @@ def _generated_clone_plan(
         optional_parts = candidates(core, context, selected, object_modes, authored_parts,
                                     handled_parts=converted_parts(core, context, conversion or {}))
     pending_part_ids = selected_part_ids | optional_parts
+    if swap_cache is None:
+        swap_cache = {}
     inspected_part_ids: set[str] = set()
     while pending_part_ids:
         source_part_id = pending_part_ids.pop()
@@ -2075,7 +2082,7 @@ def _generated_clone_plan(
                 context,
                 part_body,
                 node_positions or {},
-                target_hand, selected=selected,
+                target_hand, selected=selected, swap_cache=swap_cache,
             )
             if conversion is not None and in_trim
             else None
@@ -2083,16 +2090,22 @@ def _generated_clone_plan(
         if trigger_follows:
             from beamxp.trigger_follow import needs_rewrite
 
-            if any(owner is not None and owner[0] == 'follow' and needs_rewrite(owner.data)
+            if any(owner is not None and (
+                    owner[0] == 'follow' and needs_rewrite(owner.data)
+                    or owner[0] == 'mirror' and 'triggerEventLinks' in part_body)
                    for owner in trigger_follows.values()):
                 follow_required_parts.add(source_part_id)
+        meshes = part_mesh_names_for_context(context, source_part_id)
+        potential_layout = optional_display_meshes if source_part_id in optional_parts else display_layout_meshes
+        if potential_layout and not meshes.isdisjoint(potential_layout):
+            display_parts.add(source_part_id)
         if source_part_id in required_structure_parts or _part_needs_generated_clone(
             context,
             source_part_id,
             part_body,
             object_modes,
             node_mirror_map,
-            part_mesh_names_for_context(context, source_part_id),
+            meshes,
             node_positions if in_trim else None,
             owners if in_trim else None,
             trigger_follows,
@@ -2123,7 +2136,7 @@ def _generated_clone_plan(
                 )
                 bridge_required_parts.add(source_part_id)
                 changed = True
-    if required_structure_parts or follow_required_parts:
+    if required_structure_parts or follow_required_parts or display_parts:
         from hashlib import sha256
 
         # 2026-10-21: Physical plans resolve against a trim's variables and
@@ -2133,7 +2146,9 @@ def _generated_clone_plan(
         # 2026-11-21: Follow also resolves against this trim's fitted geometry.
         # Sharing later merges equivalent bodies or gates genuinely different
         # rows; the early cache must not publish the first trim's pose to all.
-        scoped = set(required_structure_parts) | follow_required_parts
+        # 2026-12-02: A shared screen part can have a different display host
+        # in another trim. The final sharing pass specializes its fitted rows.
+        scoped = set(required_structure_parts) | follow_required_parts | display_parts
         changed = True
         while changed:
             parents = {part for part in generated_parts if part_children.get(part, set()) & scoped}
@@ -2182,7 +2197,9 @@ def write_generated_jbeam_and_configs(
 ) -> list[str]:
     check()
     from beamxp import hand_drive_core as core
+    from beamxp.display_layout import overlay_offsets, possible_webview_meshes
     from beamxp.instance_transforms import project
+    from beamxp.trigger_action_outputs import GeneratedPartIndex
     context, conversion = project(core, context, conversion, check)
     slot_pair_plans = slot_pair_plans or {}
     from types import SimpleNamespace
@@ -2192,6 +2209,7 @@ def write_generated_jbeam_and_configs(
         node_mirror_map=node_mirror_map, translate_magnitudes=translate_magnitudes,
     )
     cloned_bodies: list[str] = []
+    control_part_index = GeneratedPartIndex(core, context, cloned_bodies)
     cloned_part_ids: set[str] = set()
     clone_identities: dict[str, tuple[str, str]] = {}
     selected_clone_ids: set[str] = set()
@@ -2205,6 +2223,8 @@ def write_generated_jbeam_and_configs(
     from beamxp.optional_build import candidates, converted_parts, equipped_part
 
     handled_parts = converted_parts(core, context, conversion, slot_pair_plans)
+    mirrored = {mesh for mesh, mode in object_modes.items() if mode == MODE_MIRROR}
+    optional_display_meshes = None
 
     configurations = sorted(variant_targets.items())
     if generation_cache is not None:
@@ -2223,6 +2243,7 @@ def write_generated_jbeam_and_configs(
         pc = load_context_pc(context, variant.pc_path)
         slot_plan = slot_pair_plans.get(config_name)
         selected = selected_parts_for_config(context, config_name)
+        layout = overlay_offsets(core, context, selected, object_modes) if len(mirrored) >= 2 else {}
         from beamxp.h_pattern import axes_for_selection
         h_pattern_axes = axes_for_selection(core, context, selected)
         selected_node_positions = selected_node_positions_for_config(context, config_name)
@@ -2285,6 +2306,11 @@ def write_generated_jbeam_and_configs(
         optional_parts = candidates(
             core, context, selected, object_modes, authored_parts, check, handled_parts=handled_parts,
             relocated_parts={str(row.get('partId') or '') for row in slot_pair_plan_relocations(slot_plan)})
+        if optional_parts and optional_display_meshes is None and len(mirrored) >= 2:
+            optional_display_meshes = mirrored.intersection(possible_webview_meshes(core, context))
+        swap_cache = {}
+        control_features = {}
+        control_clones = []
         generated_parts_for_source = _generated_clone_plan(
             context,
             selected,
@@ -2299,7 +2325,8 @@ def write_generated_jbeam_and_configs(
             (structure_plan.required_parts if structure_plan is not None else set()) | exhaust_parts | seat_bodies.keys(),
             swapped_seat_parts=seat_bodies,
             carried_seat_parts=structure_plan.carried_seats if structure_plan is not None else (),
-            optional_parts=optional_parts,
+            optional_parts=optional_parts, swap_cache=swap_cache,
+            display_layout_meshes=layout.keys(), optional_display_meshes=optional_display_meshes or (),
         )
         if structure_plan is not None:
             structure_reports[config_name]["generatedParts"] = generated_parts_for_source
@@ -2418,11 +2445,14 @@ def write_generated_jbeam_and_configs(
             optional_fit = not placed and str(source_part_id) in optional_parts and bool(mesh_hits)
             part_selection = selected
             part_h_pattern_axes = h_pattern_axes
+            part_layout = layout if active_part and not placed else {}
             if optional_fit:
                 inherited_options, fitted_nodes, part_selection = equipped_part(
                     core, context, config_name, str(source_part_id), check, include_selection=True)
                 part_node_positions = {**context.node_positions, **fitted_nodes}
                 part_h_pattern_axes = axes_for_selection(core, context, part_selection)
+                if optional_display_meshes and not optional_display_meshes.isdisjoint(mesh_hits):
+                    part_layout = overlay_offsets(core, context, part_selection, part_modes)
 
             mesh_map = {}
             for mesh in mesh_hits:
@@ -2533,6 +2563,7 @@ def write_generated_jbeam_and_configs(
                 translate_magnitudes=translate_magnitudes,
                 baked_specs=baked_shared_specs,
                 translation_offsets=additional_translations(conversion, part_modes),
+                display_offsets={mesh: part_layout[mesh][1] for mesh in mesh_hits if mesh in part_layout},
             )
             # Interaction triggers follow the geometry they label -- a
             # translated indicator stalk slides its trigger across rather than
@@ -2564,10 +2595,13 @@ def write_generated_jbeam_and_configs(
                 part_body,
                 part_node_positions,
                 target_hand, selected=part_selection,
+                swap_cache=swap_cache if part_selection is selected and part_node_positions is prop_node_positions else None,
             )
-            part_trigger_variables = next((part_instance_variable_scope(part_selection, instance)
-                for instance in selected_part_instances(part_selection)
-                if str(instance.get('part_id')) == str(source_part_id)), {}) if part_trigger_follows else {}
+            part_variables = {}
+            if part_trigger_follows or shared_bake.display_offsets:
+                part_variables = next((part_instance_variable_scope(part_selection, instance)
+                    for instance in selected_part_instances(part_selection)
+                    if str(instance.get('part_id')) == str(source_part_id)), {})
 
             # 2026-10-20: Physical edits address authored table rows. Apply
             # before cloning can insert synthetic trigger-frame rows; visual
@@ -2613,7 +2647,7 @@ def write_generated_jbeam_and_configs(
                     part_beam_options,
                     set(part_structure.positions if part_structure is not None else ()) |
                     set(part_exhaust.structure.positions if part_exhaust else ()),
-                    trigger_variables=part_trigger_variables,
+                    trigger_variables=part_variables,
                     h_pattern_axes=part_h_pattern_axes,
                 )
             from beamxp.mirror_controls import follow_reflected_glass, reflected_part_side, set_part_side
@@ -2648,20 +2682,30 @@ def write_generated_jbeam_and_configs(
                           if str(instance.get("part_id")) == str(source_part_id)), {}),
                     source_body=part_body,
                     frame_mappings=[item for decision in part_structure.decisions if decision["status"] == "fixed"
-                                    for item in decision.get("attachments", {}).get("triggerFrames", [])
-                                    if item["part"] == str(source_part_id)],
+                                    for item in decision.get("attachments", {}).get("triggerFrames", [])],
+                    frame_part=str(source_part_id),
                     slider_frames={tuple(item["frame"]): item["axisWeight"] for decision in part_structure.decisions
                                    if decision["status"] == "fixed"
                                    and (item := decision.get("attachments", {}).get("sliderTravel"))
                                    and item["part"] == str(source_part_id)},
                 )
+            if not placed and (active_part or optional_fit) and part_trigger_follows and 'triggerEventLinks' in cloned_body:
+                from beamxp.trigger_action_poses import collect
+
+                features = control_features if part_selection is selected else {}
+                if collect(core, context, part_selection, conversion, str(source_part_id), cloned_body,
+                           part_trigger_follows, part_node_positions, part_structure.positions if part_structure else {},
+                           target_hand, features, swap_cache=swap_cache if part_selection is selected else None):
+                    control_clones.append((len(cloned_bodies), str(source_part_id), part_selection, features))
             cloned_bodies.append(cloned_body)
 
+        relocated_origins = {}
         for relocation in slot_pair_plan_relocations(slot_plan):
             check()
             source_part_id = str(relocation.get("partId") or "")
             target_slot = str(relocation.get("slotId") or "")
             new_part_id = relocated_part_name(source_part_id, target_hand, target_slot)
+            relocated_origins[new_part_id] = source_part_id
             slot_updates[target_slot] = new_part_id
             if new_part_id in cloned_part_ids or relocation_context is None:
                 continue
@@ -2699,6 +2743,22 @@ def write_generated_jbeam_and_configs(
         parts.update(slot_updates)
         pc["parts"] = parts
         apply_replace_source_slot_updates(context, conversion, selected, pc, target_hand)
+        # 2026-12-02: A reflected panel's buttons may be declared by different
+        # fitted parts. Finish the slot choices and poses before binding actions.
+        if control_clones:
+            from beamxp.trigger_action_outputs import FittedMirrorMeshes, write_definitions
+            from beamxp.trigger_action_remap import retarget_part_links
+
+            definitions = {}
+            for index, part, selection, features in control_clones:
+                check()
+                if 'mirror_meshes' not in features:
+                    features['mirror_meshes'] = FittedMirrorMeshes(
+                        core, context, selection, pc, control_part_index, clone_identities, relocated_origins)
+                    features['action_definitions'] = definitions
+                cloned_bodies[index] = retarget_part_links(
+                    core, context, selection, conversion, cloned_bodies[index], features, source_part=part)
+            write_definitions(output_vehicle_dir, definitions)
         pending_configs.append((variant, config_name, target_hand, pc))
 
     # 2026-10-23: Plan per trim, but publish one counterpart per source part.
@@ -2726,12 +2786,15 @@ def write_generated_jbeam_and_configs(
             )
         cloned_bodies[index] = body
     configuration_variables: dict[str, dict] = {}
+    from beamxp.trigger_highlights import retarget_swapped_highlights
+    linked_bakes = retarget_swapped_highlights(core, cloned_bodies, clone_identities, selected_clone_uses, baked_shared_specs)
     cloned_bodies, part_aliases = share_equivalent_parts(
         cloned_bodies, clone_identities, baked_shared_specs,
         selected_ids=selected_clone_ids,
         counterpart_names=counterpart_names,
         selected_uses=selected_clone_uses,
         configuration_variables=configuration_variables,
+        linked_bakes=linked_bakes,
     )
     for report in structure_reports.values():
         report["generatedParts"] = replace_references(report["generatedParts"], part_aliases)
@@ -3241,6 +3304,8 @@ def full_vehicle_preview_payload(
         world = source_matrix(mesh, world, kind)
         if target_hand is None or mode not in convertible:
             return world
+        if mode == MODE_MIRROR_STRUCTURAL:
+            return swapped_mesh_matrix(world, kind)
         # Signed against this trim's target hand, exactly as the build does it.
         # Zero for the modes that take no nudge, which leaves their matrices
         # identical to what they were before Move X reached them.
@@ -3258,22 +3323,8 @@ def full_vehicle_preview_payload(
             # the child-preview pass forces this mode onto rows that keep their
             # OWN geometry -- so there is nothing here to reflect.
             return world
-        if mode == MODE_MIRROR_STRUCTURAL and kind == "prop":
-            # A Swap Mesh prop is handed the twin's geometry, which arrives
-            # sitting at the TWIN's pivot on the far side of the car. The build
-            # anchors it at mirror(twin position) with the copy reflected in
-            # prop-model space, which is T(A)*R*S*T(-p_twin) -- and since the
-            # pair reflects (p_twin = S*p), that is the row's own placement with
-            # the reflection applied to the geometry first, i.e. world*S. Left-
-            # multiplying instead would subtract this side's pivot from geometry
-            # standing on the other side, and fling the mesh across the car.
-            return multiply_matrix(world, mirror)
-        # Mirror, and Swap Mesh on a flexbody: the build mirrors the row's own
-        # pos/rot and supplies a world-mirrored copy of the mesh
-        # (P'*(S*M*S)*(S*g) = S*(P*M*g) in mesh_placement.baked_dae_matrix), so
-        # what lands on screen is this row's placement reflected. Without it a
-        # swapped pair merely trades geometry across two rows that are already
-        # each other's reflection, and the render does not change at all.
+        # 2026-12-02: Mirror reflects both the row pose and baked geometry.
+        # P'*(S*M*S)*(S*g) = S*(P*M*g) in mesh_placement.baked_dae_matrix.
         return multiply_matrix(
             multiply_matrix(translation_matrix(add_offset((delta, 0.0, 0.0), correction)), mirror), world
         )
@@ -3557,6 +3608,7 @@ def full_vehicle_preview_payload(
         extra_targets: set[str] | None = None,
         fitment_config: str = "",
     ) -> None:
+        from beamxp.display_layout import overlay_candidates
         from beamxp.preview_bindings import resolved_material_rows
         from beamxp.preview_plates import plate_side
         from beamxp.source_analysis_inputs import source_analysis_inputs
@@ -3565,6 +3617,8 @@ def full_vehicle_preview_payload(
         row_meshes = row_meshes or {}
         positioned_extras = set()
         row_inputs = source_analysis_inputs(context)
+        display_pairs = (overlay_candidates(core, context, selected_tree)
+                         if target_hand and view != "stock" and not force_mode and not relocated else {})
         for part_instance in selected_part_instances(selected_tree):
             if cancel_check is not None:
                 cancel_check()
@@ -3691,6 +3745,9 @@ def full_vehicle_preview_payload(
                                 "kind": kind,
                                 "row_index": row_index,
                                 "material_overrides": material_overrides,
+                                **({"display_layout": display_pairs[mesh]}
+                                   if mesh in display_pairs and kind == "flex" and variant_view != "stock"
+                                   and not row_mesh and variant_mesh == mesh else {}),
                                 "plate_side": side,
                                 # 2026-10-25: colour follows the controlling row;
                                 # placement still follows the export's reflection.
@@ -3909,6 +3966,20 @@ def full_vehicle_preview_payload(
             }
         )
 
+    # 2026-12-02: Optional placement caches carry the fitted relationship.
+    # Apply the current modes after lookup, exactly once, to converted vertices.
+    display_layout_meshes = set()
+    for row in instances:
+        if pair := row.get("display_layout"):
+            host, delta = pair
+            display_layout_meshes.update((row["mesh"], host))
+            if row["mode"] == MODE_MIRROR and object_modes.get(host) == MODE_MIRROR:
+                matrix = list(row["matrix"])
+                for i, value in enumerate(delta):
+                    matrix[4 * i + 3] += value
+                row["matrix"] = matrix
+    source_ids = getattr(context, "_instance_mesh_sources", {})
+    display_layout_meshes.update(source_ids[mesh] for mesh in tuple(display_layout_meshes) if mesh in source_ids)
     cache_dir = context.project_dir / "blender_preview" / "dae_cache"
     for entry in dae_entries:
         entry["path"] = str(extract_preview_dae(Path(str(entry["zip"])), str(entry["dae_path"]),
@@ -3931,6 +4002,7 @@ def full_vehicle_preview_payload(
         "pose_auto_delta_magnitude": auto_delta_magnitude(context, conversion),
         "dae_files": dae_entries,
         "instances": instances,
+        "display_layout_meshes": sorted(display_layout_meshes),
         "skipped_meshes": _skipped_preview_meshes(skipped, instances),
         "rotation_calibration": rotation_counts,
         "trigger_boxes": [] if source_only else preview_trigger_boxes(
@@ -4062,10 +4134,11 @@ def preview_trigger_boxes(
     ) if corrections else None
     boxes: list[dict[str, object]] = []
     seen: set[tuple] = set()
+    swap_cache = {}
     for part_id, part_body in trigger_part_views(context, selected):
         answer_keys = _trigger_answer_keys(context, part_body, node_positions, chosen) if chosen else {}
         following = trigger_modes_for_part(conversion, context, part_body, node_positions, target_hand,
-                                           selected=selected, answer_keys=answer_keys) if any(
+                                           selected=selected, answer_keys=answer_keys, swap_cache=swap_cache) if any(
                                                chosen[key] == MODE_FOLLOW for key in answer_keys.values()) else {}
         owners = None
         if corrections:

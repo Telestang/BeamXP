@@ -2,9 +2,9 @@
 
 BeamXP builds OEM-quality right-hand-drive conversions for BeamNG.drive, from a single race car to an entire model range. It converts the cockpit, controls and supporting hardware together, so the finished car looks and drives like a factory right-hand-drive variant. It works with stock vehicles and compatible mods, and can also convert right-hand-drive vehicles to left-hand drive.
 
-**Get BeamXP for Windows** · [Microsoft Store](https://apps.microsoft.com/detail/9msncq8zhp84) · [Download the v0.4.0-alpha Windows ZIP](https://github.com/Telestang/BeamXP/releases/download/v0.4.0-alpha/BeamXP-0.4.0-alpha-windows.zip)
+**Get BeamXP for Windows** · [Microsoft Store](https://apps.microsoft.com/detail/9msncq8zhp84) · [Download the v0.4.0.1 Windows ZIP](https://github.com/Telestang/BeamXP/releases/download/v0.4.0.1/BeamXP-0.4.0.1-windows.zip)
 
-**Linux x86-64** · [Download the Ubuntu installer or portable archive](https://github.com/Telestang/BeamXP/releases/tag/v0.4.0-alpha) · [Installation instructions](#running-on-linux)
+**Linux x86-64** · [Download the Ubuntu installer or portable archive](https://github.com/Telestang/BeamXP/releases/tag/v0.4.0.1) · [Installation instructions](#running-on-linux)
 
 The Microsoft Store release is well behind current development, and an update is expected soon.
 
@@ -15,8 +15,8 @@ The Microsoft Store release is well behind current development, and an update is
 ## From the driver’s seat
 
 - **Visibility and lighting.** The driver’s camera moves across, and the wing mirrors use the correct glass and aim for the new driving position. Headlights with left- and right-traffic beam patterns switch to the appropriate dipped beam.
-- **Working controls.** Pedals, stalks and instruments move with the driving position. Clickable areas follow their switches and handles. A converted H-pattern shifter still moves into the correct gate for each gear.
-- **Readable surfaces and live displays.** BeamXP corrects lettering, switch symbols and dial markings in place, including details picked out by gloss or embossing. It preserves the orientation of navigation and instrument screens and keeps live displays working when the original car and its conversion are spawned together. [See texture correction in motion](Screenshots/interior_reveal_720_orange_pingpong.gif)
+- **Working controls.** Pedals, stalks and instruments move with the driving position. Clickable areas follow their switches and handles. When reflecting a panel reverses a pair of window or mirror controls, BeamXP can reconnect them to the corresponding left and right actions. Door handles keep operating their own latches. A converted H-pattern shifter still moves into the correct gate for each gear.
+- **Readable surfaces and live displays.** BeamXP corrects lettering, switch symbols and dial markings in place, including details picked out by gloss or embossing. When a clock or other live overlay sits on a reflected navigation screen, BeamXP keeps it in its original corner. Navigation and instrument displays stay readable, including when both the original car and its conversion are spawned together. [See texture correction in motion](Screenshots/interior_reveal_720_orange_pingpong.gif)
 
 ## One conversion across the model range
 
@@ -33,17 +33,29 @@ The published Cherrier Percheron UKDM covers all 22 configurations, including th
 3. **Check the physical conversion.** Enable **JBeam structures** to move supported assemblies, such as steering linkages, with their mounts. Inspect attachments in the node overlay or use **Suggest fixes**. The build report names each trim and part where only the visual conversion could be verified.
 4. **Install and drive.** **Build + Install** installs a mod ZIP. The converted trims appear alongside the originals in the vehicle selector. **Build+Install+Test** also opens the selected conversion on Gridmap V2 in a temporary BeamNG profile. Projects autosave, and you can import settings for a matching vehicle. [Example conversion settings](examples/conversion_configs/)
 
+### How long does a conversion take?
+
+Allow several minutes for a build. These runs give a sense of the range on the development PC. The time depends on the vehicle, your hardware and how much work BeamXP can reuse.
+
+| Vehicle | Configurations built | Measured time |
+| --- | ---: | --- |
+| Volvo V60, Kia EV3 and Ibishu Hopper | 15, 12 and 26 respectively | About 6 minutes per vehicle from an already loaded project, through writing the unpacked mod. |
+| Cherrier Percheron | 22 | About 9 minutes to build and verify the ZIP with an empty correction cache. A repeat build with preparation already complete took about 1 minute. |
+| Dacia/Renault M0 Platform | 1 Sandero R.S. | 38 minutes 44 seconds to build and verify the ZIP with an empty correction cache. The main texture pass alone took 25 minutes 32 seconds. |
+
+The Dacia/Renault pack is a worst-case example. It combines several cars under one BeamNG vehicle entry and supplies high-poly meshes as cached DTS files, which BeamXP converts to DAE and reuses. The tested Sandero showed about 921,000 triangles in the preview. Even with just that trim selected, the build processed 826 texture groups in the main mesh file to preserve options such as paint skins. The pack contains 1,383 configurations. For scale, BeamNG.drive 0.40.6 ships 997 car and truck configurations combined.
+
 ## Plates and finishing touches
 
 Design EU, US or Japanese plates with independent front and rear artwork, your own fonts and an optional BeamXP dealer wordmark. Set a default registration for the vehicle or give a trim its own number. BeamXP can bundle the design with the conversion or export a reusable plate pack. An optional BeamXP rear-window sticker credits the tool on the finished vehicle.
 
 ## Running on Linux
 
-The Linux packages include Python and Tk. On Ubuntu 24.04 x86-64, open the `.deb` with your software installer, then choose **BeamXP** from the applications menu. To install the GitHub download from a terminal, run `sudo apt install ./beamxp_0.4.0.alpha_amd64.deb` from the download directory.
+The Linux packages include Python and Tk. On Ubuntu 24.04 x86-64, open the `.deb` with your software installer, then choose **BeamXP** from the applications menu. To install the GitHub download from a terminal, run `sudo apt install ./beamxp_0.4.0.1_amd64.deb` from the download directory.
 
-For a portable copy, extract `BeamXP-0.4.0-alpha-linux-x86_64.tar.gz` and run `./BeamXP/BeamXP`. Keep the adjacent `_internal` directory with the executable. On first launch, select the game’s `content/vehicles` and mods folders. **Build + Install** writes the converted mod to that folder. The in-game test launcher currently looks for the Windows BeamNG executable.
+For a portable copy, extract `BeamXP-0.4.0.1-linux-x86_64.tar.gz` and run `./BeamXP/BeamXP`. Keep the adjacent `_internal` directory with the executable. On first launch, select the game’s `content/vehicles` and mods folders. **Build + Install** writes the converted mod to that folder. The in-game test launcher currently looks for the Windows BeamNG executable.
 
-To build both packages from a source checkout, run `python3 packaging/build_linux.py 0.4.0-alpha` on x86-64 Linux or WSL2. The build needs Python 3.11 or newer with Tkinter, venv and pip, plus GNU tar, binutils and dpkg. The packages are written to `release/`.
+To build both packages from a source checkout, run `python3 packaging/build_linux.py 0.4.0.1` on x86-64 Linux or WSL2. The build needs Python 3.11 or newer with Tkinter, venv and pip, plus GNU tar, binutils and dpkg. The packages are written to `release/`.
 
 ## Running from source
 

@@ -21,6 +21,7 @@ VERSION = 11  # 2026-11-29: Refresh pipe plans that carry physical slider positi
 def prepare_support(core, context, conversion, config, *, inputs, selected=None, check=lambda: None):
     from beamxp.exhaust.service import prepare as prepare_exhaust
     from beamxp.exhaust.settings import entries, normalized
+    from beamxp.jbeam_preparation import VERSION as structure_version
     from beamxp.jbeam_preparation import _atomic_write, _stamp
     from beamxp.seat_swaps import plan as plan_seats
 
@@ -38,7 +39,10 @@ def prepare_support(core, context, conversion, config, *, inputs, selected=None,
     for obj in objects:
         if obj is not None:
             archives.add(obj.dae_source_zip or context.source_zip)
-    key = identity((VERSION, context.project_dir, context.vehicle_id, config, selected, positions, graph_key[:2],
+    # 2026-12-02: A multi-pipe result can contain a complete physical plan.
+    # Seat and standalone exhaust records do not depend on the structure planner.
+    version = (VERSION, structure_version) if setting['enabled'] and setting.get('pipes') else VERSION
+    key = identity((version, context.project_dir, context.vehicle_id, config, selected, positions, graph_key[:2],
                     [(part, core.part_body_for_context(context, part)) for part in sorted(selected.get("parts", ()))],
                     inputs.object_modes, inputs.structural_sources, inputs.variant_targets[config], authored,
                     setting, objects, getattr(inputs, 'translate_magnitudes', {}), conversion.get('structureSymmetryTolerancePercent'),

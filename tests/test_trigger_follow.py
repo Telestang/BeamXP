@@ -130,6 +130,65 @@ def test_final_adoption_matches_preview_export_after_physical_frame_change(tmp_p
     assert_points(stock, boxes[0]['vertices_stock'])
 
 
+def test_swap_frame_uses_fitted_receiver_group_and_compensates_physical_remount(monkeypatch):
+    from beamxp.jbeam_structure_visuals import preserve_structure_visuals
+    from beamxp.trigger_follow import swap_frame_nodes
+
+    src = ['ref_l', 'axis_l', 'up_l']
+    dst = ['ref_r', 'axis_r', 'up_r']
+    nodes = dict(zip(src, NODES.values()))
+    nodes.update({name: (-x, y, z) for name, (x, y, z) in zip(dst, NODES.values())})
+    selected = {'parts': {'left_door', 'right_door'}, 'part_variables': {'right_door': {'$group': 'right'}}}
+    context = SimpleNamespace(part_array_cache={
+        (part, 'nodes'): json.dumps([['id', 'posX', 'posY', 'posZ'], {'group': group},
+                                     *[[n, *nodes[n]] for n in refs]])
+        for part, group, refs in [('left_door', 'left', src), ('right_door', '$group', dst)]})
+    source = table()
+    source[1][1:4] = src
+    row = next(_table_rows(source))[-1]
+    receiver = '["other_switch",["right"]]'
+    def fitted(kind='flex', receiver_row=receiver, cache=None):
+        return swap_frame_nodes(core, context, selected, row, nodes, receiver_row, kind, swap_cache=cache)
+    cache = {}
+    assert fitted(cache=cache) == tuple(dst)
+    with monkeypatch.context() as repeated:
+        repeated.setattr(core, 'selected_part_instances', lambda _: pytest.fail('rescanned fitted nodes'))
+        assert fitted(cache=cache) == tuple(dst)
+        assert fitted('prop', json.dumps(['signal', 'switch', [], *dst[1:]])) is None
+        assert fitted('prop', json.dumps(['signal', 'switch', *src])) is None
+    assert fitted('prop', json.dumps(['signal', 'switch', *dst])) == tuple(dst)
+    selected['part_variables']['right_door']['$group'] = 'body'
+    assert fitted() is None
+    selected['part_variables']['right_door']['$group'] = 'right'
+    selected['parts'].remove('right_door')
+    assert fitted() is None
+    assert fitted('prop', json.dumps(['signal', 'switch', *dst])) is None
+    selected['parts'].add('right_door')
+    transform = np.diag([-1., 1., 1., 1.])
+    followed = owner(transform, mode=core.MODE_MIRROR_STRUCTURAL, swap_receiver='other_switch', swap_frame=fitted())
+    output = core.rewrite_triggers(json.dumps(source), nodes, {}, follows={'switch': followed})
+    target = sjson.decode(output)
+    assert target[1][1:4] == dst
+    expected = points(transform, shape_of(source, nodes))
+    assert_points(shape_of(target, nodes), expected)
+
+    moved = {name: (x+.05, y, z) for name, (x, y, z) in nodes.items()}
+    remount = ['receiver_' + n for n in dst]
+    moved.update({new: (-nodes[n][0], *nodes[n][1:]) for new, n in zip(remount, dst)})
+    updated = preserve_structure_visuals(core, json.dumps({'triggers2': target}), nodes, moved,
+        source_body=json.dumps({'triggers2': source}), frame_part='left_switch',
+        frame_mappings=[{'part': 'right_switch', 'section': 'triggers2', 'sourceNodes': dst, 'targetNodes': remount}])
+    final = sjson.decode(updated)['triggers2']
+    assert final[1][1:4] == remount
+    assert_points(shape_of(final, moved), expected)
+    partial = {**nodes, dst[0]: nodes[dst[1]]}
+    updated = preserve_structure_visuals(core, json.dumps({'triggers2': target}), nodes, partial,
+                                         source_body=json.dumps({'triggers2': source}))
+    fallback = sjson.decode(updated)['triggers2']
+    assert fallback[1][1:4] == src
+    assert_points(shape_of(fallback, partial), expected)
+
+
 def test_follow_record_keeps_host_but_does_not_take_trigger_offsets():
     conversion = {}
     core.set_trigger_mode(conversion, 'switch', (1, 2, 3), core.MODE_FOLLOW, host='control')

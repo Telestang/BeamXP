@@ -15,6 +15,100 @@ from beamxp.mesh_preview import build_scene, parse_dae_geometry
 
 @pytest.mark.skipif(not (os.getenv('BEAMXP_TEST_DACIA_ARCHIVE') and os.getenv('BEAMXP_SCRATCH_DIR')),
                     reason='requires the Dacia M0 pack and scripts/run_in_scratch.py')
+def test_sandero_rs_window_switches_and_door_handles_follow_their_mounts(tmp_path):
+    from beamxp.build_preparation import prepare_build_inputs
+    from beamxp.core import sjson
+    from beamxp.prepared_generation import prepare_generation
+
+    ctx = core.load_vehicle_context(Path(os.environ['BEAMXP_TEST_DACIA_ARCHIVE']), 'sandero')
+    assert ctx.project_dir.is_relative_to(Path(os.environ['BEAMXP_SCRATCH_DIR']))
+    trim = '2.0L R.S. [Renault Sandero] 2020'
+    fitted = core.selected_parts_for_config(ctx, trim)
+    config = core.base_conversion_config(ctx)
+    core.set_variant_build_mode(config['variants'][trim], core.BUILD_CONVERTED)
+    config['variants'][trim]['sourceHandOverride'] = core.HAND_LHD
+    left = 'daciapack_windowswitch_electric2_FL'
+    right = 'daciapack_windowswitch_electric_FR'
+    for a, b in ((left, right), ('daciapack_doorpanel_FL', 'daciapack_doorpanel_FR')):
+        config['parts'][a].update(mode=core.MODE_MIRROR_STRUCTURAL, mirrorSource=b)
+        config['parts'][b].update(mode=core.MODE_MIRROR_STRUCTURAL, mirrorSource=a)
+    config['parts']['sandero_dashcontrol_windows']['mode'] = core.MODE_MIRROR
+    switches = {'window_left_prop': left, 'window_right_prop': left, 'window_right_prop2': right}
+    dashboard = {'window_rleft_prop3', 'window_rright_prop3'}
+    handles = {f'door_{side}{suffix}' for side in ('FL', 'FR', 'RL', 'RR') for suffix in ('', '_int')}
+    controls = handles | switches.keys() | dashboard | {'window_rleft_prop2', 'window_rright_prop2'}
+    for box in core.preview_trigger_boxes(ctx, config, fitted):
+        if box['id'] in controls:
+            host = 'sandero_dashcontrol_windows' if box['id'] in dashboard else None
+            core.set_trigger_mode(config, box['id'], box['at'], core.MODE_FOLLOW, host=host)
+
+    payload = core.full_vehicle_preview_payload(ctx, config, trim, tmp_path, provisional={})
+    rendered = {row['mesh']: row['node'] for row in payload['instances'] if row.get('view') == 'converted'}
+    assert (rendered[left], rendered[right]) == (right, left)
+    boxes = {box['id']: box for box in payload['trigger_boxes'] if box['id'] in controls}
+    assert boxes.keys() == controls
+    for name, host in switches.items():
+        assert boxes[name]['follow']['host'] == host
+    expected = {}
+    for name, box in boxes.items():
+        scale = [-1, 1, 1] if name in switches or name in dashboard else [1, 1, 1]
+        expected[name] = np.asarray(box['vertices_stock']) * scale
+        np.testing.assert_allclose(box['vertices'], expected[name], atol=1e-6, err_msg=name)
+
+    record = prepare_generation(core, ctx, config, prepare_build_inputs(core, ctx, config))
+    output, = record['configs']
+    pc = sjson.decode(record['files'][f'{output}.pc'].decode('utf-8-sig'))
+    generated = {name: data.decode('utf-8-sig') for name, data in record['files'].items() if name.endswith('.jbeam')}
+    built = replace(ctx, part_body_index={**ctx.part_body_index, **core.build_part_body_index(generated)},
+                    jbeam_texts={**ctx.jbeam_texts, **generated})
+    selected = core.resolve_selected_parts(pc, built.jbeam_texts, vehicle_id=built.source_vehicle_id,
+                                           part_body_index=built.part_body_index)
+    exported = {box['id']: np.asarray(box['vertices_stock']) for box in core.preview_trigger_boxes(built, {}, selected)}
+    for name, vertices in expected.items():
+        distances = np.linalg.norm(vertices[:, None] - exported[name][None, :], axis=2)
+        assert distances.min(axis=1).max() < .0001, name
+
+    def attachments(context, selection):
+        frames, actions, events, targets = {}, {}, {}, {}
+        for _, body in core.trigger_part_views(context, selection):
+            for name, _, _, _, refs in core.iter_trigger_rows(body):
+                if name in controls:
+                    frames[name] = tuple(refs)
+            links = core.transform_helpers.extract_named_array(body, 'triggerEventLinks') or '[]'
+            definitions = core.transform_helpers.extract_named_array(body, 'events') or '[]'
+            for event in core.iter_jbeam_table_rows(definitions):
+                events[event['id']] = tuple(event.get(key) for key in ('onDown', 'onUp', 'onChange', 'title', 'desc'))
+            for link in core.iter_jbeam_table_rows(links):
+                name, event = link['triggerId:triggers'], link['targetEventId:events']
+                if name in controls:
+                    targets[name] = event
+                    actions[name] = link['action']
+        return frames, {name: (actions[name], events[event]) for name, event in targets.items()}
+
+    original_refs, original_actions = attachments(ctx, fitted)
+    refs, actions = attachments(built, selected)
+    assert actions.keys() == original_actions.keys() == controls
+    # 2026-12-02: The same switch on the opposite door takes the other window.
+    # The two rear-window controls on the mirrored dash reverse together.
+    opposite_actions = {'window_left_prop': 'window_right_prop', 'window_right_prop': 'window_left_prop',
+                        'window_right_prop2': 'window_left_prop', 'window_rleft_prop3': 'window_rright_prop3',
+                        'window_rright_prop3': 'window_rleft_prop3'}
+    assert actions == {name: original_actions[opposite_actions.get(name, name)] for name in controls}
+    for _, body in core.trigger_part_views(built, selected):
+        for section in core.TRIGGER_SECTIONS:
+            triggers = core.transform_helpers.extract_named_array(body, section) or '[]'
+            for row in core.iter_jbeam_table_rows(triggers):
+                if row.get('id') in opposite_actions:
+                    assert not row.get('beamxpMirrorLabel'), row['id']
+    for name in handles | dashboard | {'window_rleft_prop2', 'window_rright_prop2'}:
+        assert refs[name] == original_refs[name], name
+    for name, host in switches.items():
+        opposite = 'window_right_prop2' if host == left else 'window_left_prop'
+        assert refs[name] == original_refs[opposite], name
+
+
+@pytest.mark.skipif(not (os.getenv('BEAMXP_TEST_DACIA_ARCHIVE') and os.getenv('BEAMXP_SCRATCH_DIR')),
+                    reason='requires the Dacia M0 pack and scripts/run_in_scratch.py')
 def test_sandero_rs_preserves_selected_cluster_in_converted_preview_and_export(tmp_path):
     archive = Path(os.environ['BEAMXP_TEST_DACIA_ARCHIVE'])
     ctx = core.load_vehicle_context(archive, 'sandero')
@@ -51,6 +145,91 @@ def test_sandero_rs_preserves_selected_cluster_in_converted_preview_and_export(t
     assert expected <= declared
     exported = {node for path in result.generated_daes for node in parse_dae_geometry(path).nodes}
     assert expected <= exported
+
+
+@pytest.mark.skipif(not (os.getenv('BEAMXP_TEST_DACIA_ARCHIVE') and os.getenv('BEAMXP_SCRATCH_DIR')),
+                    reason='requires the Dacia M0 pack and scripts/run_in_scratch.py')
+def test_sandero_rs_navigation_clock_keeps_its_screen_position(tmp_path):
+    from beamxp.core import sjson
+    from beamxp.core.dae import list_dae_objects_for_path
+
+    source = Path(os.environ['BEAMXP_TEST_DACIA_ARCHIVE'])
+    ctx = core.load_vehicle_context(source, 'sandero')
+    assert ctx.project_dir.is_relative_to(Path(os.environ['BEAMXP_SCRATCH_DIR']))
+    trim = '2.0L R.S. [Renault Sandero] 2020'
+    host, clock, bezel = 'sandero_screen', 'daciapack_clock_screen', 'sandero_screen_frame'
+    meshes = (host, clock, bezel)
+    config = core.base_conversion_config(ctx)
+    core.set_variant_build_mode(config['variants'][trim], core.BUILD_CONVERTED)
+    config['variants'][trim]['sourceHandOverride'] = core.HAND_LHD
+    config['fixJbeamStructures'] = False
+    for mesh in meshes:
+        config['parts'][mesh]['mode'] = core.MODE_MIRROR
+        config['parts'][mesh]['textureCorrection'] = mesh in (host, clock)
+
+    # 2026-12-02: genericGauges.lua draws the clock HTML to its own material.
+    # Its textured quad is physically offset from the separate navigation display.
+    result = core.build_batch(ctx, config, write_zip=False, install=False, save_project_config=False)
+    preview = core.full_vehicle_preview_payload(ctx, config, trim, tmp_path, source_only=True)
+    preview['instances'] = [row for row in preview['instances'] if row['mesh'] in meshes]
+    scene = build_scene(preview, cache_dir=tmp_path / 'meshes')
+    stock, converted, source_uv = {}, {}, {}
+    for name in meshes:
+        (_, _, first, end), = scene.groups[name]
+        stock[name] = scene.verts_stock[first:end]
+        converted[name] = scene.verts_converted[first:end]
+        source_uv[name] = scene.uvs[first:end]
+
+    def centre(points):
+        return (points.max(axis=0) + points.min(axis=0)) / 2
+
+    authored = centre(stock[clock]) - centre(stock[host])
+    # 2026-12-02: BeamNG X increases towards the driver's left. The original
+    # clock sits 63.72 mm left of centre, close to the top of the 146 mm screen.
+    assert .063 < authored[0] < .065 and authored[2] > .03
+    np.testing.assert_allclose(centre(converted[clock]) - centre(converted[host]), authored, atol=.0004)
+
+    output = result.unpacked_dir / ctx.vehicle_path
+    pc = sjson.decode((output / (result.generated_configs[0] + '.pc')).read_text(encoding='utf-8-sig'))
+    generated = {p.relative_to(output).as_posix(): p.read_text(encoding='utf-8-sig') for p in output.rglob('*.jbeam')}
+    index = {**ctx.part_body_index, **core.build_part_body_index(generated)}
+    fitted = core.resolve_selected_parts(pc, {**ctx.jbeam_texts, **generated},
+                                         vehicle_id=ctx.source_vehicle_id, part_body_index=index)['parts']
+    names = {core.generated_mesh_name(name, core.HAND_RHD): name for name in meshes}
+    mounts = {}
+    for part in fitted:
+        array = core.transform_helpers.extract_named_array(index[part][0], 'flexbodies')
+        for row in core.iter_jbeam_table_rows(array or '[]'):
+            if row.get('mesh') in names:
+                mounts[row['mesh']] = json.dumps([row])
+    assert mounts.keys() == names.keys()
+    mounted = {}
+    for path in result.generated_daes:
+        objects = list_dae_objects_for_path(path)
+        found = mounts.keys() & objects.keys()
+        if not found:
+            continue
+        dae = parse_dae_geometry(path)
+        for name in found:
+            mount = np.asarray(core.flexbody_row_source_matrix(mounts[name], source_object=objects[name]))
+            points, uvs = [], []
+            for matrix, gid in dae.nodes[name]:
+                world = mount @ matrix
+                points.append(dae.geoms[gid][0] @ world[:3, :3].T + world[:3, 3])
+                uvs.append(dae.uvs[gid][0])
+            part = names[name]
+            mounted[part] = np.vstack(points)
+            if part in (host, clock):
+                uv = np.vstack(uvs)
+                np.testing.assert_allclose([uv.min(0), uv.max(0)],
+                                           [source_uv[part].min(0), source_uv[part].max(0)], atol=.00001)
+                source_direction = np.corrcoef(stock[part][:, 0], source_uv[part][:, 0])[0, 1]
+                output_direction = np.corrcoef(mounted[part][:, 0], uv[:, 0])[0, 1]
+                assert source_direction * output_direction > .95, part
+    assert mounted.keys() == set(meshes)
+    np.testing.assert_allclose(centre(mounted[clock]) - centre(mounted[host]), authored, atol=.0004)
+    for part in (host, bezel):
+        np.testing.assert_allclose(centre(mounted[part]), centre(stock[part]) * [-1, 1, 1], atol=.0004)
 
 
 @pytest.mark.skipif(not (os.getenv('BEAMXP_TEST_DACIA_ARCHIVE') and os.getenv('BEAMXP_SCRATCH_DIR')),

@@ -6,7 +6,7 @@ import pickle
 import tempfile
 import unittest
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -96,6 +96,50 @@ class CandidateGlyphTests(unittest.TestCase):
 
 
 class DetectionReuseTests(unittest.TestCase):
+    def test_prepared_and_donated_flips_leave_cached_source_pixels_immutable(self):
+        from beamxp.core.texture_cache import DecodedTextureCache
+
+        region = (3, 4, 5, 2)
+        empty = rhd.SharedLayerRegionEvidence((32, 32), (), (), ())
+        marked = replace(empty, regions=(region,), rotations=(None,), masks=(None,),
+                         target_stage_keys=("baseColorMap",))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            member = "panel.png"
+            texture = root / member
+            original = np.arange(32 * 32 * 4, dtype=np.uint8).reshape(32, 32, 4)
+            Image.fromarray(original).save(texture)
+            part = rhd.DaePart("panel", "panel", "panel", "panel", np.eye(4), ())
+            binding = SimpleNamespace(dae_material="panel", materials_member="m", material_key="panel",
+                                      stage_key="baseColorMap", kind="colour")
+            domain = np.zeros((32, 32), bool)
+            domain[:, :16] = True
+            masks = rhd.DomainMasks(domain, np.zeros_like(domain), 0, 1, 0, 1)
+            cache = DecodedTextureCache(root / 'cache')
+            config = replace(rhd.DEFAULT_RHD_CONFIG, write_debug_overlays=False, write_preview_png=False,
+                             enable_skewed_region_filter=False, region_boundary_blend_px=0.)
+            with (patch.object(rhd, 'scoped_parts_using_material', return_value=[(part, binding)]),
+                  patch.object(rhd, 'material_symbols_for_binding', return_value=('panel',)),
+                  patch.object(rhd, 'extract_archive_member', return_value=texture),
+                  patch.object(rhd, 'authoritative_visibility_masks_for_layer_bindings', return_value=()),
+                  patch.object(rhd, 'decoded_texture_cache', return_value=cache)):
+                for evidence, donate in [(empty, False), (marked, False), (empty, True)]:
+                    outputs = []
+                    for enabled in (False, True):
+                        ledger = rhd.SharedLayerRegionLedger()
+                        if donate:
+                            ledger.record_evidence('relief', marked)
+                        pixels = []
+                        result = rhd.build_rhd_texture(
+                            SimpleNamespace(materials=[]), object(), member, root / str(enabled),
+                            replace(config, enable_decoded_texture_cache=enabled), rhd.DEFAULT_CONFIG,
+                            part_scope=[part], masks=masks, prepared_evidence=evidence, shared_layer_regions=ledger,
+                            pixel_sink=lambda *args, pixels=pixels: pixels.append(args[-1].tobytes()), log=lambda _: None)
+                        self.assertEqual(bool(pixels), bool(evidence.regions) or donate)
+                        outputs.append((pixels, result.report['changed_texels'], result.in_place_flips))
+                    self.assertEqual(outputs[0], outputs[1])
+                    np.testing.assert_array_equal(cache.pixels(texture), original)
+
     def test_failed_source_supplies_no_evidence_and_other_layers_still_run(self):
         tasks = [rhd.TextureCorrectionTask(member, "panel", (), None, 0)
                  for member in ("bad", "good")]

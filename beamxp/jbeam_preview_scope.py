@@ -43,6 +43,7 @@ def scope_to_scene(model, scene, check=lambda: None):
     # boundary. Use the preview's already placed, indexed geometry so props,
     # DAE units, duplicates and original/converted transforms match the view.
     local, accepted, display, original_display = {}, {}, {}, {}
+    physical_display = {}
     proposals = [{} for _ in model.proposals]
     meshes = model.bindings if model.inspected_meshes is None else model.inspected_meshes
     for mesh in meshes:
@@ -78,6 +79,10 @@ def scope_to_scene(model, scene, check=lambda: None):
         # or outside the artwork. Keep those actual bindings visible, while the
         # independent surface masks still restrict red rejection evidence.
         display[mesh] = set(names) if len(converted) else set()
+        # 2026-12-02: A fitted prop or flexbody can use different nodes after
+        # export. Scope its physical cage to the same visible converted mesh.
+        if model.converted_bindings is not None:
+            physical_display[mesh] = model.converted_bindings.get(mesh, set()) if len(converted) else set()
         # 2026-11-16: These bindings come from the fitted source slot tree.
         # A relocated instance can assign its stock triangles to the opposite
         # UI row, but its original physical binding still exists in that tree.
@@ -95,4 +100,5 @@ def scope_to_scene(model, scene, check=lambda: None):
             mask = near_surface([proposal['targets'][n] for n in candidates], converted, margin(converted))
             proposals[index][mesh] = {n for n, keep in zip(candidates, mask) if keep}
     return replace(model, local_nodes=local, accepted_nodes=accepted, proposal_nodes=proposals,
-                   display_nodes=display, original_display_nodes=original_display)
+                   display_nodes=display, original_display_nodes=original_display,
+                   physical_display_nodes=physical_display if model.converted_bindings is not None else display)

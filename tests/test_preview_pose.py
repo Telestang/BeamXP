@@ -43,6 +43,16 @@ def fixture(*, inactive=False, hand='RHD', kind='flex', offsets=None):
     return scene
 
 
+@pytest.mark.parametrize("draft", [False, True])
+def test_display_host_edit_refreshes_its_fitted_overlay(draft):
+    from beamxp.preview_pose_draft import draft_scene
+
+    scene = fixture()
+    scene.texture_payload["display_layout_meshes"] = ["part", "untouched"]
+    update = draft_scene if draft else transform_scene
+    assert update(core, SimpleNamespace(), scene, snapshot("mirror")) is None
+
+
 @pytest.mark.parametrize('draft', [False, True])
 def test_plate_winding_tracks_resident_mirror_and_skip(draft):
     from beamxp.preview_pose_draft import draft_scene
@@ -428,6 +438,23 @@ def test_stationary_frame_follow_only_rechecks_its_meshes_and_restored_answers()
     legacy = copy.deepcopy(old)
     legacy['triggers'][0]['at'][0] += .1
     assert trigger_edits(core, SimpleNamespace(), scene, legacy, legacy, {'badge'}, False) is None
+
+
+def test_swapped_follow_rechecks_edits_at_both_ends_and_restored_answers():
+    from beamxp.preview_trigger_pose import trigger_edits
+
+    scene = trigger_fixture()
+    conversion = json.loads(scene.preview_snapshot)['conversion']
+    conversion['triggers'][0]['mode'] = 'follow'
+    box = scene.texture_payload['trigger_boxes'][0]
+    box.update(action='follow', mode='follow', follow={'host': 'left', 'swap_receiver': 'right'})
+    for mesh in ('left', 'right', 'right@@["part","/door","flexbodies",2]'):
+        assert trigger_edits(core, None, scene, conversion, conversion, {mesh}, False) is None
+    assert trigger_edits(core, None, scene, conversion, conversion, {'other'}, True) == []
+    box.update(action='skip', mode='skip', pose_follow=box.pop('follow'))
+    old = copy.deepcopy(conversion)
+    old['triggers'][0]['mode'] = 'skip'
+    assert trigger_edits(core, None, scene, old, conversion, set(), False) is None
 
 
 def test_independent_trigger_edit_skips_scene_and_texture_workers_even_with_physics():

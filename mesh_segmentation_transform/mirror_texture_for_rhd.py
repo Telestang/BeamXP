@@ -81,7 +81,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from beamxp.core.texture_image import open_texture_image
-from beamxp.core.texture_cache import open_cached_texture_image
+from beamxp.core.texture_cache import decoded_texture_cache, open_cached_texture_image
 from mesh_segmentation_transform.uv_topology import cache_triangle_groups, shared_uv_topology
 from mesh_segmentation_transform.surface_clearance import clearance_query_workers
 from mesh_segmentation_transform.pixel_polygons import prepare_pixel_polygons
@@ -5055,6 +5055,8 @@ def apply_flip_plan(
     corrected, and the plan records only the steps that were actually applied,
     so replaying it reproduces the base colour's result exactly.
     """
+    if not steps:
+        return 0
     negate = NORMAL_AXIS_CHANNEL if kind == "normal" and reflect_normal_vectors else {}
     moved = 0
     region_stencil: np.ndarray | None = None
@@ -8321,9 +8323,19 @@ def build_rhd_texture(
     )
     with timed("extract archive member"):
         texture_path = extract_archive_member(archive, texture_member)
-    with timed("load texture"), open_cached_texture_image(texture_path, enabled=config.enable_decoded_texture_cache) as image:
-        width, height = image.size
-        rgba = np.asarray(image.convert("RGBA"), dtype=np.uint8).copy()
+    # 2026-12-02: Prepared evidence allows the planner to use the validated
+    # source pixels read-only. Debug overlays depend on the mutated RGB view.
+    use_cached_pixels = (
+        prepared_evidence is not None and config.enable_decoded_texture_cache and not config.write_debug_overlays
+    )
+    with timed("load texture"):
+        if use_cached_pixels:
+            rgba = decoded_texture_cache().pixels(texture_path)
+            height, width = rgba.shape[:2]
+        else:
+            with open_cached_texture_image(texture_path, enabled=config.enable_decoded_texture_cache) as image:
+                width, height = image.size
+                rgba = np.asarray(image.convert("RGBA"), dtype=np.uint8).copy()
     rgb = rgba[:, :, :3]
     timing = record_phase(
         phase_timings,
@@ -9728,7 +9740,12 @@ def build_rhd_texture(
     # reasoning from the step bounds would not be -- a rotated flip writes
     # through a stencil, blending widens what it touches, and a step can write
     # a texel back to the value it already had.
-    before = rgba.copy() if steps else None
+    before = None
+    if steps:
+        if use_cached_pixels:
+            before, rgba = rgba, rgba.copy()
+        else:
+            before = rgba.copy()
     _apply_started = time.perf_counter()
     apply_flip_plan(
         rgba,
@@ -9761,14 +9778,8 @@ def build_rhd_texture(
     )
     TIMINGS.seconds["apply flip plan"] += time.perf_counter() - _apply_started
     TIMINGS.calls["apply flip plan"] += 1
-    if before is None:
-        # An empty plan writes nothing and the caller skips the encode, so
-        # there is no mask to measure and no copy worth having made.
-        changed_texels = np.zeros(rgba.shape[:2], bool)
-    else:
-        changed_texels = (
-            np.any(rgba != before, axis=2) if rgba.ndim == 3 else rgba != before
-        )
+    changed_texels = None if before is None else np.any(rgba != before, axis=2)
+    changed_count = 0 if changed_texels is None else int(np.count_nonzero(changed_texels))
     before = None
     timing = record_phase(
         phase_timings,
@@ -9776,7 +9787,7 @@ def build_rhd_texture(
         phase_started,
         texture=texture_member,
         steps=len(steps),
-        changed_texels=int(changed_texels.sum()),
+        changed_texels=changed_count,
     )
     emit_progress(
         progress,
@@ -9800,7 +9811,7 @@ def build_rhd_texture(
     # 2026-09-02: A plan can be non-empty yet leave a flat, symmetric, or gated
     # layer exactly unchanged. Re-encoding it would reproduce the source
     # texture, so only emit a counterpart when its pixels actually differ.
-    if not steps or not bool(changed_texels.any()):
+    if not changed_count:
         no_op_reason = (
             "no flip planned"
             if not steps
@@ -10007,7 +10018,7 @@ def build_rhd_texture(
         ),
         "regions_detected": detected_total,
         "mirrored_regions": len(mirrored_regions),
-        "changed_texels": int(changed_texels.sum()),
+        "changed_texels": changed_count,
         "companion_regions_added": companion_regions_added,
         "state_group_regions_added": state_group_regions_added,
         "shared_layer_regions_added": shared_layer_regions_added,

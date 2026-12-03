@@ -362,6 +362,13 @@ def preview_data_from_tree(
             "geometry_ids": geometry_ids,
             "materials": tuple(material_symbols),
         }
+        if len(material_symbols) == 1 and len(object_points) <= 350:
+            # 2026-12-02: Fitted preview samples acquire bounding-box corners.
+            # Retain the authored vertices of small display faces so their plane
+            # can be measured in the actual trim's mount, even for tilted panels.
+            vertices = tuple(dict.fromkeys(object_points))
+            if len(vertices) <= 64:
+                item["authored_surface_points"] = vertices
         for alias in dae_node_aliases(node):
             preview.setdefault(alias, item)
     return preview

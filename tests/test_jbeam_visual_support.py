@@ -153,7 +153,10 @@ def test_other_transforms_proposed_support_is_conditional_and_preserves_the_host
     model = from_plan(core, nodes, rows, plan, [attempt], modes={'panel': core.MODE_TRANSLATE, 'host': core.MODE_MIRROR})
     assert not model.drawing(['panel'])['reasons']
     assert model.drawing(['host'])['reasons']
-    drawing = model.drawing(['panel'])
+    physical = model.drawing(['panel'])
+    for name, point in zip(physical['names'], physical['points']):
+        np.testing.assert_allclose(point[:3], model.source[name])
+    drawing = model.drawing(['panel'], show_proposals=True)
     for name, point in zip(drawing['names'], drawing['points']):
         np.testing.assert_allclose(point[:3], targets[name])
         np.testing.assert_allclose(point[3:], PROPOSED)

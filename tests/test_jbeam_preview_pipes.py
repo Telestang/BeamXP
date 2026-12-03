@@ -114,7 +114,7 @@ def test_failed_route_cannot_reuse_a_completed_pipe_overlay(tmp_path, monkeypatc
     support.side_effect = ValueError('Route failed')
     failed = prepare(core, context, recipe, 'config')
     assert failed.accepted['p2'] != completed.accepted['p2']
-    assert failed.notes[0].startswith('Pipe correction failed;')
+    assert failed.notes[0] == 'Pipe correction failed. Route failed'
     assert not any('Showing final rerouted-pipe' in note for note in failed.notes)
     assert 'pipe rerouting' not in failed.outcomes['pipe_mesh']['reason']
 

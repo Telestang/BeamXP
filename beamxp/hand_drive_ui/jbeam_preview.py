@@ -26,7 +26,7 @@ class JbeamPreviewMixin:
             return
         if getattr(viewer, '_structure_snapshot', None) != snapshot:
             self._cancel_jbeam_preview()
-            viewer.set_structure_preview(None, 'Updating JBeam proposals…', state='working')
+            viewer.set_structure_preview(None, 'Updating JBeam overlay…', state='working')
 
     def _schedule_jbeam_preview(self):
         if getattr(self, '_closing', False):
@@ -46,7 +46,7 @@ class JbeamPreviewMixin:
             viewer.set_structure_preview(None, 'Choose a fitted configuration to inspect its JBeam.')
             return
         if self.mesh_scene_running or layout_snapshot(self.mesh_scene_hash) != snapshot:
-            viewer.set_structure_preview(None, 'Updating JBeam proposals…', state='working')
+            viewer.set_structure_preview(None, 'Updating JBeam overlay…', state='working')
             return
         config = self._mesh_scene_config()
         conversion = json.loads(json.dumps(self.conversion, default=str))
@@ -57,7 +57,7 @@ class JbeamPreviewMixin:
         if (previous is not None and previous.key == key and not previous.cancelled.is_set()
                 and not previous.future.done()):
             return
-        viewer.set_structure_preview(None, 'Updating JBeam proposals…', state='working')
+        viewer.set_structure_preview(None, 'Updating JBeam overlay…', state='working')
         self._cancel_jbeam_preview()
         from beamxp.preview_process import service, structure_request
         if not hasattr(self, '_workflow_requests'):

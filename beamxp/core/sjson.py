@@ -282,6 +282,33 @@ def decode(text: str) -> object:
     return _decode_with(text, None)
 
 
+def part_field_spans(text: str, part: str, fields) -> dict:
+    """Return the requested live fields of one indexed JBeam part, with source offsets."""
+    reader = _Reader(text)
+    i = reader.skip_space(int(text.startswith("\ufeff")))
+    if text[i:i+1] == "{":
+        i = reader.skip_space(i + 1)
+    name, i = reader.read_key(i)
+    i = reader.skip_space(i)
+    if name != part or text[i:i+1] != "{":
+        reader.fail(f"Expected JBeam part {part!r}", i)
+    result = {}
+    i = reader.skip_space(i + 1)
+    while i < reader.n and text[i] != "}":
+        key, i = reader.read_key(i)
+        start = reader.skip_space(i)
+        value, i = reader.read_value(start)
+        if key in fields:
+            if value is None:
+                result.pop(key, None)
+            else:
+                result[key] = (start, i, value)
+        i = reader.skip_space(i)
+    if i == reader.n:
+        reader.fail("Unclosed part object", i)
+    return result
+
+
 def _decode_with(text: str, repairs: list[tuple[int, int, str]] | None) -> object:
     reader = _Reader(text.lstrip("﻿"), repairs)
     i = reader.skip_space(0)
@@ -376,5 +403,6 @@ __all__ = [
     "SJSONError",
     "decode",
     "encode_beamng_json",
+    "part_field_spans",
     "repair_invalid_numbers",
 ]

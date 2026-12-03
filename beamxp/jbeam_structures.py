@@ -13,6 +13,12 @@ from itertools import pairwise
 from beamxp import transform_helpers
 from beamxp.core import sjson
 from beamxp.jbeam_structure_diagnostics import checkpoint, record, reject
+from beamxp.jbeam_structure_latches import (
+    PAIR_FIELDS,
+    SOUND_FIELDS,
+    CouplerFrame,
+    latch_edits,
+)
 from beamxp.jbeam_structure_motion import (
     MOTION_SECTIONS,
     motion_option_updates,
@@ -34,6 +40,7 @@ SEMANTIC_GROUPS = ("breakGroup", "deformGroup")
 SHARED_BINDING_REASON = "Binding is shared with an unchanged or differently transformed mesh."
 RIDES_ON_MOVED_REASON = "Rides on a structure another mesh's transform moved; its art keeps its own placement."
 SEPARATE_REASON = "Another conversion step handles this part."
+COUPLER_FRAME_REASON = "Coupler controller does not have a complete, supported moving frame."
 
 
 def _strings(value):
@@ -158,7 +165,17 @@ class StructurePlan:
         }
 
     def rewrite(self, part, body):
-        sections = {key[1] for key in self.edits if key[0] == part}
+        sections = set()
+        latch_sections = {}
+        for (owner, section, key), edits in self.edits.items():
+            if owner == part:
+                if isinstance(key, str) and section not in RAIL_SECTIONS:
+                    latch_sections.setdefault(section, {})[key] = edits
+                else:
+                    sections.add(section)
+        if latch_sections:
+            from beamxp.jbeam_structure_latches import rewrite_latches
+            body = rewrite_latches(part, body, latch_sections)
         for section in sorted(sections):
             def rewrite_array(text, section=section):
                 table = sjson.decode(text)
@@ -579,6 +596,9 @@ def _seed_candidates(core, context, config_name, nodes, rows, modes, magnitudes,
 def _coupler_dependencies(rows, documents):
     """Identify the controller implementation before interpreting its node fields."""
     dependencies = []
+    registrations = Counter(row.effective.get("name", row.effective.get("fileName"))
+                            for row in rows if row.section == "controller"
+                            and isinstance(row.effective.get("name", row.effective.get("fileName")), str))
     for row in rows:
         if row.section != "controller" or row.effective.get("fileName") != "advancedCouplerControl":
             continue
@@ -605,17 +625,25 @@ def _coupler_dependencies(rows, documents):
         # and forceCid1/forceCid2 as node names; applyForceTime derives its
         # direction from those nodes. A rigidly moved complete latch needs no
         # control rewrite. Other split/merged definitions remain opaque.
+        editable = registrations[name] == 1 and not any(key in row.effective for key in ('couplerNodes', *SOUND_FIELDS))
         config = {**row.effective, **config}
         refs = set()
+        endpoints = set()
         valid = True
         break_groups = set()
         pairs = list(_table_rows(config.get("couplerNodes")))
         if not pairs:
             continue
-        for _, _, _, pair in pairs:
+        for _, header, values, pair in pairs:
+            # 2026-12-02: vehicle/ve_utils.lua::tableFromHeaderTable gives the
+            # trailing options dictionary precedence over positional cells.
+            if len(values) > len(header) and isinstance(values[-1], dict):
+                pair.update(values[-1])
             if not pair.get("cid1") or not pair.get("cid2"):
                 valid = False
-            for key in ("cid1", "cid2", "forceCid1", "forceCid2"):
+            endpoints.update(_strings(pair.get("cid1")))
+            endpoints.update(_strings(pair.get("cid2")))
+            for key in PAIR_FIELDS:
                 refs.update(_strings(pair.get(key)))
             # 2026-10-24: advancedCouplerControl.lua/init registers a pair's
             # breakGroup by name (beamstate.registerExternalCouplerBreakGroup)
@@ -631,7 +659,7 @@ def _coupler_dependencies(rows, documents):
                 valid = False
         refs.update(_strings(config.get("soundNode:")))
         refs.update(_strings(config.get("soundNode:nodes")))
-        dependencies.append((part, name, refs, valid, break_groups))
+        dependencies.append(CouplerFrame(part, name, refs, endpoints, valid, editable, break_groups))
     return dependencies
 
 
@@ -749,9 +777,9 @@ def _assembly_closure(nodes, rows, names, transform, consumers, couplers, tolera
             # remaining references already belong to this moving assembly.
             if row.section in {"torsionbars", "torsionHydros"} and len(row.refs) == 4 and set(row.refs[1:]) <= names:
                 added.add(row.refs[0])
-        for _, _, refs, valid, _ in couplers:
-            if valid and refs & names:
-                added.update(refs)
+        for latch in couplers:
+            if latch.valid and latch.refs & names:
+                added.update(latch.refs)
         changed = False
         for name in sorted(added - names):
             node = nodes.get(name)
@@ -952,13 +980,16 @@ def _candidate_edits_impl(core, nodes, rows, documents, repeated, names, transfo
         from beamxp.h_pattern import controller_axes
         h_pattern_axes = controller_axes(documents, [row.effective for row in rows if row.section == 'controller'])
     from beamxp.jbeam_structure_attachments import attachment_mapping
+    affected_latches = [latch for latch in couplers if latch.refs & names]
+    split_couplers = [latch for latch in affected_latches if not latch.refs <= names]
+    latch_anchors = {ref for latch in split_couplers for ref in latch.refs - names}
     rail_refs = {ref for _, rails, sliders in _rail_mechanisms(rows)
                  if any(names.intersection(row.refs) for row in rails + sliders)
                  for row in rails + sliders for ref in row.refs} if remap_rails else set()
     mapping, reason, evidence = attachment_mapping(
         nodes, rows, names, transform, excluded_parts,
         lambda a, b, t: _equivalent_owners(nodes, rows, a, b, t),
-        companion_targets, equivalent_mounts=equivalent_mounts, extra_refs=rail_refs,
+        companion_targets, equivalent_mounts=equivalent_mounts, extra_refs=rail_refs | latch_anchors,
         retain_fixed_mounts=retain_fixed_mounts,
     ) if remap_rails else (None, "", {})
     if remap_rails and mapping is None:
@@ -1026,12 +1057,11 @@ def _candidate_edits_impl(core, nodes, rows, documents, repeated, names, transfo
             return None, reject("A mirror frame mixes moving nodes and stationary anchors.", nodes=row.refs, rows=[row])
     supported_couplers = set()
     coupler_break_groups = set()
-    for part, section, refs, valid, break_groups in couplers:
-        if names & refs:
-            if not valid or not refs <= names or part in excluded_parts or repeated[part] != 1:
-                return None, reject("Coupler controller does not have a complete, supported moving frame.", nodes=refs)
-            supported_couplers.add((part, section))
-            coupler_break_groups |= break_groups
+    for latch in affected_latches:
+        if not latch.valid or latch.part in excluded_parts or repeated[latch.part] != 1:
+            return None, reject(COUPLER_FRAME_REASON, nodes=latch.refs)
+        supported_couplers.add((latch.part, latch.section))
+        coupler_break_groups |= latch.break_groups
     # 2026-10-21: Unknown controllers remain opaque. The known complete
     # advancedCouplerControl frame retains IDs, ranges and node-derived forces.
     # sounds.lua/createSoundscapeSound attaches sound to its live node ID.
@@ -1069,10 +1099,13 @@ def _candidate_edits_impl(core, nodes, rows, documents, repeated, names, transfo
         mapping, reason, evidence = attachment_mapping(
             nodes, rows, names, transform, excluded_parts,
             lambda a, b, t: _equivalent_owners(nodes, rows, a, b, t),
-            companion_targets, equivalent_mounts=equivalent_mounts,
+            companion_targets, equivalent_mounts=equivalent_mounts, extra_refs=latch_anchors,
             retain_fixed_mounts=retain_fixed_mounts,
         )
     if mapping is None:
+        if split_couplers:
+            return None, reject(f"{COUPLER_FRAME_REASON} {reason}", nodes=latch_anchors | set(getattr(reason, 'nodes', ())),
+                                rows=getattr(reason, 'rows', ()))
         return None, reason
     retained_groups, matched_groups = [], []
     damage_updates, reason = _damage_group_updates(
@@ -1095,6 +1128,22 @@ def _candidate_edits_impl(core, nodes, rows, documents, repeated, names, transfo
     changed_mounts = {tuple(key) for key in evidence.get("changedMountingRows", [])}
     row_mappings = {tuple(entry['key']): entry['mapping'] for entry in evidence.get('rowMappings', [])}
     edits = {key: updates for key, updates in reference_corners.items() if updates}
+    for latch in split_couplers:
+        # 2026-12-02: A latch's force direction and lock radius rely on the
+        # whole frame retaining its geometry. An approximate spring remount
+        # does not establish that for a positional controller.
+        if (not latch.editable or (latch.refs - names) & combined_targets.keys() or
+                any(n not in mapping or n not in nodes or
+                    not _distance(_apply(transform, nodes[n].position),
+                                  combined_targets.get(n, nodes[mapping[n]].position)) <= 1e-7 for n in latch.refs)):
+            return None, reject(COUPLER_FRAME_REASON, nodes=latch.refs)
+        destinations = {mapping[n] for n in latch.endpoints if mapping[n] != n}
+        if any(destinations & other.endpoints for other in couplers if other is not latch):
+            return None, reject(f"{COUPLER_FRAME_REASON} Destination already serves another latch.", nodes=latch.refs)
+        try:
+            edits.update(latch_edits(latch.part, latch.section, documents[latch.part][latch.section], names, mapping))
+        except (TypeError, ValueError) as error:
+            return None, reject(f"{COUPLER_FRAME_REASON} {error}", nodes=latch.refs)
     if remap_rails:
         for row in rows:
             if row.key not in supported_rails:
@@ -1342,7 +1391,7 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
         coupled_nodes = set()
         for _, names, transform in whole_seeds:
             names = _assembly_closure(nodes, rows, names, transform, whole_consumers, couplers, symmetry_tolerance, consumer_limits)
-            if any(valid and refs & names and refs <= names for _, _, refs, valid, _ in couplers):
+            if any(latch.valid and latch.refs & names and latch.refs <= names for latch in couplers):
                 coupled_nodes.update(names)
         coupled_groups = {group for name in coupled_nodes for group in nodes[name].groups}
         deferred_meshes = {mesh for decision in binding_decisions
@@ -1537,8 +1586,7 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
     # 2026-11-09: Prefer fewer final visual-only meshes. Attachment, controller
     # and conflict checks still apply; remaining support failures stay visible.
     if not _defer_coupled_bindings and any(
-        decision["status"] == "visual-only" and decision["reason"] ==
-        "Coupler controller does not have a complete, supported moving frame."
+        decision["status"] == "visual-only" and decision["reason"].startswith(COUPLER_FRAME_REASON)
         for decision in plan.decisions
     ):
         alternative = plan_jbeam_structures(

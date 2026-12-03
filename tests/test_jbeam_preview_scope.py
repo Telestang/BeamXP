@@ -37,7 +37,11 @@ def fixture():
 def test_only_offending_transformed_surface_nodes_are_red(original):
     model, scene = fixture()
     scoped = scope_to_scene(model, scene)
-    drawing = scoped.drawing(original=original)
+    physical = scoped.drawing(original=original)
+    np.testing.assert_allclose(physical['points'][physical['names'].index('remote'), :3], model.source['remote'])
+    np.testing.assert_allclose(physical['points'][physical['names'].index('remote'), 3:], UNCHANGED)
+    assert physical['reasons'] == {'on': 'blocked'}
+    drawing = scoped.drawing(original=original, show_proposals=True)
     assert set(drawing['names']) == set(model.source)
     assert drawing['reasons'] == {'on': 'blocked'}
     assert scoped.proposal_nodes[0]['panel'] == {'on', 'on2'}
@@ -63,7 +67,7 @@ def test_degenerate_surface_uses_real_edges_without_admitting_distant_points():
 def test_target_off_transformed_mesh_is_not_painted_red():
     model, scene = fixture()
     model.proposals[0]['targets']['on'] = (-2, .2, .2)
-    drawing = scope_to_scene(model, scene).drawing()
+    drawing = scope_to_scene(model, scene).drawing(show_proposals=True)
     assert 'on' in drawing['names']
     np.testing.assert_allclose(drawing['points'][drawing['names'].index('on'), 3:], PROPOSED)
     assert not drawing['reasons']

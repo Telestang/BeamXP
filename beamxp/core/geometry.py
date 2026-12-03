@@ -82,6 +82,13 @@ def mirror_x_matrix4() -> list[list[float]]:
     return out
 
 
+def swapped_mesh_matrix(world: list[list[float]], kind: str) -> list[list[float]]:
+    # 2026-12-02: A swapped prop reflects the donor in model space about the
+    # receiving prop pivot. A flexbody reflects the fitted row in vehicle space.
+    mirror = mirror_x_matrix4()
+    return multiply_matrix(world, mirror) if kind == "prop" else multiply_matrix(mirror, world)
+
+
 def rotation_x_matrix(degrees: float) -> list[list[float]]:
     angle = math.radians(degrees)
     c = math.cos(angle)

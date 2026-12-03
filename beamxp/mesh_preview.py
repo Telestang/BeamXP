@@ -1548,6 +1548,7 @@ class GLRenderer:
         show_stock: bool = False,
         show_textures: bool = False,
         show_structures: bool = False,
+        show_proposals: bool = False,
         background: tuple[float, float, float] = PREVIEW_BACKGROUND,
     ):
         from PIL import Image
@@ -1638,7 +1639,7 @@ class GLRenderer:
             selection = {aliases.get(name, name) for name in self._selected_names}
             visible = ({aliases.get(name, name) for name in visible_group_names(self.scene, self._visible_names, False)}
                        if self.scene is not None and self._visible_names is not None else None)
-            self.structures.draw(mvp, width, height, selection, show_stock, visible)
+            self.structures.draw(mvp, width, height, selection, show_stock, visible, show_proposals)
         if self._fbo_ms is not None:
             self.ctx.copy_framebuffer(self._fbo, self._fbo_ms)
         data = self._fbo.read(components=3)
@@ -1750,6 +1751,7 @@ class MeshPreview:
         self.show_stock = False
         self.show_textures = False
         self.show_structures = False
+        self.show_proposals = False
         self.on_structure_toggle = None
         self._structure_snapshot = None
         self._texture_upload_generation = 0
@@ -1822,6 +1824,10 @@ class MeshPreview:
             diagnostics = PreviewDiagnostics(self.frame)
             diagnostics.grid(row=2, column=0, sticky="ew")
         self.diagnostics = diagnostics
+        self.proposals_var = tk.BooleanVar(value=False)
+        self.proposals_check = ttk.Checkbutton(diagnostics.actions, text="Show proposals",
+                                               variable=self.proposals_var, command=self._toggle_proposals)
+        diagnostics.actions.rowconfigure(1, minsize=self.proposals_check.winfo_reqheight())
         diagnostics.attach("textures", self.texture_status_var)
         diagnostics.attach("structures", self.structure_status_var, enabled=lambda: self.show_structures)
         diagnostics.attach('triggers', self.trigger_status_var)
@@ -1860,6 +1866,7 @@ class MeshPreview:
         self.diagnostics.detach("structures")
         self.diagnostics.detach('triggers')
         self.diagnostics.detach('fitments')
+        self.proposals_check.destroy()
         if getattr(self, "_texture_upload_preparer", None) is not None:
             self._texture_upload_preparer.close()
         try:
@@ -1978,15 +1985,29 @@ class MeshPreview:
 
     def _toggle_stock(self) -> None:
         self.show_stock = bool(self.stock_var.get())
+        if self.show_structures:
+            self._structure_legend()
         self.request_render()
 
     def _toggle_structures(self):
         self.show_structures = bool(self.structure_var.get())
-        if not self.show_structures:
+        if self.show_structures:
+            self.proposals_check.grid(row=1, column=0, sticky='w')
+            if self.renderer.structures.model is not None:
+                self._structure_legend()
+        else:
             self.structure_label_var.set('JBeam / Nodes')
+            self.proposals_check.grid_remove()
+            self.proposals_var.set(False)
+            self.show_proposals = False
         self.diagnostics.refresh()
         if self.on_structure_toggle:
             self.on_structure_toggle()
+        self.request_render()
+
+    def _toggle_proposals(self):
+        self.show_proposals = bool(self.proposals_var.get())
+        self._structure_legend()
         self.request_render()
 
     def set_structure_preview(self, model, message='', *, state='ready'):
@@ -2011,9 +2032,10 @@ class MeshPreview:
             selected = frozenset(rows.get(name, name) if name not in (model.outcomes or {}) else name for name in selected)
             visible = (frozenset(aliases.get(name, name) for name in visible_group_names(self.scene, self.visible_ids, False))
                        if self.scene is not None and self.visible_ids is not None else None)
-            key = id(model), selected, visible
+            key = id(model), selected, visible, self.show_stock, self.show_proposals
             if getattr(self, '_structure_legend_key', None) != key:
-                self._structure_legend_text = coverage_text(model, selected, visible)
+                self._structure_legend_text = coverage_text(model, selected, visible, original=self.show_stock,
+                                                            show_proposals=self.show_proposals)
                 self._structure_legend_key = key
             message = self._structure_legend_text
         self.structure_status_var.set(message)
@@ -2333,6 +2355,7 @@ class MeshPreview:
                 show_stock=self.show_stock,
                 show_textures=self.show_textures,
                 show_structures=self.show_structures,
+                show_proposals=self.show_proposals,
             )
         except Exception as exc:  # keep the GUI alive on driver hiccups
             self.set_message(f"render failed: {exc}")

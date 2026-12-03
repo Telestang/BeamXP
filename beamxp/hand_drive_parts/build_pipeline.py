@@ -3584,6 +3584,10 @@ def _patch_texture_correction_jbeams(
         return entries
     if not grouped_meshes and not material_alias_sets:
         return {"files": patched_files, "renamedRows": renamed_rows}
+    if row_renames:
+        from beamxp.trigger_action_outputs import rebind_definitions, rebind_events, rebind_glass
+        changed, private_actions = rebind_definitions(output_vehicle_dir, row_renames)
+        patched_files.extend(changed)
     for path in sorted(output_vehicle_dir.rglob("*.jbeam")):
         original = path.read_text(encoding="utf-8")
         updated = original
@@ -3606,11 +3610,11 @@ def _patch_texture_correction_jbeams(
             updated = _replace_all_jbeam_array_regions(
                 updated,
                 "mirrors",
-                lambda array_text: (
-                    rewrite_mirror_rows(array_text, row_renames, {}),
-                    0,
-                ),
+                lambda array_text: rebind_glass(array_text, row_renames),
             )
+            if private_actions and 'beamxp_control_' in updated:
+                updated = _replace_all_jbeam_array_regions(
+                    updated, 'events', lambda text: rebind_events(text, row_renames, private_actions))
         if material_alias_sets:
             updated = _replace_all_jbeam_object_regions(
                 updated,
