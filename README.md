@@ -6,7 +6,7 @@ BeamXP builds OEM-quality right-hand-drive conversions for BeamNG.drive, from a 
 
 **Linux x86-64** · [Download the Ubuntu installer or portable archive](https://github.com/Telestang/BeamXP/releases/tag/v0.4.0.3) · [Installation instructions](#running-on-linux)
 
-Follow a Percheron conversion from choosing a trim to testing it in BeamNG.drive. [Illustrated Quick Start Guide](https://telestang.github.io/BeamXP/)
+For your first project, take the stock Cherrier Ardente from BeamXP’s recommended transforms to the author’s right-hand-drive setup. [Step-by-step Ardente walkthrough](https://telestang.github.io/BeamXP/ardente.html) · [Controls and advanced Percheron examples](https://telestang.github.io/BeamXP/)
 
 The Microsoft Store release is well behind current development, and an update is expected soon.
 

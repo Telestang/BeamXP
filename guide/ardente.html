@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Build your first right-hand-drive Cherrier Ardente. Follow the edits from a fresh BeamXP project to the author's setup, including the instruments, pedals, navigation mount and bonnet release.">
+  <title>Your first conversion · Cherrier Ardente · BeamXP</title>
+  <link rel="stylesheet" href="guide.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to walkthrough</a>
+  <header class="masthead">
+    <div class="wrap bar">
+      <a class="brand" href="index.html" aria-label="BeamXP guide home"><img src="images/beamxp_logo.png" width="1718" height="291" alt="BeamXP"></a>
+      <a class="download-link" href="index.html">Conversion guide &amp; controls</a>
+    </div>
+  </header>
+  <main id="main">
+    <div class="hero">
+      <div class="wrap hero-grid">
+        <div class="intro">
+          <p class="eyebrow">First conversion</p>
+          <h1>Convert the Cherrier Ardente</h1>
+          <p class="lede">Start with the stock left-hand-drive coupé. BeamXP already gets the wheel, dashboard and door pairs into place. You’ll adjust the instruments, pedals, optional sat-nav and bonnet release to match the author’s right-hand-drive project.</p>
+          <a class="start-link" href="#open">Open the Ardente <span aria-hidden="true">↓</span></a>
+        </div>
+        <figure class="ui-shot">
+          <img src="images/ardente-s410q-cockpit.jpg" width="1280" height="720" alt="Driver’s view in the converted Ardente. The illuminated instruments sit behind the right-hand steering wheel, with the centre screen to its left.">
+          <figcaption>The author’s S 410Q Frisson (M) RHD in BeamNG.drive. Use the wheel, instrument opening and centre screen as landmarks when checking your own cockpit.</figcaption>
+        </figure>
+      </div>
+    </div>
+    <div class="wrap manual">
+      <nav class="contents" aria-label="Ardente walkthrough">
+        <h2>On this page</h2>
+        <ol>
+          <li><a href="#open">Start from recommendations</a></li>
+          <li><a href="#instruments">Mirror the instrument panel</a></li>
+          <li><a href="#pedals">Place the pedal box</a></li>
+          <li><a href="#navigation">Turn the sat-nav and mount</a></li>
+          <li><a href="#bonnet">Move the bonnet-release trigger</a></li>
+          <li><a href="#finish">Choose trims and finish</a></li>
+          <li><a href="#drive">Build and check in game</a></li>
+        </ol>
+        <ul class="reference-links">
+          <li><a href="index.html#hotkeys">Transform shortcut table</a></li>
+          <li><a href="index.html#offsets">How offsets work</a></li>
+        </ul>
+      </nav>
+      <article class="steps" aria-label="Ardente conversion steps">
+        <section class="step" id="open">
+          <header class="step-heading"><h2>1. Start from the recommendations</h2></header>
+          <ol class="instructions">
+            <li><a href="index.html#install">Install BeamXP</a> and <a href="index.html#folders">connect your game and mods folders</a>. Choose the stock <strong>Ardente</strong> entry under <strong>Model</strong>. Its files live inside the game’s <code>vivace.zip</code>.</li>
+            <li>On the first load, let BeamXP finish checking the fitted and optional parts. It applies the initial recommendations automatically. On BeamXP v0.4.0.3 with BeamNG.drive 0.40.6, the <strong>Variants</strong> table starts with 19 builds. Leave them selected while you work through the shared mesh settings. If you already have a saved project, BeamXP reopens your settings. Use the final values below to check it.</li>
+            <li>Under <strong>Build Settings → Config</strong>, choose <strong>Ardente Pure 190d (DCT)</strong>. Its stock drive side is <strong>LHD</strong>. Choose <strong>Untextured</strong> above the preview and toggle <strong>Original layout</strong> to compare driving positions. Turn it off again to edit and inspect the conversion.</li>
+          </ol>
+          <p><strong>First checkpoint.</strong> The steering wheel should move to the right, the dashboard should mirror, and the front door cards should use <strong>Swap Mesh</strong>. The six rows in <strong>Equivalent Parts</strong> pair the door cards, mirrors, mirror signals, racing seat bases, front seats and front seat stitching. The authored project uses those same pairs.</p>
+          <p>Use the search field beside <strong>Mesh Transforms</strong> to find each row below. Click the row’s name before pressing a shortcut so the key goes to the table. <strong>Active</strong> tells you whether the part is fitted to the trim in the preview.</p>
+        </section>
+        <section class="step" id="instruments">
+          <header class="step-heading"><h2>2. Mirror the instrument panel</h2></header>
+          <ol class="instructions">
+            <li>Switch <strong>Build Settings → Config</strong> to <strong>Ardente Race (Sequential)</strong>. The race and rally trims fit this panel. In <strong>Mesh Transforms</strong>, search for <code>grp_dash_instrumentpanel</code>. Its recommended transform is <strong>Move</strong>, which puts it on the other side while keeping its original shape.</li>
+            <li>Click that row and press <kbd>E</kbd> for <strong>Mirror</strong>. Check that <strong>Texture Fix</strong> shows <strong>N</strong> for this mesh. Other instrument and steering rows keep their own settings.</li>
+          </ol>
+          <p>Orbit into the driver’s view. In <strong>Untextured</strong>, the mirrored panel should be orange and line up with the instrument opening behind the right-hand steering wheel. Switch to <strong>Ignition on</strong> to inspect the instruments with their materials.</p>
+        </section>
+        <section class="step" id="pedals">
+          <header class="step-heading"><h2>3. Give the pedals and footrest the same travel</h2></header>
+          <p>Switch the preview to <strong>Ardente Pure 230 (M)</strong>. The author kept <strong>Move</strong> on five meshes and set their sideways travel to <strong>0.76 m</strong>. This is the total distance from the original position. Enter it in the mesh rows’ <strong>ΔX</strong> cells. The vehicle-wide <strong>Auto delta X</strong> already works for the rest of the cabin.</p>
+          <ol class="instructions">
+            <li>Search for <code>pedal</code>. Select <code>pedal_brake</code>, <code>pedal_brake_A</code>, <code>pedal_clutch</code> and <code>pedal_gas</code>. Use <kbd>Ctrl</kbd>+click on their names to keep all four selected.</li>
+            <li>Click <strong>ΔX</strong> on a selected row, type <code>0.76</code> and press <kbd>Enter</kbd>. Check that each row shows that value. Keep <strong>ΔY</strong> and <strong>ΔZ</strong> at their defaults.</li>
+            <li>Search for <code>interior_footrest</code>, select it and set its <strong>ΔX</strong> to <code>0.76</code> too.</li>
+          </ol>
+          <p>Look down into the right footwell in <strong>Untextured</strong> to check the footrest, clutch, manual brake and accelerator. Switch the preview to <strong>Ardente Pure 230 (DCT)</strong> to check <code>pedal_brake_A</code>, the automatic brake. Both trims use the settings you just entered.</p>
+        </section>
+        <section class="step" id="navigation">
+          <header class="step-heading"><h2>4. Mirror the optional sat-nav assembly</h2></header>
+          <p>Choose <strong>Build Settings → Config → Optional</strong>. The portable sat-nav and its mount are available as accessories, but none of the 19 stock presets fits them. The Optional view gives you access to their mesh rows. The built-in centre screen in the cockpit photo is a separate part.</p>
+          <ol class="instructions">
+            <li>Search for <code>gps</code>. Select <code>gps</code> and Ctrl+click <code>gpsholder</code>, then press <kbd>E</kbd>. Both rows should show <strong>Mirror</strong>.</li>
+            <li>On a fresh project both <strong>Texture Fix</strong> cells now read <strong>N</strong>. With both rows selected, press <kbd>T</kbd> once. If you’re revisiting a project, click individual <strong>N</strong> cells so both finish at <strong>Y</strong>.</li>
+            <li>Replace the search text with <code>suctionmount</code> and repeat on that row. All three rows should finish at <strong>Mirror</strong> with <strong>Texture Fix Y</strong>.</li>
+          </ol>
+        </section>
+        <section class="step" id="bonnet">
+          <header class="step-heading"><h2>5. Put the bonnet release on the driver’s side</h2></header>
+          <p>Return <strong>Build Settings → Config</strong> to <strong>Ardente Pure 230 (M)</strong>. Choose <strong>Show</strong> in the <strong>Triggers</strong> panel to see the clickable boxes. This step changes a trigger, so use the search box beside <strong>Triggers</strong>.</p>
+          <ol class="instructions">
+            <li>Search for <code>hood_int</code> and click the trigger name. It starts at <strong>Follow</strong>, attached to the body interior.</li>
+            <li>Press <kbd>E</kbd> and check that its <strong>Transform</strong> now reads <strong>Mirror</strong>. Compare both layouts to see the interior release move across the cabin. The remaining trigger settings, including the door handles, already match the author’s project.</li>
+          </ol>
+        </section>
+        <section class="step" id="finish">
+          <header class="step-heading"><h2>6. Choose the 17 trims and the UK finish</h2></header>
+          <p>In <strong>Variants</strong>, click the <strong>Build</strong> cell for <strong>Ardente Carabinieri (M)</strong> and for <strong>Ardente Gendarmerie (DCT)</strong>. Those two should read <strong>N</strong>. The other 17 should read <strong>Y</strong>. Choosing a different trim under <strong>Build Settings → Config</strong> only changes your preview.</p>
+          <p>Under <strong>Build Settings</strong>, enter <code>AR26 NTE</code> in <strong>Default registration</strong> and press <kbd>Enter</kbd>. Tick <strong>Rear-window sticker</strong>. Keep the recommended steering reference and JBeam settings. This build uses no pipe rerouting.</p>
+          <details class="terminal-guide">
+            <summary>Match the author’s UK Modern licence plates</summary>
+            <p>The authored car uses a white front plate and a yellow rear plate. If your library already contains the author’s set, choose <strong>BeamXP: UK Modern</strong> under <strong>Licence plates</strong>. For a fresh library, select <strong>New +</strong>, name the design and configure it as follows.</p>
+            <ul>
+              <li>Choose <strong>EU</strong> size. Set <strong>Front background</strong> to <code>#ffffff</code>, <strong>Rear background</strong> to <code>#fdd802</code> and <strong>Font colour</strong> to <code>#101010</code>.</li>
+              <li>Enable the border, use <code>#101010</code>, and set offset <strong>3</strong>, thickness <strong>6</strong> and corner radius <strong>20</strong>. Set emboss strength to <strong>2.0</strong>.</li>
+              <li>Choose the <strong>UK Number Plate</strong> font if available. The author used a <strong>Custom</strong> side band with local artwork in <strong>Band image</strong>. For a similar finish using the editor alone, set <strong>Band colour</strong> to blue <code>#003399</code> and enter <code>UK</code> in <strong>Code text</strong>. Choose <strong>Apply</strong> and confirm the main registration field still says <code>AR26 NTE</code>.</li>
+            </ul>
+          </details>
+        </section>
+        <section class="step" id="drive">
+          <header class="step-heading"><h2>7. Build and check your conversion</h2></header>
+          <ol class="instructions">
+            <li>Choose <strong>Build + Install</strong> and wait for <strong>Built and installed</strong>. In BeamNG.drive, open the Cherrier Ardente configs and select a trim ending in <strong>RHD</strong>. Try <strong>Ardente S 410Q Frisson (M) RHD</strong> for the cockpit photographed above.</li>
+            <li>From the driver’s camera, check the wheel and instruments line up. Look down at the pedals and footrest, then try the interior bonnet release. Its clickable area should sit over the handle on the new driver’s side and open the bonnet.</li>
+          </ol>
+          <figure class="ui-shot">
+            <img src="images/ardente-s410q-selector.jpg" width="800" height="448" loading="lazy" alt="The orange Ardente S 410Q Frisson coupé with an XP badge on the author’s vehicle-selector thumbnail.">
+            <figcaption>The author’s S 410Q Frisson (M) RHD selector image. The RHD suffix identifies your conversion in game.</figcaption>
+          </figure>
+        </section>
+      </article>
+    </div>
+  </main>
+  <footer class="site-footer"><div class="wrap"><a href="#main">Back to top ↑</a> <a href="index.html">BeamXP conversion guide</a></div></footer>
+</body>
+</html>
