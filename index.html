@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Build your first left- or right-hand-drive conversion in BeamXP. Set up the app, select one trim, check the preview and drive it in BeamNG.drive.">
+  <meta name="description" content="Convert a BeamNG.drive vehicle with BeamXP. Choose transforms for meshes and triggers, pair door parts, inspect corrected textures, and build and test a trim. Includes keyboard shortcuts and source setup.">
   <title>Convert your first vehicle · BeamXP Quick Start</title>
   <link rel="stylesheet" href="guide.css">
 </head>
@@ -48,10 +48,19 @@
           <li><a href="#install">Install BeamXP</a></li>
           <li><a href="#folders">Connect your folders</a></li>
           <li><a href="#trim">Choose one trim</a></li>
-          <li><a href="#preview">Check the cockpit</a></li>
+          <li><a href="#preview">Inspect the layout</a></li>
+          <li><a href="#transforms">Edit meshes and triggers</a></li>
+          <li><a href="#pairs">Pair and swap parts</a></li>
+          <li><a href="#textures">Check texture corrections</a></li>
+          <li><a href="#pipes">Reroute a pipe if needed</a></li>
           <li><a href="#drive">Build and drive</a></li>
-          <li><a href="#help">Troubleshooting</a></li>
         </ol>
+        <ul class="reference-links">
+          <li><a href="#hotkeys">Keyboard shortcuts</a></li>
+          <li><a href="#offsets">Delta X / Y / Z</a></li>
+          <li><a href="#source">Run from source</a></li>
+          <li><a href="#help">Troubleshooting</a></li>
+        </ul>
       </nav>
       <article class="steps" aria-label="Conversion instructions">
         <section class="step" id="install">
@@ -63,6 +72,7 @@
             <dt>Ubuntu 24.04 x86-64</dt><dd>Open the <code>.deb</code> in your software installer. After installation, launch <strong>BeamXP</strong> from the applications menu.</dd>
             <dt>Portable Linux x86-64</dt><dd>Extract the <code>.tar.gz</code> archive and run <code>./BeamXP/BeamXP</code> from the folder you extracted it into.</dd>
           </dl>
+          <p>If antivirus software blocks the Windows executable, you can run the same app with Python. Follow <a href="#source">Run from source</a>, then continue with the folder setup below.</p>
         </section>
         <section class="step" id="folders">
           <header class="step-heading"><span class="number" aria-hidden="true">02</span><h2>Connect your folders</h2></header>
@@ -86,29 +96,117 @@
           <aside class="note"><strong>Already available from the factory?</strong> If BeamXP reports that the vehicle has both driving sides, check BeamNG’s Vehicle Configuration menu. You can also continue to convert this particular trim.</aside>
         </section>
         <section class="step" id="preview">
-          <header class="step-heading"><span class="number" aria-hidden="true">04</span><h2>Check the cockpit</h2></header>
+          <header class="step-heading"><span class="number" aria-hidden="true">04</span><h2>Inspect the layout</h2></header>
           <p>Under <strong>Build Settings → Config</strong>, choose the same trim you marked <strong>Y</strong>. This dropdown selects what you inspect. The <strong>Build</strong> column controls what gets exported.</p>
-          <p>In the preview, left-drag to orbit, right-drag to pan, and scroll to zoom. Toggle <strong>Original layout</strong> to compare the steering wheel, pedals and instrument cluster. Clear it to see the conversion again. Choose <strong>Ignition on</strong> to check supported live screens.</p>
-          <p>BeamXP applies recommended transforms when it creates a project. If a part looks misplaced, select its row in <strong>Mesh Transforms</strong> to inspect it. To review the suggestions again, choose <strong>Recommend Transforms</strong>, then <strong>Apply Selected</strong> for the changes you want.</p>
-          <div class="preview-modes">
-            <figure class="ui-shot">
+          <p>Choose <strong>Untextured</strong>. Left-drag to orbit, right-drag to pan and scroll to zoom. Turn on <strong>Original layout</strong> to see how the cockpit was fitted, then turn it off to see the conversion from the same angle. On the RHD L310, look for the wheel on the right, lined up with the instruments and pedals.</p>
+          <p>BeamXP applies recommended transforms when it creates a project. To review them, choose <strong>Recommend Transforms</strong>. In that window, click the <strong>Selected</strong> cells so the changes you want show <strong>Y</strong>, then choose <strong>Apply Selected</strong>. In the converted untextured view, each mesh carries the colour of its transform. Click a part to find its row and read the exact mode.</p>
+          <ul class="colour-key" aria-label="Untextured mesh colours">
+            <li style="--swatch:#9ea3ab"><strong>Grey</strong> · Skip</li>
+            <li style="--swatch:#5c9eeb"><strong>Blue</strong> · Move</li>
+            <li style="--swatch:#f29940"><strong>Orange</strong> · Mirror</li>
+            <li style="--swatch:#d973bf"><strong>Pink</strong> · Swap Mesh</li>
+            <li style="--swatch:#75bf94"><strong>Green shades</strong> · Replace Source or equivalent part</li>
+            <li style="--swatch:#a357e6"><strong>Purple</strong> · Rerouted pipe</li>
+          </ul>
+          <figure class="ui-shot">
               <img src="images/percheron-untextured.webp" width="942" height="579" loading="lazy" alt="Percheron exterior with coloured mesh transforms and red trigger outlines on the cab.">
-              <figcaption>Use <strong>Untextured</strong> to inspect which meshes move. Choose <strong>Show</strong> in the Triggers panel to see where the controls sit.</figcaption>
-            </figure>
-            <figure class="ui-shot">
-              <img src="images/percheron-high-beam.webp" width="942" height="579" loading="lazy" alt="The same blue Percheron with its black plastic bumper, textured flatbed and headlights lit.">
-              <figcaption>Choose <strong>High beam</strong> to check the headlights and see the cab with its materials applied.</figcaption>
-            </figure>
+              <figcaption>Choose <strong>Show</strong> in the Triggers panel to see the clickable areas. Red marks a trigger that stays in its original position. That may be exactly right for a door handle. A switch that moved across the cab should still have a trigger over it.</figcaption>
+          </figure>
+        </section>
+        <section class="step" id="transforms">
+          <header class="step-heading"><span class="number" aria-hidden="true">05</span><h2>Edit meshes and triggers</h2></header>
+          <p>A <strong>mesh</strong> is a visible part. A <strong>trigger</strong> is the clickable area that operates a control in game. Choose <strong>Show</strong> in the Triggers panel to see the boxes. Click a mesh or a box in the preview to select its table row. You can also click its name in <strong>Mesh Transforms</strong> or <strong>Triggers</strong>.</p>
+          <p><strong>Ctrl+click works across both tables and in the preview.</strong> Click a switch mesh, hold <kbd>Ctrl</kbd> and click its bezel and its trigger box. Release Ctrl and press <kbd>W</kbd> to move all three together. Ctrl+click a selected item to remove just that item. Click empty preview space to clear the selection.</p>
+          <h3 id="hotkeys">Keyboard shortcuts</h3>
+          <div class="table-scroll">
+            <table class="hotkeys">
+              <caption>Shortcuts for the selected rows</caption>
+              <thead><tr><th scope="col">Key</th><th scope="col">Meshes</th><th scope="col">Triggers</th><th scope="col">What it does</th></tr></thead>
+              <tbody>
+                <tr><th scope="row"><kbd>Q</kbd></th><td>Skip</td><td>Skip</td><td>Keep the authored placement. Use this for a mesh such as the bonnet that already sits correctly.</td></tr>
+                <tr><th scope="row"><kbd>W</kbd></th><td>Move</td><td>Move</td><td>Slide across the cabin and keep the original orientation. A steering wheel with readable buttons is a common example.</td></tr>
+                <tr><th scope="row"><kbd>E</kbd></th><td>Mirror</td><td>Mirror</td><td>Reflect across the vehicle centreline. Use it when the shape needs to change hands, as with an asymmetric dashboard.</td></tr>
+                <tr><th scope="row"><kbd>R</kbd></th><td>Swap Mesh</td><td>&mdash;</td><td>Select one mesh, then choose its opposite-side partner. Useful for a door card with the driver&rsquo;s switch bank.</td></tr>
+                <tr><th scope="row"><kbd>T</kbd></th><td>Texture Fix</td><td>&mdash;</td><td>Toggle texture correction on each selected mesh set to Mirror or Swap Mesh. Check the <strong>Texture Fix</strong> column for <strong>Y</strong> or <strong>N</strong>.</td></tr>
+                <tr><th scope="row"><kbd>F</kbd></th><td>&mdash;</td><td>Follow</td><td>Let the clickable box follow the mesh BeamXP identifies as its host, including any placement adjustments. Check that it sits over the switch. If BeamXP cannot establish the attachment, the box stays in its original position.</td></tr>
+                <tr><th scope="row"><kbd>Y</kbd></th><td>Replace Source</td><td>&mdash;</td><td>Select one part to use a compatible alternative for its slot. Check or change the chosen alternative in the <strong>Source</strong> cell.</td></tr>
+              </tbody>
+            </table>
           </div>
+          <p>Press a shortcut after you finish typing in a search or offset field, with the table or preview focused. You can also click the <strong>Transform</strong> cell to choose a mode. For <strong>Swap Mesh</strong> and <strong>Replace Source</strong>, select just one mesh. The <strong>Source</strong> cell shows which partner BeamXP will use.</p>
+          <h3 id="offsets">Fine-tune placement with &Delta;X, &Delta;Y and &Delta;Z</h3>
+          <p><strong>Auto delta X</strong> in Build Settings gives the normal side-to-side travel, based on the steering reference. If several moved parts miss the driver&rsquo;s position by the same amount, check the selected <strong>Steering reference</strong>. For an individual adjustment, click an offset cell on a <strong>Move</strong> or <strong>Mirror</strong> row, enter a distance in metres and press <kbd>Enter</kbd>.</p>
+          <ul>
+            <li><strong>&Delta;X</strong> runs across the vehicle. Positive goes toward the target driving side. On <strong>Move</strong> it replaces the shared travel distance. On <strong>Mirror</strong> it nudges the reflected result. Clear the cell to restore the default.</li>
+            <li><strong>&Delta;Y</strong> adjusts front to back (positive toward the rear). <strong>&Delta;Z</strong> adjusts height (positive upward). For example, <strong>0.02</strong> in &Delta;Z raises the selection by 2 cm. Editing one axis applies to the eligible selected rows and preserves their other axes.</li>
+          </ul>
+        </section>
+        <section class="step" id="pairs">
+          <header class="step-heading"><span class="number" aria-hidden="true">06</span><h2>Pair and swap left and right parts</h2></header>
+          <p><strong>Equivalent Parts</strong> records which left and right parts serve the same role. A slot is where BeamNG fits a part, such as the left or right front seat. The pairs are shared across the vehicle&rsquo;s trims, and each trim&rsquo;s fitted parts determine which slots change. For example, a stripped-out trim with a single left seat can use the right seat and its slot in the conversion.</p>
+          <p>Review the suggested pairs first. To add one, choose <strong>New</strong> above Equivalent Parts, click one member in <strong>Mesh Transforms</strong> or in the preview, choose its partner under <strong>Equivalent To</strong>, then click <strong>Apply</strong>. For repeated mesh names, check the instance or slot in the picker. Re-pairing a part replaces its old pairing. To delete one pair, select its row and choose <strong>Remove</strong>.</p>
+          <h3>Swap a driver&rsquo;s door card</h3>
+          <p>Use <strong>Swap Mesh</strong> when each side needs the other side&rsquo;s reflected geometry. For example, the driver&rsquo;s door card might carry four window switches and the passenger card only one.</p>
+          <ol class="instructions">
+            <li>Select just one door-card mesh. Press <kbd>R</kbd> or choose <strong>Swap Mesh</strong> in its Transform cell.</li>
+            <li>In <strong>Mirror From</strong>, check the suggested mesh against the matching card on the opposite door, choose it, and click <strong>Apply</strong>. The ordinary left/right pair now lists each other in the <strong>Source</strong> column. Click a Source cell to change the pairing.</li>
+            <li>Compare <strong>Original layout</strong> and the converted layout. Look for the switch bank on the new driver&rsquo;s side, then show the trigger boxes to check their positions over the controls.</li>
+          </ol>
+        </section>
+        <section class="step" id="textures">
+          <header class="step-heading"><span class="number" aria-hidden="true">07</span><h2>Check texture corrections</h2></header>
+          <p>Choose <strong>Ignition off</strong> and zoom in on something you can read, such as a START button. Compare it with <strong>Original layout</strong>. The converted dashboard can have the right shape while the lettering on one button still reads backwards. Choose <strong>Ignition on</strong> to check illuminated labels and supported screens. <strong>Sidelights</strong>, <strong>Headlights</strong> and <strong>High beam</strong> let you check the lighting states.</p>
+          <ol class="instructions">
+            <li>With <strong>Original layout</strong> off, click the mesh carrying the backwards label. In <strong>Mesh Transforms</strong>, read its <strong>Transform</strong> and <strong>Texture Fix</strong> cells.</li>
+            <li>If it is set to <strong>Mirror</strong> or <strong>Swap Mesh</strong> and Texture Fix shows <strong>N</strong>, click that cell to set it to <strong>Y</strong>. For several affected meshes, Ctrl+click them and press <kbd>T</kbd>. Each eligible row toggles individually, so check the resulting values.</li>
+            <li>Wait for <strong>Texture corrections ready</strong>, then inspect the lettering and nearby icons again. A row already showing <strong>Y</strong> has correction enabled. If a mark still looks wrong, check which mesh actually carries it before changing another row.</li>
+          </ol>
+          <figure class="ui-shot">
+            <img src="images/percheron-high-beam.webp" width="942" height="579" loading="lazy" alt="The same blue Percheron with its black plastic bumper, textured flatbed and headlights lit.">
+            <figcaption>The Percheron in High beam. The textured modes show the materials and lighting you can inspect after checking placement in Untextured.</figcaption>
+          </figure>
+        </section>
+        <section class="step" id="pipes">
+          <header class="step-heading"><span class="number" aria-hidden="true">08</span><h2>Reroute a pipe if the steering needs clearance</h2></header>
+          <p>Most cockpit conversions can go straight to <a href="#drive">Build and drive</a>. On a truck such as the Percheron, inspect the exhaust where it passes the converted steering linkage. If moving the linkage puts it through the downpipe, or an exhaust section now sits on the other side, BeamXP can reshape the pipe between its attachments.</p>
+          <ol class="instructions">
+            <li>In <strong>Build Settings</strong>, enable <strong>JBeam structures</strong> and tick <strong>Reroute pipes</strong>. With an empty pipe list, click the downpipe in the preview or its mesh row. To add another, open the adjacent pipe list and choose <strong>Add from table / preview</strong>.</li>
+            <li>Wait for <strong>Pipe reroute and JBeam correction ready</strong>. In <strong>Untextured</strong>, trace the purple pipe from inlet to outlet. Both ends should meet their attachments, and the bend should clear the steering linkage.</li>
+            <li>If BeamXP reports a placement mismatch, compare the measured difference with the stated allowance. <strong>Tolerance %</strong> defaults to 10% and uses the longest span of the pipe’s original supporting JBeam nodes. If you adjust it, check the fit again. For a blocked route or an intersection, recheck the pipe and the transforms on its connected parts.</li>
+          </ol>
         </section>
         <section class="step" id="drive">
-          <header class="step-heading"><span class="number" aria-hidden="true">05</span><h2>Build and drive</h2></header>
+          <header class="step-heading"><span class="number" aria-hidden="true">09</span><h2>Build and drive</h2></header>
           <ol class="instructions">
             <li>Choose <strong>Build + Install</strong>. Allow several minutes for a first build. A single trim from the unusually large Dacia/Renault pack took about 39 minutes on the development PC with an empty correction cache.</li>
             <li>Wait for <strong>Built and installed</strong> in the status bar. It gives the path to the generated mod ZIP. If a <strong>Build review</strong> opens, choose <strong>Open report</strong> to see what to check in game.</li>
             <li>Open BeamNG.drive’s vehicle selector and choose the <strong>original vehicle model</strong>. Find your trim with <strong>RHD</strong> or <strong>LHD</strong> at the end of its name. Spawn it, switch to the driver’s camera, and check your view, mirrors and controls.</li>
           </ol>
           <aside class="note"><strong>On Windows</strong> you can choose <strong>Build+Install+Test</strong> instead. BeamXP installs the ZIP and launches the selected trim on Gridmap V2 in a temporary game profile. On Linux, use <strong>Build + Install</strong> and launch the game yourself.</aside>
+          <p>From the driver’s seat, turn the wheel and try a door handle and both window switches. Each click target should sit over its control and operate the expected side. If something needs adjusting, return to the same trim in BeamXP, change the mesh or trigger, and build again.</p>
+        </section>
+        <section class="step" id="source">
+          <header class="step-heading"><h2>Run BeamXP from source</h2></header>
+          <p>If antivirus software prevents the packaged executable from starting, use the Python source with your existing protection settings. <a href="https://github.com/Telestang/BeamXP/archive/refs/heads/texture-correction-performance.zip">Download the current BeamXP source ZIP</a>, extract it completely, and open the folder containing <code>requirements.txt</code>.</p>
+          <h3>Windows</h3>
+          <ol class="instructions">
+            <li>Install <a href="https://www.python.org/downloads/windows/">64-bit Python for Windows</a> with Tcl/Tk and pip. Python 3.11 is a tested choice.</li>
+            <li>Double-click <strong>Run Hand Drive Conversion Tool.bat</strong> in the extracted folder. On the first run, it creates a <code>.venv</code> folder and downloads the required packages. Leave the console open while it works. The BeamXP window opens when setup finishes.</li>
+            <li>Use the same batch file to open BeamXP again. It reuses the installed packages and checks the requirements if you update the source.</li>
+          </ol>
+          <details class="terminal-guide">
+            <summary>Run the Windows commands yourself</summary>
+            <p>For Python 3.11, open PowerShell in the extracted folder and run these commands. On subsequent launches, use the last line.</p>
+            <pre><code>py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m beamxp.hand_drive_tool</code></pre>
+          </details>
+          <h3>Linux or WSL2</h3>
+          <p>Use Python 3.11 or newer with Tk and venv. On Ubuntu 24.04, install them with <code>sudo apt install python3 python3-tk python3-venv</code>. For WSL2, use a distribution with GUI app support. Run these commands in a terminal in the extracted folder.</p>
+          <pre><code>python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m beamxp.hand_drive_tool</code></pre>
+          <p>Use the last command to reopen BeamXP. Once the window opens, continue with <a href="#folders">Connect your folders</a>. In WSL2, Windows drives appear under <code>/mnt</code>, so a game installed on <code>G:</code> is under <code>/mnt/g</code>.</p>
         </section>
         <section class="step" id="help">
           <header class="step-heading"><h2>Troubleshooting</h2></header>
