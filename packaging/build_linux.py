@@ -17,11 +17,11 @@ from scripts.run_in_scratch import scratch_workspace
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("version", help="release version, e.g. 0.4.0.3 or 0.4.0-alpha")
+    parser.add_argument("version", help="release version, e.g. 0.4.0.4 or 0.4.0-alpha")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "release")
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){2,3}(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?", args.version):
-        parser.error("expected a release version such as 0.4.0.3 or 0.4.0-alpha")
+        parser.error("expected a release version such as 0.4.0.4 or 0.4.0-alpha")
     if sys.platform != "linux" or platform.machine() != "x86_64":
         parser.error("run this build on x86-64 Linux (including WSL2)")
     for program in ("dpkg", "dpkg-deb", "du", "objcopy", "objdump", "tar"):

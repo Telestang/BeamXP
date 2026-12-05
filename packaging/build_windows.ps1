@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.4.0.3",
+    [string]$Version = "0.4.0.4",
     # Signs the MSIX with this certificate (Cert:\CurrentUser\My thumbprint).
     # Left empty the package is packed unsigned, which installs in developer
     # mode with: Add-AppxPackage -Path <msix> -AllowUnsigned
