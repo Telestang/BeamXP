@@ -1,5 +1,7 @@
 """2026-11-14: Switching loads and cancelling builds stop work, not just its UI."""
 
+import errno
+import os
 import zipfile
 from concurrent.futures import CancelledError, Future
 from pathlib import Path
@@ -182,9 +184,50 @@ def test_cancelled_build_keeps_installed_mod_and_can_be_retried(tmp_path, monkey
     assert installed.read_bytes() == b'previous installed mod'
     assert not (context.project_dir / 'unpacked_output').exists()
     assert not list(context.project_dir.rglob('*.installing*'))
-    assert not list(mods.glob('*.tmp'))
+    assert list(mods.iterdir()) == [installed]
     result = core.build_batch(context, conversion, install=True, mods_folder=mods)
     assert result.installed_zip == installed
+    with zipfile.ZipFile(installed) as archive:
+        assert 'vehicles/test/base_plates.pc' in archive.namelist()
+
+
+def test_build_installs_across_drives_and_preserves_old_mod_when_locked(tmp_path, monkeypatch):
+    context = PlateXpTests._context(SimpleNamespace(root=tmp_path))
+    conversion = core.base_conversion_config(context)
+    core.set_variant_build_mode(conversion['variants']['base'], core.BUILD_ORIGINAL)
+    conversion['variants']['base']['registration'] = 'TEST'
+    monkeypatch.setattr(core.plate_generator, 'export_all_plate_sets', lambda: None)
+    mods = tmp_path / 'external-drive' / 'mods'
+    mods.mkdir(parents=True)
+    installed = mods / core.package_name_for_context(context)
+    installed.write_bytes(b'previous installed mod')
+    final_replace = os.replace
+    locked = True
+
+    def replace(source, target):
+        source_external = 'external-drive' in Path(source).parts
+        target_external = 'external-drive' in Path(target).parts
+        if source_external != target_external:
+            raise OSError(errno.EXDEV, 'Cannot rename across drives', source)
+        if target_external and Path(target).name == installed.name:
+            assert installed.read_bytes() == b'previous installed mod'
+            with zipfile.ZipFile(source) as archive:
+                assert archive.testzip() is None
+            if locked:
+                raise PermissionError(errno.EACCES, 'Installed mod is locked', target)
+        return final_replace(source, target)
+
+    monkeypatch.setattr(os, 'replace', replace)
+    with pytest.raises(PermissionError, match='Installed mod is locked'):
+        core.build_batch(context, conversion, install=True, mods_folder=mods)
+    assert installed.read_bytes() == b'previous installed mod'
+    assert list(mods.iterdir()) == [installed]
+
+    locked = False
+    result = core.build_batch(context, conversion, install=True, mods_folder=mods)
+    assert result.installed_zip == result.package_zip == installed
+    assert list(mods.iterdir()) == [installed]
+    assert not list(context.project_dir.rglob('*.installing*'))
     with zipfile.ZipFile(installed) as archive:
         assert 'vehicles/test/base_plates.pc' in archive.namelist()
 

@@ -15,6 +15,7 @@ import shutil
 import tempfile
 import zipfile
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -405,15 +406,6 @@ def _atomic_copy_file(source: Path, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(target.name + ".tmp")
     shutil.copy2(source, temporary)
-    temporary.replace(target)
-
-
-def _atomic_move_file(source: Path, target: Path) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(target.name + ".tmp")
-    if temporary.exists():
-        temporary.unlink()
-    source.replace(temporary)
     temporary.replace(target)
 
 
@@ -5524,16 +5516,26 @@ def build_batch(
 ) -> BuildResult:
     from beamxp.build_cancellation import cancelled_outputs
 
-    with cancelled_outputs(context.project_dir) as owned:
+    staging = nullcontext()
+    if install:
+        if not write_zip:
+            raise RuntimeError("Install requires zip build")
+        if mods_folder is None:
+            raise RuntimeError("Install requested without a mods folder")
+        mods_folder.mkdir(parents=True, exist_ok=True)
+        # 2026-12-05: Windows can only atomically rename within a volume. Package
+        # on the mods drive so even a large install needs only one ZIP write.
+        staging = tempfile.TemporaryDirectory(dir=mods_folder, prefix=".beamxp-")
+    with staging as install_stage, cancelled_outputs(context.project_dir) as owned:
         return _build_batch(
-            context, conversion, write_zip=write_zip, install=install, mods_folder=mods_folder,
+            context, conversion, write_zip=write_zip, install_stage=install_stage, mods_folder=mods_folder,
             progress=progress, progress_events=progress_events, jbeam_prepared=jbeam_prepared,
             prepared_build=prepared_build, save_project_config=save_project_config,
             cancel_check=cancel_check, commit_install=commit_install, owned=owned,
         )
 
 
-def _build_batch(context, conversion, *, write_zip, install, mods_folder, progress, progress_events,
+def _build_batch(context, conversion, *, write_zip, install_stage, mods_folder, progress, progress_events,
                  jbeam_prepared, prepared_build, save_project_config, cancel_check, commit_install, owned):
     committing = False
 
@@ -5990,26 +5992,19 @@ def _build_batch(context, conversion, *, write_zip, install, mods_folder, progre
     installed_zip = None
     installed_plates_zip = None
     if write_zip:
-        package_steps = 2 if install else 1
+        package_steps = 2 if install_stage is not None else 1
         emit_stage(8, "package", "Packaging XP conversion zip...", current=0, total=package_steps)
         package_name = package_name_for_context(context)
         package_zip = build_dir / package_name
-        if install:
-            package_zip = build_dir / f"{package_name}.installing"
+        if install_stage is not None:
+            package_zip = Path(install_stage) / "conversion.installing"
         package_sources = dict.fromkeys([
             *common_zip_candidates(context.source_zip),
             *(obj.dae_source_zip for obj in context.objects.values() if obj.dae_source_zip),
         ])
         make_zip(output_root, package_zip, cancel_check=check, asset_archives=package_sources)
-        if install:
-            owned.append(package_zip)
         emit_stage(8, "package", "XP conversion zip packaged", current=1, total=package_steps)
-    if install:
-        if package_zip is None:
-            raise RuntimeError("Install requires zip build")
-        if mods_folder is None:
-            raise RuntimeError("Install requested without a mods folder")
-        mods_folder.mkdir(parents=True, exist_ok=True)
+    if install_stage is not None:
         # Refresh the universal plates mod alongside the vehicle so every
         # library design stays selectable on any vehicle, not just the sets
         # bound to this build. A broken library set must not fail the build.
@@ -6026,8 +6021,8 @@ def _build_batch(context, conversion, *, write_zip, install, mods_folder, progre
             commit_install()
         check()
         committing = True
-        installed_zip = mods_folder / package_name_for_context(context)
-        _atomic_move_file(package_zip, installed_zip)
+        installed_zip = mods_folder / package_name
+        package_zip.replace(installed_zip)
         package_zip = installed_zip
         if plates_mod is not None:
             plates_zip = Path(plates_mod["zip"])
