@@ -31,12 +31,13 @@ def material(stage, images, **properties):
             "layers": plan, "stock_layers": plan, "cutoff": .5, "translucent": False}
 
 
-def draw(renderer, materials, stock=True):
+def draw(renderer, materials, stock=True, *, show_dealership=True):
     for key in renderer.textures.set_materials(materials):
         assert renderer.textures.upload(key)
     renderer.textures.rebuild()
     assert renderer.textures.fallback_count == 0
-    return np.asarray(renderer.render(200, 200, **CAMERA, show_stock=stock, show_textures=True)).astype(float)
+    return np.asarray(renderer.render(200, 200, **CAMERA, show_stock=stock, show_textures=True,
+                                      show_dealership=show_dealership)).astype(float)
 
 
 def test_solid_pbr_colour_renders_like_its_native_baked_texture(textured_renderer):
@@ -104,13 +105,15 @@ def test_layer_selection_agrees_for_cpu_gpu_and_texture_reads(properties, count)
 def test_normal_map_and_authored_normal_change_lighting_without_changing_albedo(textured_renderer):
     renderer, _ = textured_renderer
     base = {"baseColorFactor": [.35, .35, .35, 1], "normalMap": "normal"}
-    flat = draw(renderer, [material(base, {"normal": [128, 128, 255, 255]})])
-    tilted = draw(renderer, [material(base, {"normal": [240, 128, 188, 255]})])
+    # 2026-12-07: This front-facing normal swatch needs the studio key.
+    # The forecourt sun grazes this panel along its horizontal axis.
+    flat = draw(renderer, [material(base, {"normal": [128, 128, 255, 255]})], show_dealership=False)
+    tilted = draw(renderer, [material(base, {"normal": [240, 128, 188, 255]})], show_dealership=False)
     assert abs(flat[100, 100, :3].mean() - tilted[100, 100, :3].mean()) > 15
     scene = renderer.scene
     scene.normals_stock = np.tile(np.array([.8, -.6, 0], np.float32), (len(scene.color_ids), 1))
     renderer.upload_scene(scene)
-    smooth = draw(renderer, [material(base, {"normal": [128, 128, 255, 255]})])
+    smooth = draw(renderer, [material(base, {"normal": [128, 128, 255, 255]})], show_dealership=False)
     assert np.abs(smooth[80:120, 80:120] - flat[80:120, 80:120]).mean() > 10
 
 
@@ -216,8 +219,8 @@ def test_normal_map_obeys_independent_uv_channel(textured_renderer):
     normals = np.full((32, 32, 4), [128, 128, 255, 255], np.uint8)
     normals[:, 16:] = [128, 240, 188, 255]
     stage = {"baseColorFactor": [.3]*4, "normalMap": "normal"}
-    first = draw(renderer, [material(stage, {"normal": normals})])
-    second = draw(renderer, [material({**stage, "normalMapUseUV": 1}, {"normal": normals})])
+    first = draw(renderer, [material(stage, {"normal": normals})], show_dealership=False)
+    second = draw(renderer, [material({**stage, "normalMapUseUV": 1}, {"normal": normals})], show_dealership=False)
     assert abs(first[100, 70, :3].mean() - second[100, 70, :3].mean()) > 10
     np.testing.assert_allclose(first[100, 70], second[100, 130], atol=5)
 

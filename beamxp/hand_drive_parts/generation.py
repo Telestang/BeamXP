@@ -2206,6 +2206,7 @@ def write_generated_jbeam_and_configs(
     check()
     from beamxp import hand_drive_core as core
     from beamxp.display_layout import overlay_offsets, possible_webview_meshes
+    from beamxp.dipped_beams import direct_dipped_beam_plan
     from beamxp.instance_transforms import project
     from beamxp.trigger_action_outputs import GeneratedPartIndex
     context, conversion = project(core, context, conversion, check)
@@ -2233,6 +2234,7 @@ def write_generated_jbeam_and_configs(
     handled_parts = converted_parts(core, context, conversion, slot_pair_plans)
     mirrored = {mesh for mesh, mode in object_modes.items() if mode == MODE_MIRROR}
     optional_display_meshes = None
+    direct_lamp_tables = {}
 
     configurations = sorted(variant_targets.items())
     if generation_cache is not None:
@@ -2321,6 +2323,8 @@ def write_generated_jbeam_and_configs(
         swap_cache = {}
         control_features = {}
         control_clones = []
+        dipped_beams = direct_dipped_beam_plan(
+            core, context, selected, selected_node_positions, authored_parts, direct_lamp_tables)
         generated_parts_for_source = _generated_clone_plan(
             context,
             selected,
@@ -2332,7 +2336,8 @@ def write_generated_jbeam_and_configs(
             prop_node_positions,
             config_trigger_owners,
             conversion,
-            (structure_plan.required_parts if structure_plan is not None else set()) | exhaust_parts | seat_bodies.keys(),
+            (structure_plan.required_parts if structure_plan is not None else set())
+            | exhaust_parts | seat_bodies.keys() | dipped_beams.keys(),
             swapped_seat_parts=seat_bodies,
             carried_seat_parts=structure_plan.carried_seats if structure_plan is not None else (),
             optional_parts=optional_parts, swap_cache=swap_cache,
@@ -2664,6 +2669,8 @@ def write_generated_jbeam_and_configs(
                     trigger_variables=part_variables,
                     h_pattern_axes=part_h_pattern_axes,
                     flexbody_options=part_instance.get("flexbody_options"),
+                    lamp_selection=part_selection if optional_fit or placed else None,
+                    dipped_beam_aim=dipped_beams.get(source_part_id) if active_part and not placed else None,
                 )
             from beamxp.mirror_controls import follow_reflected_glass, reflected_part_side, set_part_side
             reflected_meshes = {mesh for mesh in mesh_hits if part_modes.get(mesh) == MODE_MIRROR}

@@ -463,6 +463,9 @@ TEXTURE_GLYPH_PATTERNS = (
     r"(?:^|_)buttons?(?:_|$)|(?:^|_)button_",
     r"(?<!wind)screen|display|(?:^|_)nav(?:_|$)|navi|gps|hud",
     r"shift_?knob|shifter$|shifter_a(?:_|$)|knob_a|gear_?knob",
+    # 2026-12-08: The Golf IV maps the six-speed legend onto the manual lever.
+    # Its separate, unmarked boot uses the same interior material.
+    r"(?:^|_)shifter_lever_(?:m|manual)$",
     r"door_?panel|door_?card|doorpanel",
     r"extinguisher|laptop(?!_mount)|latch|placard|label|badge",
     r"signal_?stalk|taxistatus",

@@ -1,0 +1,31 @@
+{
+  "checked_on": "2026-12-07",
+  "downloaded_assets": {
+    "glass_frosted_001": {
+      "title": "Glass Frosted 001",
+      "creator": "Katsukagi",
+      "source": "https://3dtextures.me/2020/08/27/glass-frosted-001/",
+      "licence": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "licence_evidence": "https://3dtextures.me/about/",
+      "download_folder": "https://drive.google.com/drive/folders/12CKCjxDxG1hDRQqdir5FjONIy3Iqd0Sq",
+      "files": [
+        {
+          "download": "https://drive.usercontent.google.com/download?id=1HSNRVIJ9MpG6MP-yWsy4NI2j_RWdoEFy&export=download",
+          "local_path": "assets/forecourt_materials/Glass_Frosted_001_normal.jpg",
+          "local_sha256": "26f701d2fdc7dc2cebc2e78ebd493cd2deb595f805de6d58e8858d8ef903cc1f",
+          "bytes": 108108
+        }
+      ]
+    }
+  },
+  "composites": {
+    "assets/forecourt_materials/reception_joinery.jpg": {
+      "creator": "BeamXP project, with glass relief by Katsukagi",
+      "recipe": "scripts/prepare_reception_atlas.py",
+      "recipe_sha256_utf8_lf": "e4a672a652f99fb9f37482cc36ebc624ed15675b45e11ad52cd1e15a59ed5e7e",
+      "image_inputs": ["assets/forecourt_materials/Glass_Frosted_001_normal.jpg"],
+      "sha256": "4d7459f0e56af949e4d677e896462311920c1b31060acf2f9088af976ce6d06a",
+      "changes": "Baked the source surface relief at a 0.116 m repeat into an opaque, diffusely shaded finish for both casement panes and the upper door pane. The first frosted atlas used a 0.58 m repeat. This glazing replaces the office panorama and courtyard reflection. The uPVC and hardware swatches reproduce the BeamXP joinery recipe recorded on 2026-12-06."
+    }
+  }
+}

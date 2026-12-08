@@ -188,3 +188,44 @@ def test_live_preview_reads_equipped_liveries_and_keeps_other_atlas_dependencies
         assert {item['member'] for item in result['assets']} == opened.intersection(members.values())
         material, = result['render_materials']
         assert material['layers']['keys'] != material['stock_layers']['keys']
+
+
+def test_missing_material_and_missing_map_use_their_own_game_textures(tmp_path, monkeypatch):
+    from beamxp import preview_warning_textures as warning
+    from beamxp.core import texture_cache
+
+    folder = tmp_path / "content" / "vehicles"
+    folder.mkdir(parents=True)
+    source = folder / "car.zip"
+    member = "vehicles/car/panel.dae"
+    xml = """<COLLADA><library_geometries><geometry id="g"><mesh>
+      <triangles count="1"/><triangles count="1" material="unknown"/>
+      <triangles count="1" material="lost"/><triangles count="1" material="solid"/>
+      </mesh></geometry></library_geometries><library_visual_scenes><visual_scene>
+      <node name="panel"><instance_geometry url="#g"/></node>
+      </visual_scene></library_visual_scenes></COLLADA>"""
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr(member, xml)
+        archive.writestr("vehicles/car/main.materials.json", json.dumps({
+            "lost": {"Stages": [{"baseColorMap": "absent.png", "diffuseMapUseUV": 1}]},
+            "solid": {"Stages": [{"baseColorFactor": [0, 1, 0, 1]}]},
+        }))
+    with zipfile.ZipFile(tmp_path / "gameengine.zip", "w") as archive:
+        for path, color in ((warning.MISSING_TEXTURE, "orange"), (warning.WARNING_MATERIAL, "red")):
+            data = io.BytesIO()
+            Image.new("RGBA", (8, 8), color).save(data, "DDS")
+            archive.writestr(path, data.getvalue())
+    monkeypatch.setattr(shape_materials, "USER_DATA_DIR", tmp_path)
+    cache = texture_cache.DecodedTextureCache(tmp_path / "pixels")
+    monkeypatch.setattr(texture_cache, "decoded_texture_cache", lambda: cache)
+    result = prepare_preview_textures(None, (TextureSource(str(source), member, ("panel",)),),
+                                      Event(), asset_archives=[], prepare_glyphs=False)
+    assert not result["errors"]
+    by_alias = {row["material"]: row for row in result["render_materials"]}
+    assert by_alias.keys() == {"", "unknown", "lost", "solid"}
+    assert by_alias[""]["key"] == by_alias["unknown"]["key"]
+    assert tuple(cache.cached_pixels(by_alias[""]["key"])[0, 0]) == (255, 0, 0, 255)
+    lost = by_alias["lost"]
+    assert tuple(cache.cached_pixels(lost["key"])[0, 0]) == (255, 165, 0, 255)
+    assert lost["layers"]["layers"][0]["uv"][0] == 1
+    assert tuple(cache.cached_pixels(by_alias["solid"]["key"])[0, 0]) == (0, 255, 0, 255)

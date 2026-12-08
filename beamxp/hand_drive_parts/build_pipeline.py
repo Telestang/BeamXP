@@ -565,11 +565,9 @@ def texture_correction_workspace_root(context: VehicleContext, artifact_root: Pa
     # extractions; one must never replace another worker's open maps.
     # 2026-11-09: Extraction validates source CRC/size and the extracted file's
     # stamp before reuse, so unchanged sources survive successive exports.
-    identity = str(context.project_dir)
-    if artifact_root is not None:
-        identity += "\0" + str(artifact_root.resolve())
-    root = Path(tempfile.gettempdir()) / "bxw" / _short_digest(identity)
-    return root
+    from beamxp.core.cache_management import texture_workspace_name
+
+    return Path(tempfile.gettempdir()) / "bxw" / texture_workspace_name(context.project_dir, artifact_root)
 
 
 def export_texture_correction_artifacts(

@@ -1,12 +1,12 @@
 """2026-11-12: Independent mesh sweeps share the app-owned, bounded worker path."""
 
 import pickle
-import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
 from pathlib import Path
 from threading import Lock
 
+from beamxp.core.cache_management import texture_worker_directory
 from beamxp.texture_workers import texture_executor
 
 _SOURCE = None
@@ -106,7 +106,7 @@ def prepare_sweeps(loaded, parts, config, cache, log, progress):
     workers = rhd.texture_correction_worker_count(config, len(pending))
     failed = []
     if workers > 1:
-        with tempfile.TemporaryDirectory(prefix="bx-textures-") as temporary:
+        with texture_worker_directory() as temporary:
             snapshot = Path(temporary) / "source.pickle"
             with snapshot.open("wb") as stream:
                 pickle.dump(loaded, stream, protocol=5)

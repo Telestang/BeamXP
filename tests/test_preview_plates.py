@@ -118,6 +118,65 @@ def test_plate_side_uses_export_side_rules_without_tinting_other_parts():
     assert preview_plates.plate_side("design", '"design":{"slotType":"licenseplate_design_2_1"}') == ""
 
 
+def test_missing_plate_format_shows_warning_until_an_equipped_design_supplies_it(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+
+    from beamxp import preview_warning_textures as warning
+    from beamxp.native_plate_preview import DEFAULT_DESIGN
+    from beamxp.preview_plate_updates import PlateArchive
+
+    path = tmp_path / "plates.zip"
+    fmt = "40-13_daciapack"
+    block = {"size": [16, 8], "background": "green", "root": {}}
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(DEFAULT_DESIGN, json.dumps({"format": {"30-15": block}}))
+        z.writestr("vehicles/car/custom.sktemplate.json", json.dumps({"format": {fmt: block}}))
+        z.writestr("vehicles/car/scripted.sktemplate.json", json.dumps({"format": {fmt: block}, "logic": "custom"}))
+    monkeypatch.setattr(warning, "beamng_game_common_zips", list)
+    expected = warning.warning_pixels([path])
+    assert np.unique(expected.reshape(-1, 4), axis=0).shape[0] > 1
+    cache = DecodedTextureCache(tmp_path / "pixels")
+    with ExitStack() as stack:
+        archive = PlateArchive([path], stack, lambda: None)
+        def render(definition):
+            return preview_plates.plate_pixels("@licenseplate-" + fmt, "rear", definition, archive, cache, lambda: None)
+        np.testing.assert_array_equal(render({}), expected)
+        np.testing.assert_array_equal(render({"design": "vehicles/car/scripted.json"}), expected)
+        np.testing.assert_array_equal(render({"config": configuration(), "registration": "ABC"}), expected)
+        present = render({"design": "vehicles/car/custom.json"})
+        assert present.shape == (8, 16, 4)
+        assert tuple(present[0, 0]) == (0, 128, 0, 255)
+
+
+def test_driver_training_plate_previews_the_config_registration_in_its_native_row(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+
+    from beamxp import native_plate_preview
+    from beamxp.preview_plate_updates import PlateArchive
+
+    path = tmp_path / "car.zip"
+    row = {"name": "plateRow", "style": {"width": 14, "height": 6},
+           "children": [{"name": "prefix", "font": "plateFE", "text": "{prefix}"},
+                        {"name": "stickerStack"}, {"name": "suffix", "text": "{suffix}"}]}
+    document = {"logic": "vehicles/common/licenseplates/driver_training/licensePlateGermany",
+                "format": {"52-11": {"size": [16, 8], "background": "white", "root": {"children": [row]}}}}
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("vehicles/car/design.sktemplate.json", json.dumps(document))
+    ink = Mock(return_value=Image.new("RGBA", (6, 3), "black"))
+    monkeypatch.setattr(native_plate_preview, "_text_image", ink)
+    cache = DecodedTextureCache(tmp_path / "pixels")
+    with ExitStack() as stack:
+        archive = PlateArchive([path], stack, lambda: None)
+        for side in ("front", "rear"):
+            pixels = preview_plates.plate_pixels(
+                "@licenseplate-52-11", side, {"design": "vehicles/car/design.json", "registration": "INSANE"},
+                archive, cache, lambda: None,
+            )
+            assert pixels.shape == (8, 16, 4) and np.count_nonzero(pixels[:, :, 0] == 0) == 18
+    ink.assert_called_once()
+    assert ink.call_args.args[0]["font"] == "plateFE" and ink.call_args.args[1] == "INSANE"
+
+
 def test_library_edit_invalidates_scene_snapshot_even_when_set_id_is_unchanged():
     app = SimpleNamespace(conversion={"plate": {"mode": "set", "setId": "same"}},
                           _mesh_scene_config=lambda: "trim", _selected_preview_output_name=lambda: "trim_rhd",

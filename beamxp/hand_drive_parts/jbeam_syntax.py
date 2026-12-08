@@ -622,11 +622,8 @@ def collect_prop_only_objects(
             continue
         part_name = part_information_name(part_body)
         for row in iter_top_level_rows(props):
-            strings = re.findall(r'"((?:[^"\\]|\\.)*)"', row)
-            if len(strings) < 2:
-                continue
-            func, mesh = strings[:2]
-            if func == "func" or mesh == "mesh" or mesh in existing_objects:
+            mesh = prop_row_mesh(row)
+            if not mesh or mesh in existing_objects:
                 continue
             position = prop_row_position(row, node_positions)
             if position is not None:
@@ -1876,7 +1873,7 @@ def prop_frame_axes(
     axis_z = normalize_vector(cross_product(axis_y, axis_x))
     if axis_z == (0.0, 0.0, 0.0):
         return None
-    if strings[1] not in {"SPOTLIGHT", "POINTLIGHT"}:
+    if strings[1] not in transform_helpers.LIGHT_PROP_TYPES:
         axis_x, axis_y = normalize_vector(axis_x), normalize_vector(axis_y)
     return ref_pos, axis_x, axis_y, axis_z
 

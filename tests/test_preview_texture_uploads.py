@@ -30,6 +30,19 @@ def next_ready(worker):
     return worker.pop()
 
 
+def test_completed_upload_distinguishes_unavailable_surfaces_from_work_in_progress():
+    viewer = Mock(show_textures=True, _texture_upload_generation=0, _texture_upload_preparer=None,
+                  _correction_status="ready", scene=SimpleNamespace(surfaces=("glass", "plate")))
+    textures = viewer.renderer.textures
+    textures.matches = [("glass", {"key": "pixels"})]
+    textures.resident = {"pixels": object()}
+    textures.reduced_maps = 0
+    textures.set_materials.return_value = []
+    mesh_preview.MeshPreview.set_texture_materials(viewer, ())
+    assert not viewer._texture_uploading
+    assert "1/2 surfaces (1 unavailable)" in viewer.texture_status_var.set.call_args.args[0]
+
+
 def test_pixel_chunks_preserve_resampling_and_compact_channels(monkeypatch):
     monkeypatch.setattr(preview_texture_uploads, "CHUNK_BYTES", 20)
     pixels = np.arange(15 * 11 * 4, dtype=np.uint8).reshape(15, 11, 4)

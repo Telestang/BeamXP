@@ -4,7 +4,7 @@ import multiprocessing
 import shutil
 import tempfile
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from multiprocessing.connection import wait
 from pathlib import Path
@@ -24,14 +24,19 @@ def texture_executor(factory, *, temporary_directory=None, **kwargs):
 
 
 def clean_texture_directories(directories):
+    from beamxp.core.cache_management import forget_texture_worker
+
     # 2026-11-10: Only remove the short, uniquely named roots this pool owns.
     root = Path(tempfile.gettempdir()).resolve()
     for value in directories:
-        directory = Path(value).resolve()
-        if directory.parent != root or not directory.name.startswith("bx-textures-"):
+        directory = Path(value).absolute()
+        if (directory.parent.resolve() != root or not directory.name.startswith("bx-textures-")
+                or directory.resolve() != root / directory.name):
             raise ValueError(f"Unexpected texture worker directory: {directory}")
         if directory.is_dir():
             shutil.rmtree(directory)
+        with suppress(OSError):
+            forget_texture_worker(directory)
 
 
 @contextmanager

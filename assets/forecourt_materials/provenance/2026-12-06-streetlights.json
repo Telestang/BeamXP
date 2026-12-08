@@ -1,0 +1,44 @@
+{
+  "checked_on": "2026-12-06",
+  "scope": "Two roadside columns in BeamXP's Perryngton textured preview",
+  "bundle_sha256": "829d4eb67d94090e590d474e082b5f9c7ceb2ce00a069db0d93804cabfd137e3",
+  "texture_inventory_sha256_lf": "6bc0466cc6f9c1d107f83104bd0e00fcac3839dc30671827734ff26a5b13f1f6",
+  "licence_evidence": {
+    "colkaih_street_lights": {
+      "licence": "CC0-1.0",
+      "observed_on_listing": "CC0 1.0",
+      "page": "https://blendswap.com/blend/25810",
+      "dedication": "https://creativecommons.org/publicdomain/zero/1.0/"
+    }
+  },
+  "downloaded_assets": {
+    "colkaih_street_lights": {
+      "title": "Street Lights",
+      "contributors": {"colkaih": "UK road lighting column, modular lamp heads and brackets"},
+      "publisher": "BlendSwap (artist upload)",
+      "download_page": "https://blendswap.com/blend/25810/download",
+      "licence_evidence": "colkaih_street_lights",
+      "files": [
+        {
+          "downloaded_filename": "Street Lights.blend",
+          "bytes": 22162760,
+          "sha256": "64072c1e14b34e3dafb067a82e56c3ce101b00d8cc13f9ebe16b201774b4d718"
+        }
+      ]
+    }
+  },
+  "composites": {
+    "assets/forecourt_materials/streetlight.dae": {
+      "sha256": "a489c715c218e6c5ce919807bfbe7f50083bac0dbc74b5b3740e47c1e820bb05",
+      "source": "Street Lights.blend, collections 6M_Lamppost_Pole and LampTop2A. The straight shaft was extended to give a total height of 6 m. Coplanar faces were simplified, the enclosed emissive plane omitted and the exterior UVs mapped to one daylight atlas."
+    },
+    "assets/forecourt_materials/streetlight.png": {
+      "sha256": "5f66c3adab98f19b389b409bdc83aa4db84ce07de3d72aa5c61cd8e1feb23765",
+      "creator": "BeamXP project",
+      "image_inputs": [],
+      "source": "Original procedural daylight swatches for galvanised steel, the access cover, housing, seals and ribbed lens. No embedded source image is used."
+    }
+  },
+  "preparation_script": "scripts/prepare_dealership_streetlight.py",
+  "placement": "The columns use the two original Perryngton roadside locations and headings, seated on the resurfaced footway."
+}

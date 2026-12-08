@@ -1936,7 +1936,7 @@ def prop_row_mesh(row: str) -> str | None:
     if len(strings) < 2:
         return None
     func, mesh = strings[:2]
-    if func == "func" or mesh == "mesh":
+    if func == "func" or mesh == "mesh" or mesh in transform_helpers.LIGHT_PROP_TYPES:
         return None
     return mesh
 

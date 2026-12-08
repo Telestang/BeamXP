@@ -1,0 +1,46 @@
+{
+  "checked_on": "2026-12-06",
+  "scope": "Crowned street in the BeamXP dealership preview",
+  "bundle_sha256": "bc2ac9c4343d2c2d3dc7f3b554b56f130fd1e388aa829af4010a7eb14c45f322",
+  "texture_inventory_sha256_lf": "100ccaf72f87e83dca3260ee009a704d9c5d7192d4d750c4ea50c75024b78ca9",
+  "licence_evidence": {
+    "poly_haven": {
+      "publisher": "Poly Haven",
+      "licence": "CC0-1.0",
+      "terms": "https://polyhaven.com/license",
+      "observed_text": "Our assets are all licensed as CC0",
+      "dedication": "https://creativecommons.org/publicdomain/zero/1.0/"
+    }
+  },
+  "downloaded_assets": {
+    "aerial_asphalt_01": {
+      "title": "Aerial Asphalt 01",
+      "contributors": {
+        "Rob Tuytel": "All"
+      },
+      "page": "https://polyhaven.com/a/aerial_asphalt_01",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/aerial_asphalt_01",
+      "published_scan_dimensions_mm": [
+        30000,
+        30000
+      ],
+      "files": [
+        {
+          "role": "Diffuse",
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/aerial_asphalt_01/aerial_asphalt_01_diff_2k.jpg",
+          "publisher_md5": "4cb311fc7638c0b1d5e9641ca9c6ea78",
+          "bytes": 2802005,
+          "local_path": "assets/forecourt_materials/aerial_asphalt_01_diff_2k.jpg",
+          "local_sha256": "a85ce28b8e6ed90acb0234832969b27f5b73fe055a0d5b94f34fc2943d319fb5"
+        }
+      ]
+    }
+  },
+  "preparation": {
+    "street_wear": "Sample a continuous 7 m strip at physical scale, on a 2:1 diagonal through the 30 m scan. Local contrast limits soften apron scuffs. The output spans the length of the road and is clamped at its edges.",
+    "fine_aggregate": "The renderer reuses the yard Asphalt Track diffuse and OpenGL normal composite at its 2 m physical scale. The original download fingerprints and artist credit are in 2026-12-06.json under asphalt_track.",
+    "centre_line": "map:levels/perryngton/art/line_white_uk/line_white_uk.png",
+    "marking_repeat_m": 6
+  }
+}

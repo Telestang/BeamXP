@@ -31,6 +31,7 @@ import numpy as np
 
 from beamxp.core.artifact_lock import preparation_lock
 from beamxp.core.dae_scene import node_local_matrix as _node_local_matrix
+from beamxp.preview_daylight import SHADOW_SHADER, WORLD_SUN
 from beamxp.preview_layers import LAYER_SHADER, LIGHTING_SHADER, bind_layers, gpu_keys
 from beamxp.preview_materials import normalise
 from beamxp.preview_surfaces import (
@@ -90,6 +91,7 @@ FAR_LIMIT = 100.0
 # The old 2.4 rad default looked from +X/+Y, so mirror that around +X.
 DEFAULT_YAW = math.pi - 2.4
 DEFAULT_PITCH = 0.45
+FORECOURT_PITCH = 0.17
 
 
 def _local(tag: str) -> str:
@@ -790,6 +792,7 @@ VERTEX_SHADER = """
 #version 330
 uniform mat4 mvp;
 uniform mat4 view;
+uniform mat4 shadow_matrix;
 in vec3 in_pos;
 in vec3 in_normal;
 in float in_color;
@@ -798,6 +801,7 @@ in float in_dimmed;
 in vec2 in_uv;
 in vec2 in_uv1;
 out vec3 v_viewpos;
+out vec3 shadow_coord;
 out vec3 v_normal;
 out float v_color;
 out float v_selected;
@@ -806,6 +810,7 @@ out vec2 v_uv;
 out vec2 v_uv1;
 void main() {
     gl_Position = mvp * vec4(in_pos, 1.0);
+    shadow_coord = (shadow_matrix * vec4(in_pos, 1.0)).xyz * .5 + .5;
     v_viewpos = (view * vec4(in_pos, 1.0)).xyz;
     v_normal = mat3(view) * in_normal;
     v_color = in_color;
@@ -859,6 +864,11 @@ void main() {
         vec3 smooth_normal = unit_vector(v_normal, normal);
         if (dot(smooth_normal, -v_viewpos) < 0.0) smooth_normal = -smooth_normal;
         color = material_lighting(base, smooth_normal);
+    } else if (forecourt_daylight && !pending_texture) {
+        vec3 n = unit_vector(v_normal, normal);
+        if (dot(n, -v_viewpos) < 0.) n = -n;
+        float irradiance = daylight_fill(n) + .43 * max(dot(n, sun_view), 0.) / dot(sun_view, up_view) * direct_visibility();
+        color = use_texture ? base * irradiance : base * pow(irradiance, 1./2.2);
     }
     if (use_texture) {
         color = mix(1.055 * pow(max(color, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055,
@@ -961,7 +971,7 @@ void main() {
 
 # 2026-10-27: Share UV-aware material opacity with the picking pass.
 FRAGMENT_SHADER = FRAGMENT_SHADER.replace("// LAYER_FUNCTIONS", LAYER_SHADER)
-FRAGMENT_SHADER = FRAGMENT_SHADER.replace("// LIGHTING_FUNCTIONS", LIGHTING_SHADER)
+FRAGMENT_SHADER = FRAGMENT_SHADER.replace("// LIGHTING_FUNCTIONS", SHADOW_SHADER + LIGHTING_SHADER)
 PICK_FRAGMENT_SHADER = PICK_FRAGMENT_SHADER.replace("// LAYER_FUNCTIONS", LAYER_SHADER)
 
 OUTLINE_FRAGMENT_SHADER = """
@@ -1025,6 +1035,7 @@ class GLRenderer:
         from beamxp.preview_texture_renderer import TextureRenderer
 
         self.textures = TextureRenderer(self)
+        self.dealership = None
         from beamxp.preview_structures import StructureRenderer
         self.structures = StructureRenderer(self)
         from beamxp.preview_transparency import DiagnosticTransparency
@@ -1536,6 +1547,14 @@ class GLRenderer:
         mvp = (proj @ view).astype(np.float32)
         return view, proj, mvp
 
+    def _view_dealership(self, show_textures, show_dealership):
+        if not (show_textures and show_dealership and self.scene is not None and self.scene.triangle_count):
+            return None
+        if self.dealership is None:
+            from beamxp.preview_dealership import DealershipRenderer, load_forecourt
+            self.dealership = DealershipRenderer(self.ctx, load_forecourt())
+        return self.dealership
+
     def render(
         self,
         width: int,
@@ -1547,6 +1566,7 @@ class GLRenderer:
         distance: float,
         show_stock: bool = False,
         show_textures: bool = False,
+        show_dealership: bool = True,
         show_structures: bool = False,
         show_proposals: bool = False,
         background: tuple[float, float, float] = PREVIEW_BACKGROUND,
@@ -1562,7 +1582,6 @@ class GLRenderer:
         fbo = self._fbo_ms or self._fbo
         fbo.use()
         self.ctx.viewport = (0, 0, width, height)
-        self.ctx.clear(*background, 1.0)
         self.prog["background"].write(np.asarray(background, dtype=np.float32).tobytes())
         self.ctx.enable(self._moderngl.DEPTH_TEST)
         self.ctx.disable(self._moderngl.CULL_FACE)
@@ -1571,16 +1590,29 @@ class GLRenderer:
         self.ctx.enable(self._moderngl.BLEND)
         self.ctx.blend_func = (self._moderngl.SRC_ALPHA, self._moderngl.ONE_MINUS_SRC_ALPHA)
 
-        # The grid is the opaque floor reference and writes depth normally.
         fbo.depth_mask = True
-        self.line_prog["mvp"].write(mvp.T.copy().tobytes())
-        if self._grid_vao is not None:
-            self._grid_vao.render(mode=self._moderngl.LINES)
+        dealership = self._view_dealership(show_textures, show_dealership)
+        shadows = None
+        if dealership is not None:
+            if self._index_count:
+                shadows = dealership.vehicle_shadows(self, show_stock, fbo)
+            dealership.draw(self.scene, mvp, self._index_count / (3 * self.scene.triangle_count), shadows=shadows)
+        else:
+            self.ctx.clear(*background, 1.0)
+            self.line_prog["mvp"].write(mvp.T.copy().tobytes())
+            if self._grid_vao is not None:
+                self._grid_vao.render(mode=self._moderngl.LINES)
 
         vao = self._vao_stock if show_stock else self._vao_conv
         self.prog["use_texture"].value = False
         self.prog["alpha_scale"].value = 1.0
         if vao is not None and self._index_count:
+            if shadows is not None:
+                shadows.bind(self.prog)
+                self.prog["sun_view"].value = tuple(view[:3, :3] @ WORLD_SUN)
+                self.prog["up_view"].value = tuple(view[:3, 2])
+            else:
+                self.prog["forecourt_daylight"].value = False
             self.prog["mvp"].write(mvp.T.copy().tobytes())
             self.prog["view"].write(view.astype(np.float32).T.copy().tobytes())
             if show_structures and self.structures.model is not None:
@@ -1596,6 +1628,7 @@ class GLRenderer:
         self.prog["use_texture"].value = False
         self.prog["alpha_scale"].value = 1.0
 
+        self.prog["forecourt_daylight"].value = False
         # Trigger boxes last and half see-through, with depth writes off. Last
         # so they blend over the geometry they surround rather than depending
         # on buffer order; writes off so two overlapping boxes cannot reject
@@ -1610,41 +1643,55 @@ class GLRenderer:
             trigger_vao.render(mode=self._moderngl.TRIANGLES, vertices=self._trigger_index_count)
             fbo.depth_mask = True
             self.prog["alpha_scale"].value = 1.0
-            trigger_outline_vao = self._vao_trigger_outline_stock if show_stock else self._vao_trigger_outline_conv
-            if trigger_outline_vao is not None and self._trigger_outline_index_count:
+        structures = show_structures and self.structures.model is not None
+        if self._trigger_outline_index_count or self._outline_index_count or structures:
+            # 2026-12-06: Inspection lines show through the vehicle, while a
+            # foreground roof or wall occludes them exactly like the bodywork.
+            if dealership is None:
                 self.ctx.disable(self._moderngl.DEPTH_TEST)
+            elif self._index_count and not structures:
+                # 2026-12-06: Diagnostic surfaces and triggers leave yard depth intact.
+                fbo.color_mask = (False, False, False, False)
                 try:
-                    self.ctx.line_width = 1.5
-                except Exception:
-                    pass
-                self.outline_prog["color"].write(np.asarray((1.0, 0.0, 0.0), dtype=np.float32).tobytes())
-                self.outline_prog["mvp"].write(mvp.T.copy().tobytes())
-                trigger_outline_vao.render(mode=self._moderngl.LINES, vertices=self._trigger_outline_index_count)
-                self.outline_prog["color"].write(np.asarray(OUTLINE_COLOR, dtype=np.float32).tobytes())
-                self.ctx.enable(self._moderngl.DEPTH_TEST)
-
-        outline_vao = self._vao_outline_stock if show_stock else self._vao_outline_conv
-        if outline_vao is not None and self._outline_index_count:
-            self.ctx.disable(self._moderngl.DEPTH_TEST)
+                    fbo.clear(depth=1.)
+                    dealership.draw(self.scene, mvp, occlusion_only=True)
+                finally:
+                    fbo.color_mask = (True, True, True, True)
+                    fbo.use()
+            fbo.depth_mask = False
             try:
-                self.ctx.line_width = 2.5
-            except Exception:
-                pass
-            self.outline_prog["mvp"].write(mvp.T.copy().tobytes())
-            outline_vao.render(mode=self._moderngl.LINES, vertices=self._outline_index_count)
-            self.ctx.enable(self._moderngl.DEPTH_TEST)
-
-        if show_structures:
-            aliases = self.scene.alias_to_mesh if self.scene is not None else {}
-            selection = {aliases.get(name, name) for name in self._selected_names}
-            visible = ({aliases.get(name, name) for name in visible_group_names(self.scene, self._visible_names, False)}
-                       if self.scene is not None and self._visible_names is not None else None)
-            self.structures.draw(mvp, width, height, selection, show_stock, visible, show_proposals)
+                self._draw_inspection_lines(mvp, show_stock, structures, width, height, show_proposals)
+            finally:
+                fbo.depth_mask = True
+                self.ctx.enable(self._moderngl.DEPTH_TEST)
         if self._fbo_ms is not None:
             self.ctx.copy_framebuffer(self._fbo, self._fbo_ms)
         data = self._fbo.read(components=3)
         image = Image.frombytes("RGB", (width, height), data)
         return image.transpose(Image.FLIP_TOP_BOTTOM)
+
+    def _draw_inspection_lines(self, mvp, show_stock, structures, width, height, show_proposals):
+        trigger = self._vao_trigger_outline_stock if show_stock else self._vao_trigger_outline_conv
+        selected = self._vao_outline_stock if show_stock else self._vao_outline_conv
+        for vao, count, line_width, color in (
+            (trigger, self._trigger_outline_index_count, 1.5, (1., 0., 0.)),
+            (selected, self._outline_index_count, 2.5, OUTLINE_COLOR),
+        ):
+            if vao is None or not count:
+                continue
+            try:
+                self.ctx.line_width = line_width
+            except Exception:
+                pass
+            self.outline_prog["color"].write(np.asarray(color, dtype=np.float32).tobytes())
+            self.outline_prog["mvp"].write(mvp.T.copy().tobytes())
+            vao.render(mode=self._moderngl.LINES, vertices=count)
+        if structures:
+            aliases = self.scene.alias_to_mesh if self.scene is not None else {}
+            selection = {aliases.get(name, name) for name in self._selected_names}
+            visible = ({aliases.get(name, name) for name in visible_group_names(self.scene, self._visible_names, False)}
+                       if self.scene is not None and self._visible_names is not None else None)
+            self.structures.draw(mvp, width, height, selection, show_stock, visible, show_proposals)
 
     def _ensure_pick_fbo(self, width: int, height: int) -> None:
         if self._pick_fbo is not None and self._pick_size == (width, height):
@@ -1671,6 +1718,7 @@ class GLRenderer:
         distance: float,
         show_stock: bool = False,
         show_textures: bool = False,
+        show_dealership: bool = True,
     ) -> str | None:
         """Return the mesh name under canvas pixel (x, y), or None for empty
         space. Only currently VISIBLE geometry is drawn into the pick buffer
@@ -1700,6 +1748,9 @@ class GLRenderer:
         self.ctx.disable(self._moderngl.CULL_FACE)
         self.ctx.disable(self._moderngl.BLEND)
         self._pick_fbo.depth_mask = True
+        dealership = self._view_dealership(show_textures, show_dealership)
+        if dealership is not None:
+            dealership.draw(self.scene, mvp, occlusion_only=True)
         self.pick_prog["mvp"].write(mvp.T.copy().tobytes())
         self.pick_prog["use_texture"].value = False
         if vao is not None and self._index_count:
@@ -1764,6 +1815,10 @@ class MeshPreview:
         self.triggers_visible = True
         self.status_text = "no config previewed yet"
         self._scene_seen_before = False
+        self._reset_camera = None
+        self._forecourt_future = None
+        self._forecourt_upload = None
+        self._forecourt_timer = None
 
         self.target = (0.0, 0.0, 0.6)
         self.yaw = DEFAULT_YAW
@@ -1869,7 +1924,15 @@ class MeshPreview:
         self.proposals_check.destroy()
         if getattr(self, "_texture_upload_preparer", None) is not None:
             self._texture_upload_preparer.close()
+        if self._forecourt_timer is not None:
+            self.frame.after_cancel(self._forecourt_timer)
+        if self._forecourt_future is not None:
+            self._forecourt_future.cancel()
         try:
+            if self._forecourt_upload is not None:
+                self._forecourt_upload.release()
+            if self.renderer.dealership is not None:
+                self.renderer.dealership.release()
             self.renderer.textures.cancel_uploads()
             self.renderer.structures.release()
             self.renderer.transparency.release()
@@ -2051,10 +2114,15 @@ class MeshPreview:
     def _set_render_state(self, _event=None) -> None:
         self._texture_upload_generation += 1
         state = self.render_state_var.get()
+        was_textured = self.show_textures
         self.show_textures = state != "Untextured"
+        if was_textured != self.show_textures and self._reset_camera == (self.target, self.yaw, self.pitch, self.distance):
+            self.pitch = FORECOURT_PITCH if self.show_textures else DEFAULT_PITCH
+            self._reset_camera = (self.target, self.yaw, self.pitch, self.distance)
         self.renderer.textures.state = state if self.show_textures else "Ignition off"
         self.texture_status_var.set(self._correction_status if self.show_textures else "")
         if self.show_textures:
+            self._prepare_forecourt()
             self.set_texture_materials(self._texture_materials, pending=self._texture_pending)
         else:
             if getattr(self, "_texture_upload_preparer", None) is not None:
@@ -2063,6 +2131,42 @@ class MeshPreview:
             self._texture_uploading = False
             self._notify_texture_activity()
         self.request_render()
+
+    def _prepare_forecourt(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        from beamxp.preview_dealership import DealershipRenderer, load_forecourt
+
+        if self.renderer.dealership is not None or self._forecourt_timer is not None:
+            return
+        if self._forecourt_future is None:
+            worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="preview-forecourt")
+            self._forecourt_future = worker.submit(load_forecourt)
+            worker.shutdown(wait=False)
+
+        def finish():
+            self._forecourt_timer = None
+            if not self.show_textures:
+                return
+            if not self._forecourt_future.done():
+                self._forecourt_timer = self.frame.after(16, finish)
+                return
+            try:
+                if self._forecourt_upload is None:
+                    self._forecourt_upload = DealershipRenderer(self.renderer.ctx, self._forecourt_future.result(),
+                                                                 incremental=True)
+                if not self._forecourt_upload.upload_until(time.perf_counter() + .005):
+                    self._forecourt_timer = self.frame.after(1, finish)
+                    return
+                self.renderer.dealership, self._forecourt_upload = self._forecourt_upload, None
+            except Exception as exc:
+                if self._forecourt_upload is not None:
+                    self._forecourt_upload.release()
+                    self._forecourt_upload = None
+                self.set_message(f"Dealership scene unavailable: {exc}")
+            self.request_render()
+
+        finish()
 
     def set_texture_materials(self, materials, *, pending=False) -> None:
         self._texture_materials = materials
@@ -2102,8 +2206,9 @@ class MeshPreview:
             total = len(self.scene.surfaces) if self.scene else 0
             reduced = self.renderer.textures.reduced_maps
             quality = f" · Reduced resolution: {reduced} map(s)" if reduced else ""
+            missing = f" ({total - available} unavailable)" if not pending and available < total else ""
             self.texture_status_var.set(
-                f"Textures: {available}/{total} surfaces{quality} · {self._correction_status}")
+                f"Textures: {available}/{total} surfaces{missing}{quality} · {self._correction_status}")
             self.request_render()
 
         if not keys:
@@ -2216,7 +2321,8 @@ class MeshPreview:
             self.target = tuple((lo + hi) / 2.0)
             self.distance = max(float(np.linalg.norm(hi - lo)), 0.5)
         self.yaw = DEFAULT_YAW
-        self.pitch = DEFAULT_PITCH
+        self.pitch = FORECOURT_PITCH if self.show_textures else DEFAULT_PITCH
+        self._reset_camera = (self.target, self.yaw, self.pitch, self.distance)
         self._scene_seen_before = True
         self.request_render()
 
@@ -2309,6 +2415,7 @@ class MeshPreview:
                 distance=self.distance,
                 show_stock=self.show_stock,
                 show_textures=self.show_textures,
+                show_dealership=self.renderer.dealership is not None,
             )
         except Exception as exc:  # keep the GUI alive on driver hiccups
             self.set_message(f"pick failed: {exc}")
@@ -2354,6 +2461,7 @@ class MeshPreview:
                 distance=self.distance,
                 show_stock=self.show_stock,
                 show_textures=self.show_textures,
+                show_dealership=self.renderer.dealership is not None,
                 show_structures=self.show_structures,
                 show_proposals=self.show_proposals,
             )

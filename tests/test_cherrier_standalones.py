@@ -10,6 +10,8 @@ from scripts.bundle_cherrier_rhd import PLATE, Source, archive_pack, write_stand
 
 def test_standalones_share_plate_and_preserve_conflicting_vehicle_parts(tmp_path):
     models = ("vivace", "ardente")
+    stock_glass = {"vivace": "tailgate_glass", "ardente": "tailgate_glass_lightweight"}
+    sticker_glass = {part: part + "_beamxp_sticker_0123456789ab" for part in stock_glass.values()}
     design = "bhdc_plateset_uk_modern_ardente"
     plate_path = "vehicles/common/licenseplates/example/uk/licensePlate.json"
     background = plate_path.replace("licensePlate.json", "front.png")
@@ -36,7 +38,20 @@ def test_standalones_share_plate_and_preserve_conflicting_vehicle_parts(tmp_path
                     design: {"slotType": "licenseplate_design_2_1", "information": {"name": "UK Modern"},
                              "licenseplate_path": plate_path},
                 })
-                put("vehicles/vivace/" + model + ".pc", {"parts": {"seat": "seat", "design": design}})
+                put("vehicles/vivace/beamxp_stickers.jbeam", {
+                    clone: {"slotType": "tailgate_glass", "information": {"name": "Glass (BeamXP sticker)"}}
+                    for clone in sticker_glass.values()
+                })
+                glass = sticker_glass[stock_glass[model]]
+                put("vehicles/vivace/" + model + ".pc", {
+                    "parts": {"seat": "seat", "design": design, "tailgate_glass": glass,
+                              "/body/tailgate_glass/": glass},
+                })
+                put("vehicles/vivace/" + model + "_tree.pc", {
+                    "partsTree": {"children": {"tailgate_glass": {
+                        "chosenPartName": glass, "partPath": "/tailgate_glass/" + glass,
+                    }}},
+                })
                 put(plate_path, {"name": "UK Modern", "data": {"format": {"52-11": {
                     "diffuse": {"backgroundImg": background}, "text": {"x": 0.555, "color": "#101010"},
                 }}}})
@@ -54,8 +69,18 @@ def test_standalones_share_plate_and_preserve_conflicting_vehicle_parts(tmp_path
     for model in models:
         with ZipFile(tmp_path / "out" / (model + ".zip")) as z:
             assert shared_mesh in z.namelist()
-            assert {p for p in z.namelist() if p.endswith(".pc")} == {"vehicles/vivace/" + model + ".pc"}
+            assert {p for p in z.namelist() if p.endswith(".pc")} == {
+                "vehicles/vivace/" + model + ".pc", "vehicles/vivace/" + model + "_tree.pc",
+            }
             pc = json.loads(z.read("vehicles/vivace/" + model + ".pc"))
+            plain = stock_glass[model]
+            assert pc["parts"]["tailgate_glass"] == pc["parts"]["/body/tailgate_glass/"] == plain
+            tree = json.loads(z.read("vehicles/vivace/" + model + "_tree.pc"))
+            selected = tree["partsTree"]["children"]["tailgate_glass"]
+            assert selected == {"chosenPartName": plain, "partPath": "/tailgate_glass/" + plain}
+            choices = json.loads(z.read("vehicles/vivace/" + model + "_beamxp_stickers.jbeam"))
+            option = sticker_glass[plain] if model == "vivace" else model + "_" + sticker_glass[plain]
+            assert choices[option]["slotType"] == "tailgate_glass"
             seat = pc["parts"]["seat"]
             jbeam = json.loads(z.read("vehicles/vivace/jbeam/" + model + "_generated.jbeam"))
             assert jbeam[seat]["information"]["name"] == model

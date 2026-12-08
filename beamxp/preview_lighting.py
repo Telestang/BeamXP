@@ -1,10 +1,11 @@
-"""2026-10-28: Static material sampling and studio PBR lighting (GLSL 330)."""
+"""Material sampling and studio or forecourt lighting (GLSL 330)."""
 
-SAMPLERS = 15
+from beamxp.preview_daylight import SHADOW_UNIT
 
-# 2026-10-28: Fifteen shared 2D slots plus an overflow array fit GL 3.3's
-# minimum sixteen fragment samplers. Ordinary materials retain image-level
-# GPU reuse; four-layer materials never silently lose their companion maps.
+# 2026-12-07: Fourteen shared maps, an overflow array and the sunlight
+# depth atlas fit the sixteen fragment samplers guaranteed by GL 3.3.
+SAMPLERS = SHADOW_UNIT - 1
+
 LAYER_SHADER = """
 uniform int layer_count;
 uniform bool layer_pbr, layer_opaque, use_map_array;
@@ -111,9 +112,21 @@ vec4 material_texel() {
 """
 
 # 2026-10-28: Texture semantics follow defaultMat.hlsl/processLayers and
-# shadergen.h.hlsl/decodeNormal. Lighting is a fixed neutral studio, not the
-# game's environment probes, shadow maps, bloom, or exposure pipeline.
+# shadergen.h.hlsl/decodeNormal.
 LIGHTING_SHADER = """
+uniform vec3 sun_view, up_view;
+float daylight_fill(vec3 n) {
+    return .27 + .30 * (.5 + .5 * dot(n, up_view));
+}
+float direct_visibility() {
+    vec2 gradient = receiver_gradient();
+    return min(sun_visibility(0., gradient), sun_visibility(1., gradient));
+}
+vec3 outdoor_reflection(vec3 direction, float roughness) {
+    float elevation = dot(direction, up_view);
+    float sky = smoothstep(-.08 - .5*roughness, .16 + .5*roughness, elevation);
+    return mix(vec3(.16,.15,.14), vec3(.63,.71,.80), sky);
+}
 vec3 unit_vector(vec3 value, vec3 fallback) {
     float length2 = dot(value, value);
     return length2 > 1e-12 ? value * inversesqrt(length2) : fallback;
@@ -210,6 +223,19 @@ vec3 material_lighting(vec3 base, vec3 geometric) {
     ao = clamp(ao, 0.0, 1.0); coat = clamp(coat, 0.0, 1.0);
     vec3 f0 = layer_pbr ? mix(vec3(.04), base, metallic) : specular;
     vec3 reflection = reflect(-v, n);
+    if (forecourt_daylight) {
+        float sun = direct_visibility() * (.43 / dot(sun_view, up_view));
+        float nv = clamp(dot(n, v), 0., 1.);
+        vec3 color = base * (1.-metallic) * daylight_fill(n) * ao;
+        // 2026-12-07: Limit the specular peak to the angular extent of the
+        // softened sun when a smooth painted panel passes through its highlight.
+        color += direct_light(n, v, sun_view, base, f0, max(.17, roughness), metallic) * sun;
+        color += outdoor_reflection(reflection, roughness) * fresnel(f0, nv) * ao * (1.-.5*roughness);
+        color *= 1. - .04*coat;
+        color += coat * (outdoor_reflection(reflection, coat_rough) * fresnel(vec3(.04), nv) * ao
+                      + direct_light(n, v, sun_view, vec3(0.), vec3(.04), max(.17, coat_rough), 0.) * sun);
+        return color + emission * emission_scale;
+    }
     vec3 color = base * (1.0-metallic) * .32 * ao;
     color += direct_light(n, v, normalize(vec3(-.45, .65, 1)), base, f0, roughness, metallic) * .75;
     color += direct_light(n, v, normalize(vec3(.8, .1, .6)), base, f0, roughness, metallic) * .25;

@@ -13,6 +13,20 @@ from beamxp.preview_lighting import (  # noqa: F401
 from beamxp.preview_map_specs import MAP_SPECS, stages
 
 
+def _map_array(keys):
+    return "array:" + hashlib.sha256(json.dumps(keys).encode()).hexdigest() if len(keys) > SAMPLERS else None
+
+
+def upgrade_sampler_plan(material):
+    # 2026-12-07: Previously saved fifteen-map descriptors can reuse all
+    # decoded images. Only the GPU binding for those plans moves to an array.
+    for field in ("layers", "stock_layers", "uncorrected_layers"):
+        plan = material.get(field)
+        if plan and not plan.get("array") and len(plan.get("keys", ())) > SAMPLERS:
+            material = {**material, field: {**plan, "array": _map_array(plan["keys"])}}
+    return material
+
+
 def layer_plan(recipe):
     from beamxp.preview_materials import (
         base_colour_multiplier,
@@ -77,8 +91,7 @@ def layer_plan(recipe):
             "specular": colour_factor(stage.get("specular", [1, 1, 1] if maps[16] else [.04, .04, .04])),
         })
     keys = tuple(dict.fromkeys(key for layer in layers for key in layer["maps"] if key))
-    array = "array:" + hashlib.sha256(json.dumps(keys).encode()).hexdigest() if len(keys) > SAMPLERS else None
-    return {"layers": layers, "sizes": sizes, "pbr": pbr, "keys": keys, "array": array,
+    return {"layers": layers, "sizes": sizes, "pbr": pbr, "keys": keys, "array": _map_array(keys),
             **({"display_slots": display_slots} if display_slots else {}),
             "emission_scale": recipe.get("emission_scale", 1.),
             "paints": recipe.get("paints") or [[1., 1., 1., 1.]] * 3,

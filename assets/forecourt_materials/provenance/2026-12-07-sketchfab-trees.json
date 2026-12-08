@@ -1,0 +1,193 @@
+{
+  "checked_on": "2026-12-07",
+  "downloaded_assets": {
+    "aliso": {
+      "title": "Aliso",
+      "creator": "Hanan Joel Ramirez Caballero",
+      "source": "https://sketchfab.com/3d-models/aliso-72d500aabad44f469e0bb564fdeb5a20",
+      "credit_url": "https://skfb.ly/oArvP",
+      "licence": "https://creativecommons.org/licenses/by/4.0/",
+      "glb_metadata": {
+        "author": "hanandess (https://sketchfab.com/hanandess)",
+        "license": "CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)",
+        "source": "https://sketchfab.com/3d-models/aliso-72d500aabad44f469e0bb564fdeb5a20",
+        "title": "Aliso"
+      },
+      "files": [
+        {
+          "downloaded_filename": "aliso.glb",
+          "sha256": "f849e66c859f10dac768442847d0b715f558b2556ffc28532bc2d652fb625b8b",
+          "bytes": 73787472
+        }
+      ]
+    },
+    "pine_tall": {
+      "title": "Pine Tree",
+      "creator": "BB ARTS",
+      "source": "https://sketchfab.com/3d-models/pine-tree-5a90748a174b42ec8d31ebd12c8089cd",
+      "credit_url": "https://skfb.ly/oxyG7",
+      "licence": "https://creativecommons.org/licenses/by/4.0/",
+      "glb_metadata": {
+        "author": "BazukaliKartal (https://sketchfab.com/BazukaliKartal)",
+        "license": "CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)",
+        "source": "https://sketchfab.com/3d-models/pine-tree-5a90748a174b42ec8d31ebd12c8089cd",
+        "title": "Pine Tree"
+      },
+      "files": [
+        {
+          "downloaded_filename": "pine_tree.glb",
+          "sha256": "47b596f15d1cb1b30cc27af27375aef06a46040b09d3ddf3e8dc19a19c2e0c54",
+          "bytes": 40683132
+        }
+      ]
+    },
+    "pine_dense": {
+      "title": "Pine Tree",
+      "creator": "BB ARTS",
+      "source": "https://sketchfab.com/3d-models/pine-tree-df42724e17eb4cfdb8b380ecc413b158",
+      "credit_url": "https://skfb.ly/orp9z",
+      "licence": "https://creativecommons.org/licenses/by/4.0/",
+      "glb_metadata": {
+        "author": "BazukaliKartal (https://sketchfab.com/BazukaliKartal)",
+        "license": "CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)",
+        "source": "https://sketchfab.com/3d-models/pine-tree-df42724e17eb4cfdb8b380ecc413b158",
+        "title": "Pine Tree"
+      },
+      "files": [
+        {
+          "downloaded_filename": "pine_tree (1).glb",
+          "sha256": "b1bac601fa2f43c39c18c40e9e8cfc074bc51c9c4f648c263e94191616659cdf",
+          "bytes": 30253736
+        }
+      ]
+    },
+    "hill": {
+      "title": "Hill Tree",
+      "creator": "BB ARTS",
+      "source": "https://sketchfab.com/3d-models/hill-tree-ca6352151d41470cb1b7a837e3b067e2",
+      "credit_url": "https://sketchfab.com/3d-models/hill-tree-ca6352151d41470cb1b7a837e3b067e2",
+      "licence": "https://creativecommons.org/licenses/by/4.0/",
+      "glb_metadata": {
+        "author": "BazukaliKartal (https://sketchfab.com/BazukaliKartal)",
+        "license": "CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)",
+        "source": "https://sketchfab.com/3d-models/hill-tree-ca6352151d41470cb1b7a837e3b067e2",
+        "title": "Hill Tree"
+      },
+      "files": [
+        {
+          "downloaded_filename": "hill_tree.glb",
+          "sha256": "4be99c21c114b0ce34bdb684b1e83d66db9d7ebfbb4164d5b472a0816c23f46c",
+          "bytes": 39641668
+        }
+      ]
+    },
+    "oak": {
+      "title": "Oak Tree",
+      "creator": "BB ARTS",
+      "source": "https://sketchfab.com/3d-models/oak-tree-caf081828df84d7cbb07b4107991facc",
+      "credit_url": "https://skfb.ly/orsVR",
+      "licence": "https://creativecommons.org/licenses/by/4.0/",
+      "glb_metadata": {
+        "author": "BazukaliKartal (https://sketchfab.com/BazukaliKartal)",
+        "license": "CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)",
+        "source": "https://sketchfab.com/3d-models/oak-tree-caf081828df84d7cbb07b4107991facc",
+        "title": "Oak Tree"
+      },
+      "files": [
+        {
+          "downloaded_filename": "oak_tree.glb",
+          "sha256": "bb73a30e28f51fc129771501c7b7e74f9424eea5035d5092d1f7b85f7426727e",
+          "bytes": 25274996
+        }
+      ]
+    }
+  },
+  "composites": {
+    "assets/forecourt_materials/sketchfab_trees/aliso_bark.jpg": {
+      "image_buffer_view": 4,
+      "embedded_sha256": "b1589643e5179a7ef48c779afed6cb33aec477d0c5790ff27f928a95729c40cf",
+      "model": "aliso",
+      "sha256": "5473c4e07e751c83c553ad7b2fcdbd764f2b231b3d8db9e43e681698bc5e1a9f"
+    },
+    "assets/forecourt_materials/sketchfab_trees/aliso_leaves.png": {
+      "image_buffer_view": 6,
+      "embedded_sha256": "6266a87232b5fbe76f3bf2e36401d50786cd95f73d9d1b519da5d6de938de72c",
+      "model": "aliso",
+      "sha256": "817bb0ae8a8ccd8c4f6ba88f2df47b33dc6c213144189861b4ea089af19c5396"
+    },
+    "assets/forecourt_materials/sketchfab_trees/aliso.npz": {
+      "source": "Rooted, Z-up, unit-height indexed mesh with the original UV layout.",
+      "model": "aliso",
+      "sha256": "14fa0c380c09114fa9c1e8edbf4176ff420716d200ed894370f53c58a8f470d2"
+    },
+    "assets/forecourt_materials/sketchfab_trees/pine_tall_bark.jpg": {
+      "image_buffer_view": 4,
+      "embedded_sha256": "7ae2f9f2e729ba915bb33fc9e10ad46b11c96b896739d42f2c76b4e66def07ab",
+      "model": "pine_tall",
+      "sha256": "bf828ea99e0ba84be8bd36882a269596009b65ee5d0504bff40174a97b973d8f"
+    },
+    "assets/forecourt_materials/sketchfab_trees/pine_tall_leaves.png": {
+      "image_buffer_view": 8,
+      "embedded_sha256": "e2c6997a02005d77966ac311300729ffceb4f4c37e79d3468b371c85693f802d",
+      "model": "pine_tall",
+      "sha256": "50b109b0d0ff8984683b23c77ba693b5a3dc6f5cb22f9ccebbd8082e0cb8785a"
+    },
+    "assets/forecourt_materials/sketchfab_trees/pine_tall.npz": {
+      "source": "Rooted, Z-up, unit-height indexed mesh with the original UV layout.",
+      "model": "pine_tall",
+      "sha256": "0e0a5f69e441d75af68fe23cd721ed5197d2be1b5ebc04a08107061a9149337b"
+    },
+    "assets/forecourt_materials/sketchfab_trees/pine_dense_bark.jpg": {
+      "image_buffer_view": 4,
+      "embedded_sha256": "0830f73c7f1d183276013a70343ce0b7270080b922d5387577e2066fd1bb7844",
+      "model": "pine_dense",
+      "sha256": "734055987be840927881b41958e49aa33b7e61f829bfbc7777ab8940b2b330cc"
+    },
+    "assets/forecourt_materials/sketchfab_trees/pine_dense_leaves.png": {
+      "image_buffer_view": 7,
+      "embedded_sha256": "8902ab8382be86281d0f4c98784b3682f3755f08fe4d2aeec42b3cc4874bce44",
+      "model": "pine_dense",
+      "sha256": "b37922b5cc8e983487425285f1c13dc4997eb9d06d4d4b1d84fa5d395afefb56"
+    },
+    "assets/forecourt_materials/sketchfab_trees/pine_dense.npz": {
+      "source": "Rooted, Z-up, unit-height indexed mesh with the original UV layout.",
+      "model": "pine_dense",
+      "sha256": "43794b190433b76f28b8f66b0fd0e0123f52d2629275f6f62d191a9d7e51b10e"
+    },
+    "assets/forecourt_materials/sketchfab_trees/hill_bark.jpg": {
+      "image_buffer_view": 4,
+      "embedded_sha256": "74c506f0b48a5d0d905dd663b74ae1d8bf8c66537e73f1a86ecc5b7c523b7a01",
+      "model": "hill",
+      "sha256": "9a910cea0d052245c3d465bd85847a7fd79fa94de62a7697c32651ceca718ef2"
+    },
+    "assets/forecourt_materials/sketchfab_trees/hill_leaves.png": {
+      "image_buffer_view": 8,
+      "embedded_sha256": "544596d501c8a84ad4f0b944d12126334c6990abe95feb3ad956ba11218a9d02",
+      "model": "hill",
+      "sha256": "4abbb5ae91a982fd7415d53336a98d6739f145141d33aa6270af361e668ea5f6"
+    },
+    "assets/forecourt_materials/sketchfab_trees/hill.npz": {
+      "source": "Rooted, Z-up, unit-height indexed mesh with the original UV layout.",
+      "model": "hill",
+      "sha256": "d14f9c082b9646ae10afcc877be90f691b6a478d6069dc8f9eb2882fc96068da"
+    },
+    "assets/forecourt_materials/sketchfab_trees/oak_bark.jpg": {
+      "image_buffer_view": 4,
+      "embedded_sha256": "40f1fbb27db0293d40a3bb0e187537b2eeb08fc2c863d89a8736faddcb8343e4",
+      "model": "oak",
+      "sha256": "32b9816fb88e2203a82ac91b74825b510008609c777d14d2d1476207a884dcfc"
+    },
+    "assets/forecourt_materials/sketchfab_trees/oak_leaves.png": {
+      "image_buffer_view": 7,
+      "embedded_sha256": "763cd9eb793df7548844385478d633fcd408c6ca115c7becfd7ac9a9dcec2a6d",
+      "model": "oak",
+      "sha256": "f467c243a3c98bb3068517dbfd0ca02a96ac5c30b168a04f5fc5e70212716cc8"
+    },
+    "assets/forecourt_materials/sketchfab_trees/oak.npz": {
+      "source": "Rooted, Z-up, unit-height indexed mesh with the original UV layout.",
+      "model": "oak",
+      "sha256": "b8730ba3c37e8199435b148b96433f2b0cf2303762dabd65bfd46b25deb4cbc9"
+    }
+  },
+  "edits": "Resized colour textures, converted material factors and alpha thresholds, simplified bark, refitted individual Aliso leaves, rotated and scaled each tree for the forecourt."
+}

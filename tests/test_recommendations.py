@@ -509,6 +509,19 @@ class OtherSettingTests(unittest.TestCase):
         self.assertIn("veh_doorpanel_FL", textured)
         self.assertIn("veh_doorpanel_FR", textured)
 
+    def test_manual_lever_gear_pattern_gets_texture_fix_when_mirrored(self) -> None:
+        lever, boot = "veh_shifter_lever_M", "veh_shifter_boot_M"
+        parts = cabin_parts()
+        parts["veh_shifter_M"] = part_body("veh_shifter", flexbodies=(lever, boot))
+        for x, mode in ((0.0, core.MODE_MIRROR), (0.12, core.MODE_TRANSLATE)):
+            with self.subTest(mode=mode):
+                centers = {**named_cabin(), lever: (x, -0.33, 0.55), boot: (x, -0.34, 0.49)}
+                rows = [r for r in all_rows(centers, parts) if r["object_id"] in {lever, boot}]
+                self.assertEqual({r["object_id"]: r["mode"] for r in rows if r["kind"] == "single"},
+                                 {lever: mode, boot: mode})
+                self.assertEqual([r["object_id"] for r in rows if r["kind"] == "texture"],
+                                 [lever] if mode == core.MODE_MIRROR else [])
+
     def test_a_door_box_stays_put_and_a_dash_box_reflects(self) -> None:
         boxes = [
             {"trigger": "door_FL_int", "at": (0.73, -0.20, 0.90), "key": ("door_FL_int", (0.73, -0.20, 0.90)), "label": "door_FL_int"},

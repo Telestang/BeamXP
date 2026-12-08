@@ -11,3 +11,42 @@ TTF is not included in exported vehicle mods.
 
 This notice describes the agreed BeamXP use; it is not a general licence to
 redistribute the original font independently or use it in other applications.
+
+Perryngton dealership
+
+The in-app dealership yard uses buildings, walls, terrain, streetlight positions,
+the road and bay layout, and surface textures from Xertyk's Perryngton map.
+BeamXP generates the worn white road and bay paint. The signs come from
+the BeamXP Automotive add-on. The dealership location appears in BeamXP's
+textured vehicle preview with the map author's
+permission. The author (uFiFAN on the BeamNG forums) also created the workshop
+model in SketchUp.
+
+The replacement surface materials use Poly Haven CC0 assets.
+The verge uses ambientCG's Grass 004 colour, normal and ambient occlusion maps,
+released under CC0 1.0 (https://ambientcg.com/a/Grass004).
+The roadside hedge mesh and foliage texture come from Yughues (Nobiax), Free
+Hedges, dedicated to the public domain under CC0 1.0. The artist's original
+licence is preserved in assets/forecourt_materials/yughues_hedge/readme.txt.
+The streetlight mesh uses the column and LampTop2A lantern from Street Lights
+by colkaih, released under CC0 1.0 (https://blendswap.com/blend/25810).
+BeamXP created the daylight surface finish for these lamps.
+The five trees are licensed under Creative Commons Attribution 4.0 International
+(https://creativecommons.org/licenses/by/4.0/).
+  Aliso by Hanan Joel Ramirez Caballero — https://skfb.ly/oArvP
+  Pine Tree by BB ARTS — https://skfb.ly/oxyG7
+  Pine Tree by BB ARTS — https://skfb.ly/orp9z
+  Oak Tree by BB ARTS — https://skfb.ly/orsVR
+  Hill Tree by BB ARTS — https://sketchfab.com/3d-models/hill-tree-ca6352151d41470cb1b7a837e3b067e2
+BeamXP simplified branches, adapted Aliso leaf geometry and prepared the colour
+and opacity maps for the preview. The trees are rotated and scaled to fit the site.
+BeamXP colour-graded the tree foliage, roadside hedge and grass for the scene.
+Litter (trash) bin by Ikarus (https://skfb.ly/prSKO) is licensed under
+Creative Commons Attribution 4.0 International (https://creativecommons.org/licenses/by/4.0/).
+BeamXP prepared the mesh for the pavement and resized and lightened the colour texture.
+The reception joinery includes parts from two Innerscene CC0 models. The glazing
+uses Glass Frosted 001 by Katsukagi, released under CC0 on 3DTextures.me
+(https://3dtextures.me/2020/08/27/glass-frosted-001/). Some finished
+images combine project work with Perryngton material. The source register in the
+repository identifies the inputs, licence evidence and dependencies for each.
+See assets/forecourt_materials/SOURCES.md and assets/perryngton_forecourt.textures.json.

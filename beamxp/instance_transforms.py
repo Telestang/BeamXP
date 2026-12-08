@@ -3,6 +3,8 @@
 import json
 from collections import ChainMap
 
+from beamxp.transform_helpers import LIGHT_PROP_TYPES
+
 
 def transform_key(mesh, part, path, section, index):
     if not mesh or not part or not path or not section or not isinstance(index, int) or index < 1:
@@ -27,8 +29,10 @@ def valid_settings(values, objects):
     result = {}
     for key, settings in (values.items() if isinstance(values, dict) else ()):
         try:
-            mesh, *_ = unpack(key)
+            mesh, _, _, section, _ = unpack(key)
         except (TypeError, ValueError, AttributeError):
+            continue
+        if section == "props" and mesh in LIGHT_PROP_TYPES:
             continue
         if mesh in objects and isinstance(settings, dict):
             item = {k: v for k, v in settings.items() if k in (
@@ -118,6 +122,8 @@ def _projection(core, source, keys, check):
     aliases = {}
     for key in keys:
         mesh, part, path, section, index = unpack(key)
+        if section == "props" and mesh in LIGHT_PROP_TYPES:
+            continue
         if mesh in source.objects and part in source.part_body_index:
             alias = f"{mesh}__bx_{_token(key)}"
             routes[part][path].append((section, index, mesh, alias))

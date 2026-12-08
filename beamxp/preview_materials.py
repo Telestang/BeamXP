@@ -139,12 +139,17 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
     from beamxp.material_inputs import MaterialInputs
     from beamxp.material_workers import MaterialBatch
     from beamxp.preview_layers import layer_plan
-    from beamxp.preview_map_specs import references
+    from beamxp.preview_map_specs import references, stages
     from beamxp.preview_plates import plate_pixels
     from beamxp.preview_vehicle_state import (
         RENDER_STATES,
         emission_scale,
         switch_target,
+    )
+    from beamxp.preview_warning_textures import (
+        MISSING_NORMAL,
+        MISSING_TEXTURE,
+        WARNING_MATERIAL,
     )
     from mesh_segmentation_transform import beamxp_transform_sym_mesh_POC as assets
 
@@ -156,8 +161,17 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
     inputs, batch = MaterialInputs(archive, cache), MaterialBatch()
     runtime_refs = {}
     dependencies = [set() for _part in parts]
+
+    def warning_material(_errors, _warnings):
+        check()
+        item = inputs.warning(WARNING_MATERIAL).metadata
+        recipe = {"material": {"diffuseMap": WARNING_MATERIAL}, "maps": {WARNING_MATERIAL: item},
+                  "materials_member": "", "material_key": "WarningMaterial", "paints": ()}
+        return {"key": item["key"], "size": item["size"], "cutoff": .001, "translucent": False,
+                "recipe": recipe, "layers": layer_plan(recipe)}
+
     for part_index, part in enumerate(parts):
-        groups = list(assets._material_alias_groups_for_part(loaded, part))
+        groups = list(assets._material_alias_groups_for_part(loaded, part, True))
         original_aliases = {normalise(alias) for aliases in groups for alias in aliases}
         for node, original, target in material_overrides:
             if node in {part.key, part.node_id, part.node_name} and normalise(original) in original_aliases:
@@ -178,8 +192,7 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
                     definition = view.get("glow_maps", {}).get(normalise(name), {})
                     for field in ("off", "on", "on_intense"):
                         candidates.extend(records_by_alias.get(normalise(str(definition.get(field, ""))), ()))
-            if not candidates:
-                continue
+
             def record_for(view, state, candidates=candidates, keys=keys, alias=alias, off=off, aliases=aliases):
                 choices = candidates
                 switch_keys = keys
@@ -198,21 +211,28 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
                     else:
                         switch_keys = {normalise(name) for name in aliases}
                     choices = [record for key in switch_keys for record in records_by_alias.get(key, ())]
-                    if not choices:
-                        raise ValueError(f"Missing material for {state}: {', '.join(switch_keys)}")
                 # 2026-10-27: setSkin(slot.name) selects the exact declared
                 # <base>.skin[_slot].<name> alias; an absent variant keeps base.
                 for suffix in view.get("skins", ()):
                     variants = [record for key in switch_keys for record in records_by_alias.get(key + suffix.lower(), ())]
                     if variants:
                         choices = variants
-                return min(choices, key=lambda record: (
+                if not choices and warnings is not None:
+                    message = f"{alias or '(unbound)'}: missing material {', '.join(sorted(switch_keys)) or '(none)'}"
+                    if message not in warnings:
+                        warnings.append(message)
+                return min(choices, default=None, key=lambda record: (
                     assets._material_alias_match_rank(record, alias) if not off else 0,
                     record.archive_index, 0 if normalise(record.map_to) == alias else 1,
                     record.materials_member.count("/"), record.materials_member.lower(), record.key.lower())), scale
 
             def prepared_view(view, side, state, record_for=record_for, part=part, alias=alias, part_index=part_index):
                 record, scale = record_for(view, state)
+                if record is None:
+                    if WARNING_MATERIAL not in prepared:
+                        prepared[WARNING_MATERIAL] = batch.add(warning_material)
+                    dependencies[part_index].add(prepared[WARNING_MATERIAL])
+                    return prepared[WARNING_MATERIAL]
                 colors = tuple(tuple(color) for color in view.get("paints", ()))
                 # 2026-11-12: Atlas-sharing parts often consume the very same
                 # corrected maps. Reuse their exact material/override recipe;
@@ -272,7 +292,6 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
                                         warnings.append(message)
                                 # 2026-11-30: An unavailable runtime colour/emissive
                                 # input needs black instead of the neutral white map.
-                                from beamxp.preview_map_specs import stages
                                 color_fields = ("baseColorMap", "diffuseMap", "colorMap", "emissiveMap")
                                 if any(stage.get(field) == reference for stage in stages(record.source_material) for field in color_fields):
                                     pixels = np.array([[[0, 0, 0, 255]]], np.uint8)
@@ -284,8 +303,12 @@ def prepare_materials(archive, loaded, parts, source, cache, check, errors=None,
                             return pixels
                         member = assets.resolve_archive_texture_member(archive, str(reference), record.materials_member)
                         if member is None:
-                            raise FileNotFoundError(str(reference))
-                        value = inputs.get(member, overrides.get(member))
+                            warnings.append(f"{alias}: missing texture {reference}")
+                            normal = any(stage.get(field) == reference for stage in stages(record.source_material)
+                                         for field in ("normalMap", "normalDetailMap", "detailNormalMap"))
+                            value = inputs.warning(MISSING_NORMAL if normal else MISSING_TEXTURE)
+                        else:
+                            value = inputs.get(member, overrides.get(member))
                         retained[str(reference)] = value
                         maps[str(reference)] = value.metadata.copy()
                         return value.read()

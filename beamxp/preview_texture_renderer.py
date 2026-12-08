@@ -11,7 +11,7 @@ import numpy as np
 
 from beamxp.core.texture_cache import decoded_texture_cache
 from beamxp.preview_display_uv import display_reflections
-from beamxp.preview_layers import bind_layers, gpu_keys
+from beamxp.preview_layers import bind_layers, gpu_keys, upgrade_sampler_plan
 from beamxp.preview_materials import enabled, normalise
 from beamxp.preview_texture_budget import (
     TextureAllocation,
@@ -70,6 +70,7 @@ class TextureRenderer:
         self._display_uv_geometry = {}
         self.pending_meshes = frozenset()
         self.pending_count = self.draw_count = 0
+        self.shadow_revision = 0
 
     def clear_scene(self):
         self.cancel_uploads()
@@ -94,6 +95,8 @@ class TextureRenderer:
         # geometry, batch indices and every resident texture untouched.
         if previous or pending:
             self.rebuild()
+        else:
+            self.shadow_revision += 1
         return True
 
     def create_scene(self, scene, converted, stock):
@@ -129,6 +132,7 @@ class TextureRenderer:
         material_index = {}
         signatures, plans = {}, {}
         for material in materials:
+            material = upgrade_sampler_plan(material)
             # 2026-11-07: Recipes drive preparation, not GPU binding. Shared
             # layer plans are fingerprinted once per update; inspect their
             # contents so even an in-place descriptor edit invalidates reuse.
@@ -297,6 +301,7 @@ class TextureRenderer:
     def rebuild(self):
         if self.scene is None or self.ibo is None:
             return
+        self.shadow_revision += 1
         scene = self.scene
         visible = np.zeros(len(scene.triangles), dtype=bool)
         names = self.visible if self.visible is not None else set(scene.groups) - set(scene.trigger_names)
@@ -361,7 +366,7 @@ class TextureRenderer:
         if data.nbytes:
             self.ibo.write(data.tobytes())
 
-    def render(self, stock, view, fbo, *, picking=False, diagnostic=False):
+    def render(self, stock, view, fbo, *, picking=False, diagnostic=False, shadow=False):
         if not self.vaos:
             return
         vao = (self.pick_vaos if picking else self.vaos)[int(stock)]
@@ -387,13 +392,23 @@ class TextureRenderer:
         program["use_texture"].value = True
         # 2026-10-26: Blend transparent material batches back to front after
         # opaque surfaces. Depth writes stay off for the transparent pass.
-        ordered = sorted(self.batches, key=lambda b: (b[2], float(view[2, :3] @ b[5][int(stock)])))
+        ordered = self.batches if shadow else sorted(self.batches, key=lambda b: (b[2], float(view[2, :3] @ b[5][int(stock)])))
         for key, cutoff, translucent, first, count, _centers, plans, plate_surfaces in ordered:
             plan = plans[int(stock)]
-            bind_layers(program, plan, self.resident)
-            if not plan:
-                self.resident[key[int(stock)]][0].use(location=0)
-            program["alpha_cutoff"].value = cutoff
+            if shadow and translucent:
+                if plan and plan["blend"] in ("AddAlpha", "Mul"):
+                    continue
+                # 2026-12-07: A window material may include an opaque seal in
+                # the same draw as the glass. Keep those texels in the caster.
+                cutoff = max(cutoff, .92)
+            sample_opacity = not shadow or (cutoff > 0 and not (plan and plan["opaque"]))
+            if shadow:
+                program["use_texture"].value = sample_opacity
+            if sample_opacity:
+                bind_layers(program, plan, self.resident)
+                if not plan:
+                    self.resident[key[int(stock)]][0].use(location=0)
+                program["alpha_cutoff"].value = cutoff
             if not picking and not diagnostic:
                 gl = self.owner._moderngl
                 blend = plan.get("blend") if plan else "LerpAlpha"

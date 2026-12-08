@@ -584,34 +584,16 @@ def rewrite_prop_meshes_with_globals(
 
         matched_old_mesh: str | None = None
         baked_mesh: str | None = None
-        for old_mesh, new_mesh in sorted(mesh_map.items(), key=lambda item: len(item[0]), reverse=True):
-            pattern = rf'(\[\s*"((?:[^"\\]|\\.)*)"\s*(?:,\s*|\s+))"{re.escape(old_mesh)}"(?=\s*(?:,|"))'
-            if re.search(pattern, content) is not None:
-                matched_old_mesh = old_mesh
-                if shared_bake is not None:
-                    # R must be the ENGINE's rest rotation: authored
-                    # baseRotationGlobal, or the analytic engine model for rows
-                    # without authored brg.
-                    rest_rotation, _source = prop_rest_rotation_override(content, node_positions)
-                    placement_matrix = prop_row_source_matrix(
-                        content, node_positions, inherited_options, rest_rotation
-                    )
-                    if placement_matrix is not None:
-                        baked_mesh = add_baked_shared_mesh(
-                            shared_bake,
-                            old_mesh,
-                            placement_matrix,
-                            False,
-                            is_prop=True,
-                        )
-                replacement_mesh = baked_mesh or new_mesh
-                content = re.sub(
-                    pattern,
-                    rf'\1"{replacement_mesh}"',
-                    content,
-                    count=1,
-                )
-                break
+        match = transform_helpers.PROP_FUNC_MESH_RE.match(content)
+        mesh = match.group(3) if match else None
+        if mesh in mesh_map and mesh not in transform_helpers.LIGHT_PROP_TYPES:
+            matched_old_mesh = mesh
+            if shared_bake is not None:
+                rest_rotation, _source = prop_rest_rotation_override(content, node_positions)
+                placement_matrix = prop_row_source_matrix(content, node_positions, inherited_options, rest_rotation)
+                if placement_matrix is not None:
+                    baked_mesh = add_baked_shared_mesh(shared_bake, mesh, placement_matrix, False, is_prop=True)
+            content = content[:match.start(3)] + (baked_mesh or mesh_map[mesh]) + content[match.end(3):]
 
         row_position = None
         if matched_old_mesh in prop_row_transforms:
@@ -4064,12 +4046,31 @@ def clone_part_for_target(
     trigger_variables: dict[str, object] | None = None,
     h_pattern_axes: dict[str, str] | None = None,
     flexbody_options: str | None = None,
+    lamp_selection: dict[str, object] | None = None,
+    dipped_beam_aim: dict | None = None,
 ) -> str:
     new_part_id = new_part_id or generated_part_name(source_part_id, target_hand)
     out = transform_helpers.replace_first(part_body, f'"{source_part_id}"', f'"{new_part_id}"')
     edits = []
-    for section in ("flexbodies", "props"):
-        edits.append((section, lambda text: rewrite_random_mesh_expressions(text, mesh_map)))
+    if shared_bake and flexbody_row_transforms and any(kind in part_body for kind in transform_helpers.LIGHT_PROP_TYPES):
+        from beamxp import hand_drive_core as core
+        from beamxp.lamp_placement import follow_lamp_meshes
+
+        edits.append(("props", lambda text: follow_lamp_meshes(
+            core, text, part_body, flexbody_row_transforms, shared_bake, node_positions, inherited_options,
+            (*inherited_options, flexbody_options) if flexbody_options else inherited_options, lamp_selection,
+        )))
+    if dipped_beam_aim:
+        from beamxp import hand_drive_core as core
+        from beamxp.dipped_beams import apply_dipped_beam_aim
+
+        edits.append(("props", lambda text: apply_dipped_beam_aim(
+            core, text, dipped_beam_aim, node_positions, inherited_options)))
+    prop_mesh_map = mesh_map
+    if not transform_helpers.LIGHT_PROP_TYPES.isdisjoint(mesh_map):
+        prop_mesh_map = {mesh: name for mesh, name in mesh_map.items() if mesh not in transform_helpers.LIGHT_PROP_TYPES}
+    edits.append(("flexbodies", lambda text: rewrite_random_mesh_expressions(text, mesh_map)))
+    edits.append(("props", lambda text: rewrite_random_mesh_expressions(text, prop_mesh_map)))
     baked_before = len(shared_bake.baked_specs) if shared_bake is not None else 0
     edits.append((
         "flexbodies",
@@ -4086,7 +4087,7 @@ def clone_part_for_target(
         "props",
         lambda text: rewrite_prop_meshes_with_globals(
             text,
-            mesh_map,
+            prop_mesh_map,
             prop_global_positions,
             prop_row_transforms,
             node_positions,

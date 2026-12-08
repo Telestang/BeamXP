@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from beamxp.instance_transforms import row_settings, transform_key
+
 from .config_persistence import configuration_locked
 from .managed_occupants import CHARACTER_MESHES
-from beamxp.instance_transforms import transform_key, row_settings
-
 from .shared import *
+from .workflow_tasks import track_cache_task
 
 
 class PartsWorkflowMixin:
@@ -771,6 +772,7 @@ class PartsWorkflowMixin:
             inactive_preview_selected(self),
             publish=publish,
         )
+        track_cache_task(self, future)
         future.add_done_callback(
             lambda completed, current_seq=seq, current_context=context, current_key=key: self.worker_queue.put(
                 ("part_table_success", (current_seq, current_context, current_key, completed))
@@ -1102,6 +1104,7 @@ class PartsWorkflowMixin:
         self.status_var.set(f"Resolving used parts for {len(selected)} trim(s)...")
         self.part_refresh_running = True
         future = self.part_resolver.submit(self._resolve_part_ids_worker, context, selected)
+        track_cache_task(self, future)
         future.add_done_callback(
             lambda completed, current_seq=seq, current_context=context, should_reset=reset_view, current_selected=selected: self.worker_queue.put(
                 ("parts_success", (current_seq, current_context, should_reset, current_selected, completed))

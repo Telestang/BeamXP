@@ -20,7 +20,7 @@ from beamxp.prepared_build import identity, revision_key
 # 2026-11-17: Republish reports with final visual-support evidence.
 # 2026-11-18: Persist Follow attachments for final mesh corrections.
 # 2026-11-28: Resolve absent saved trigger hosts against the fitted trim.
-VERSION = 29  # 2026-12-02: Rebuild fitted screen overlays at their panel-relative positions.
+VERSION = 31  # 2026-12-08: Rebuild directly aimed dipped beams for the opposite hand.
 _CONFIG_MAPS = {"variant_targets", "generated_variant_targets", "slot_pair_plans"}
 
 

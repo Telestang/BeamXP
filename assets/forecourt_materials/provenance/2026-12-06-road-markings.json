@@ -1,0 +1,26 @@
+{
+  "checked_on": "2026-12-06",
+  "scope": "White paint on the crowned road centre line and car park bay dividers in the dealership preview",
+  "creator": "BeamXP project",
+  "source_files": [
+    "scripts/prepare_dealership_scene.py",
+    "beamxp/preview_dealership.py"
+  ],
+  "paint_image_inputs": [],
+  "layout": "The street alignment and parking row placement come from Xertyk's Perryngton map. The preview permission is recorded in 2026-12-06-perryngton-permission.json.",
+  "preparation": {
+    "centre_line": "Generate a separate 100 mm wide, 4 m long stroke every 6 m along the crowned road. Composite into the full-length asphalt image.",
+    "bay_dividers": "Generate a separate 150 mm wide stroke across the parking row at each division. Bake the coverage into the green channel of the courtyard mask.",
+    "wear": "Each stroke has a stable seed for pigment variation, local scuffs and small chips concentrated near the edges. The preview shows the underlying asphalt aggregate through worn paint."
+  },
+  "asphalt_sources": [
+    "2026-12-06-crowned-road.json",
+    "2026-12-06.json"
+  ],
+  "replaced_image_inputs": [
+    "map:levels/perryngton/art/line_white_uk/line_white_uk.png",
+    "map:levels/perryngton/art/road/MT_west_coast_usa/t_line_parking_01_o.data.dds"
+  ],
+  "bundle_sha256": "4a37b081ef1a3a3cf6e81f37bd93a22e1b5dc1544be20fac34a4e02d8bbdd2d9",
+  "texture_inventory_sha256_lf": "312df41fcfe76bf0ee768ae6834472c10ec9606aff8013789c599bbcd3649953"
+}

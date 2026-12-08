@@ -36,8 +36,6 @@ handedness_conversion_projects/
 build/
 dist/
 release/*
-!release/*.zip
-/release/beamxp_automotive_perryngton.zip
 *.spec.bak
 # 2026-11-25: The local app asset in beamxp/plates/fonts ships in binary distributions only.
 UKNumberPlate.ttf
@@ -93,3 +91,6 @@ reveal_gif_work/
 # build_windows.ps1 no-ops the MSIX step when they are absent.
 packaging/msix/AppxManifest.xml
 packaging/msix/Assets/
+
+/.claude/settings.local.json
+/guide/guide-revision.zip

@@ -1231,6 +1231,7 @@ def _preview_layer_signature(
 def _material_alias_groups_for_part(
     loaded: LoadedDae,
     part: DaePart,
+    include_unbound: bool = False,
 ) -> tuple[tuple[str, ...], ...]:
     """2026-11-01: Return aliases for bindings used by this instance's surfaces."""
     root = loaded.tree.getroot()
@@ -1261,6 +1262,7 @@ def _material_alias_groups_for_part(
             if local_name(primitive.tag) in PRIMITIVE_TAGS
             and primitive.get("count") != "0"
         }
+        unbound = used_symbols.copy() if include_unbound else set()
         for instance_material in instance_geometry.iter(qname(namespace, "instance_material")):
             symbol = (instance_material.get("symbol") or "").strip()
             if not symbol or symbol not in used_symbols:
@@ -1273,6 +1275,8 @@ def _material_alias_groups_for_part(
                     aliases.append(value)
             if aliases:
                 groups.append(tuple(aliases))
+            unbound.discard(symbol)
+        groups.extend((symbol,) for symbol in sorted(unbound))
     return tuple(groups)
 
 
@@ -1295,10 +1299,31 @@ def _index_material_aliases(records):
     return index
 
 
+def _index_surface_aliases(records):
+    # 2026-12-08: core/vehicle/manager.lua::loadVehicleMaterialsDirectory loads
+    # every file into the material registry. On the Golf the glass object still
+    # reports its empty declaration's filename, but contains the other file's
+    # opacity map and blend settings. A bare declaration supplies no shading.
+    defined = set()
+    declarations = {}
+    for record in records:
+        path = record.materials_member.lower().split("/")
+        scope = tuple(path[:2]) if path[0] == "vehicles" else ()
+        identity = (record.archive_index, scope, record.key, record.name or record.key, record.map_to)
+        material = record.source_material
+        if (material.keys() <= {"class", "name", "mapTo", "Stages"}
+                and not any(material.get("Stages") or ()) and not record.base_colour_reference):
+            declarations[id(record)] = identity
+        else:
+            defined.add(identity)
+    return _index_material_aliases(record for record in records if declarations.get(id(record)) not in defined)
+
+
 def archive_materials_by_alias(archive, *, include_surfaces=False):
     surfaces = getattr(archive, "surface_materials", ()) if include_surfaces else ()
-    return _archive_index(archive, 'surface_aliases' if surfaces else 'material_aliases',
-                          surfaces or archive.materials, _index_material_aliases)
+    if surfaces:
+        return _archive_index(archive, 'surface_aliases', surfaces, _index_surface_aliases)
+    return _archive_index(archive, 'material_aliases', archive.materials, _index_material_aliases)
 
 
 def _index_material_keys(records):

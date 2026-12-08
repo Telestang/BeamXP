@@ -12,6 +12,10 @@ from beamxp.core import sjson
 
 NS = {"c": "http://www.collada.org/2005/11/COLLADASchema"}
 
+# 2026-12-07: common/jbeam/sections/meshs.lua processProps creates a light
+# on each of these prop instances. The shared type names identify no lamp mesh.
+LIGHT_PROP_TYPES = frozenset({"SPOTLIGHT", "POINTLIGHT"})
+
 PROP_FUNC_MESH_RE = re.compile(
     r'(\[\s*"((?:[^"\\]|\\.)*)"\s*(?:,\s*|\s+))"((?:[^"\\]|\\.)*)"(?=\s*(?:,|"))'
 )
@@ -1010,6 +1014,8 @@ def _cached_part_mesh_names(part_body: str) -> frozenset[str]:
                 continue
             mesh = row[mesh_column]
             if isinstance(mesh, str) and mesh and mesh != "mesh":
+                if section == "props" and mesh in LIGHT_PROP_TYPES:
+                    continue
                 meshes.add(mesh)
     return frozenset(meshes)
 

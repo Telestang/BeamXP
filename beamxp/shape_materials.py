@@ -27,6 +27,8 @@ _ATTRIBUTES = {
 
 
 def _project(tree, check):
+    from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import PRIMITIVE_TAGS
+
     count = 0
 
     def visit(node):
@@ -36,8 +38,9 @@ def _project(tree, check):
             check()
         # 2026-12-01: The normal resolver decides which primitives use a
         # material slot; preserve its symbol and face count on any such tag.
-        fields = _ATTRIBUTES.get(node.tag.rsplit("}", 1)[-1])
-        if fields is None and "material" in node.attrib:
+        tag = node.tag.rsplit("}", 1)[-1]
+        fields = _ATTRIBUTES.get(tag)
+        if fields is None and ("material" in node.attrib or tag in PRIMITIVE_TAGS):
             fields = ("material", "count")
         result = None
         if fields is not None:
@@ -57,7 +60,7 @@ def _project(tree, check):
 
 
 def _location(identity):
-    key = hashlib.sha256(("material-xml-v1:" + identity).encode()).hexdigest()
+    key = hashlib.sha256(("material-xml-v2:" + identity).encode()).hexdigest()
     # 2026-12-01: A many-shape archive should not rescan every persisted index
     # to enforce the disk budget on each write. Sixteen shards share 256 MiB.
     directory = USER_DATA_DIR / "cache" / "shape_materials" / key[0]

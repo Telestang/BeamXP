@@ -8,11 +8,19 @@ from pathlib import Path
 
 
 @contextmanager
-def preparation_lock(directory, key, check=lambda: None, *, blocking=True):
+def preparation_lock(directory, key, check=lambda: None, *, blocking=True, existing_only=False):
     """2026-11-07: Process death releases the lock; incomplete work is never adopted."""
     directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    with (directory / f"{key}.lock").open("a+b") as stream:
+    if not existing_only:
+        directory.mkdir(parents=True, exist_ok=True)
+    try:
+        opened = (directory / f"{key}.lock").open("r+b" if existing_only else "a+b")
+    except FileNotFoundError:
+        if not existing_only:
+            raise
+        yield False
+        return
+    with opened as stream:
         acquired = False
         try:
             while not acquired:
@@ -38,7 +46,7 @@ def preparation_lock(directory, key, check=lambda: None, *, blocking=True):
             # 2026-11-24: Windows can lock a byte beyond EOF. Initialise it
             # under that lock so simultaneous first-time extractors cannot
             # flush an empty file's first byte while another process owns it.
-            if stream.seek(0, os.SEEK_END) == 0:
+            if not existing_only and stream.seek(0, os.SEEK_END) == 0:
                 stream.write(b"0")
                 stream.flush()
             yield True

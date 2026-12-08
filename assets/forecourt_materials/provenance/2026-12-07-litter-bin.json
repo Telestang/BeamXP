@@ -1,0 +1,36 @@
+{
+  "checked_on": "2026-12-07",
+  "downloaded_assets": {
+    "litter_bin": {
+      "title": "Litter (trash) bin",
+      "creator": "Ikarus",
+      "credit_url": "https://skfb.ly/prSKO",
+      "licence": "https://creativecommons.org/licenses/by/4.0/",
+      "glb_metadata": {
+        "author": "Ikarus (https://sketchfab.com/ikarpunin)",
+        "license": "CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)",
+        "source": "https://sketchfab.com/3d-models/litter-trash-bin-d4530f7186c4472eb69e166cfa5b4ee3",
+        "title": "Litter (trash) bin"
+      },
+      "files": [
+        {
+          "downloaded_filename": "litter_trash_bin.glb",
+          "bytes": 12264488,
+          "sha256": "4d37e3dc887a90dbee990a0fc20f6b683d8df00487b42c278ef53792260ccaac"
+        }
+      ]
+    }
+  },
+  "preparation_script": "scripts/prepare_dealership_bin.py",
+  "composites": {
+    "assets/forecourt_materials/litter_bin.npz": {
+      "source": "Applied node transforms, rooted at the base and indexed the original triangles and UVs.",
+      "sha256": "1a585113eeb268075c2f8078d80bff79b065ccefa6b665310e573bc429912aa7"
+    },
+    "assets/forecourt_materials/litter_bin.jpg": {
+      "source": "Resampled the embedded base colour to 1024 px and lifted midtones for the daylight preview.",
+      "embedded_sha256": "74e8323cdea117d9e0089785e0370771363195496238e283267073675b54057b",
+      "sha256": "673d73a9fc440bce35bf153b2e7d7985fbf75d1086783b8e3c394a951e7e7302"
+    }
+  }
+}

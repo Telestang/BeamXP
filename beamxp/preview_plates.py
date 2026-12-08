@@ -78,13 +78,24 @@ def plate_pixels(reference, side, definition, archive, cache, check):
     """2026-10-28: Cache rendered pixels by design, text, side and asset content."""
     if not str(reference).startswith("@licenseplate-"):
         return None
-    from beamxp.native_plate_preview import native_plate_image
+    from beamxp.native_plate_preview import (
+        MissingPlateFormat,
+        UnsupportedPlateLogic,
+        native_plate_image,
+    )
+    from beamxp.preview_warning_textures import warning_pixels
 
     fmt = str(reference).removeprefix("@licenseplate-")
     if fmt.endswith(("-normal", "-specular", "-metallic")):
         return None
     fmt = "30-15" if fmt == "default" else fmt
     cfg = definition.get("config")
+    # 2026-12-05: vehicles.lua setPlateText tries the stock template if the
+    # chosen design lacks the requested format. The editor's sample renderer
+    # otherwise paints the selected plate size onto arbitrary mod formats.
+    if cfg is not None and fmt not in generator._CANVAS:
+        cfg = None
+        definition = {**definition, "design": "", "config": None}
     # 2026-10-28: Native assets use the archive's content identities; library
     # designs include the font/artwork fingerprints in the appearance recipe.
     if cfg is None:
@@ -98,9 +109,14 @@ def plate_pixels(reference, side, definition, archive, cache, check):
         check()
         if cfg is not None:
             image = generator.render_plate_preview(cfg, definition["registration"], fmt=fmt, rear=side == "rear")
+            pixels = np.asarray(image.convert("RGBA"))
         else:
-            image, _identity = native_plate_image(definition, fmt, archive, check)
-        pixels = np.asarray(image.convert("RGBA"))
+            try:
+                image, _identity = native_plate_image(definition, fmt, archive, check)
+            except (MissingPlateFormat, UnsupportedPlateLogic, FileNotFoundError):
+                pixels = warning_pixels(archive.archive_paths)
+            else:
+                pixels = np.asarray(image.convert("RGBA"))
         _IMAGES[key] = cache.store_pixels(pixels)
     _IMAGES.move_to_end(key)
     while len(_IMAGES) > 128:

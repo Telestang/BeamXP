@@ -1,0 +1,579 @@
+{
+  "archives": {
+    "map": "Perryngton.zip",
+    "add-on": "beamxp_automotive_perryngton.zip"
+  },
+  "image_input_sha256": {
+    "add-on:art/shapes/beamxp_automotive/fascia.color.dds": "327f1e05e19406f23f07258b9811d28ed02b1dff26e79b9e41317fafd7194738",
+    "add-on:art/shapes/beamxp_automotive/reception.color.dds": "abc5c79941df3faacf18ed27d21f96b6bb391bb8dfc86d12489a4b101e4c7755",
+    "assets/forecourt_materials/Grass004_2K-JPG_AmbientOcclusion.jpg": "0f9180993db4c7b9479ad2a4b65763d90e8668fb7e800baff68cac1883a9dff5",
+    "assets/forecourt_materials/Grass004_2K-JPG_Color.jpg": "735b141c8f1972e70a45879424f1238fea9f887324173097785f4ac36e67e9a3",
+    "assets/forecourt_materials/Grass004_2K-JPG_NormalGL.jpg": "15ccad231764049d6581a52076d02bb6b627df77895cb0508e4017d8a4877fef",
+    "assets/forecourt_materials/aerial_asphalt_01_diff_1k.jpg": "28bfd71288b364f825e0feb750e487410422d80bf3c31d32da01cae3bf085b58",
+    "assets/forecourt_materials/aerial_asphalt_01_diff_2k.jpg": "a85ce28b8e6ed90acb0234832969b27f5b73fe055a0d5b94f34fc2943d319fb5",
+    "assets/forecourt_materials/asphalt_track_diff_1k.jpg": "05c4e79cd99160075969d37bfc6ef72be262153a410bb45510b2c23f7303894c",
+    "assets/forecourt_materials/asphalt_track_nor_gl_1k.jpg": "18caf02427a7cd9cd577ceae5aa9daa7bb3ffba60598e2df8aaf75d1925a8a94",
+    "assets/forecourt_materials/bitumen_diff_1k.jpg": "fa09ed33d59c3bb90ef70d36352207e2e1ca5564cfc61295c0124d1a7d785808",
+    "assets/forecourt_materials/box_profile_metal_sheet_diff_1k.jpg": "c2c3643bb2e07554f805f56525ec2ffbc23117be95e324af46ac98f56fa7961f",
+    "assets/forecourt_materials/box_profile_metal_sheet_nor_gl_1k.jpg": "9cc5ca3135164dbc4eef21cf12ea488b02ce7ec252dc2b803be14eb7c3719fcb",
+    "assets/forecourt_materials/brick_wall_11_diff_1k.jpg": "af3b21728bc0ab2ad2e5166e22ca8ece9b1caed3d5bec883f936ad7ea482992c",
+    "assets/forecourt_materials/brick_wall_11_nor_gl_1k.jpg": "e095dd2cf9069e1e01c8a1cf24fc9a7e5da4abbd93e9df8fd6292ab096d70047",
+    "assets/forecourt_materials/concrete_floor_01_diff_1k.jpg": "db7c800f1464359b5f359fc743e82ac51b34e014fdfd53844f4af34bb1949229",
+    "assets/forecourt_materials/concrete_pavement_diff_2k.jpg": "e5a1cecfe7765cc0b24a6ab0abf492bd21c9e7af64e97fc46ef6021d0645fbd3",
+    "assets/forecourt_materials/concrete_pavement_nor_gl_2k.jpg": "72def937e418ccc9d7736c9b1f51ae22a127fa2a53a54f4d1fe4d3cf828b781c",
+    "assets/forecourt_materials/corrugated_iron_diff_1k.jpg": "7f3649dd0d056a55a910146f09b1d5298370696a90f511a255fb4c5715bb4b58",
+    "assets/forecourt_materials/corrugated_iron_nor_gl_1k.jpg": "e98b839ae681ba929eb80f07348c70d0731b48239abe69268effab18420cd271",
+    "assets/forecourt_materials/dark_brick_wall_diff_1k.jpg": "5ec2718d497fadae9492d0b6977a1de3f0867c9ccbf65a835f9bbe48d632a228",
+    "assets/forecourt_materials/dark_brick_wall_nor_gl_1k.jpg": "89b4b43655f87ca41734021986ff6261b41e624108eeb17ac24ea67593cb5858",
+    "assets/forecourt_materials/factory_brick_diff_1k.jpg": "3de1dbf92a786ce7785bac87447961f496404cb4f76dc80510f6e967e6577e6a",
+    "assets/forecourt_materials/factory_brick_nor_gl_1k.jpg": "7bb81d1b359f260094faa6afc31454602a912b3aa7d8c08842680459ed3029fc",
+    "assets/forecourt_materials/granular_concrete_diff_2k.jpg": "37b70522207aff7a3ca7c70118b80ecc2d07a9fee983c2d544c5838e5fe8c8f5",
+    "assets/forecourt_materials/granular_concrete_nor_gl_2k.jpg": "56308c513a2aaebf532a01afcc7e9c0a5a0760b76a45ca2b6706215616a1ebd4",
+    "assets/forecourt_materials/litter_bin.jpg": "673d73a9fc440bce35bf153b2e7d7985fbf75d1086783b8e3c394a951e7e7302",
+    "assets/forecourt_materials/painted_metal_shutter_diff_1k.jpg": "278394aabcb5a5bd560d9904358682acc5af23666b22bd1f12558789da4aa4d2",
+    "assets/forecourt_materials/painted_metal_shutter_nor_gl_1k.jpg": "7545d778669c55e3e9bdc89355ce7190077c3ffdfb324e988ff9803a5bae5a46",
+    "assets/forecourt_materials/plastered_wall_02_diff_1k.jpg": "0a316ffd3f953a902325c06afb5a5863bbf71d13a353f9d85378562adca79603",
+    "assets/forecourt_materials/plastered_wall_02_nor_gl_1k.jpg": "0f1b4ea0c4707ea133f133c020923bddd8610a43a153281dad15d49f39ad9624",
+    "assets/forecourt_materials/reception_joinery.jpg": "4d7459f0e56af949e4d677e896462311920c1b31060acf2f9088af976ce6d06a",
+    "assets/forecourt_materials/red_brick_diff_1k.jpg": "db1d22e57c8ad9745b0fa8a20abd6d3f4007ae92faf8d384bfa91a053a60232d",
+    "assets/forecourt_materials/red_brick_nor_gl_1k.jpg": "c148b067671940f68a0a856e1c80c2ca51e5bcde483ef76c48bc792aa31c3f88",
+    "assets/forecourt_materials/sketchfab_trees/aliso_bark.jpg": "5473c4e07e751c83c553ad7b2fcdbd764f2b231b3d8db9e43e681698bc5e1a9f",
+    "assets/forecourt_materials/sketchfab_trees/aliso_leaves.png": "817bb0ae8a8ccd8c4f6ba88f2df47b33dc6c213144189861b4ea089af19c5396",
+    "assets/forecourt_materials/sketchfab_trees/hill_bark.jpg": "9a910cea0d052245c3d465bd85847a7fd79fa94de62a7697c32651ceca718ef2",
+    "assets/forecourt_materials/sketchfab_trees/hill_leaves.png": "4abbb5ae91a982fd7415d53336a98d6739f145141d33aa6270af361e668ea5f6",
+    "assets/forecourt_materials/sketchfab_trees/oak_bark.jpg": "32b9816fb88e2203a82ac91b74825b510008609c777d14d2d1476207a884dcfc",
+    "assets/forecourt_materials/sketchfab_trees/oak_leaves.png": "f467c243a3c98bb3068517dbfd0ca02a96ac5c30b168a04f5fc5e70212716cc8",
+    "assets/forecourt_materials/sketchfab_trees/pine_dense_bark.jpg": "734055987be840927881b41958e49aa33b7e61f829bfbc7777ab8940b2b330cc",
+    "assets/forecourt_materials/sketchfab_trees/pine_dense_leaves.png": "b37922b5cc8e983487425285f1c13dc4997eb9d06d4d4b1d84fa5d395afefb56",
+    "assets/forecourt_materials/sketchfab_trees/pine_tall_bark.jpg": "bf828ea99e0ba84be8bd36882a269596009b65ee5d0504bff40174a97b973d8f",
+    "assets/forecourt_materials/sketchfab_trees/pine_tall_leaves.png": "50b109b0d0ff8984683b23c77ba693b5a3dc6f5cb22f9ccebbd8082e0cb8785a",
+    "assets/forecourt_materials/streetlight.png": "5f66c3adab98f19b389b409bdc83aa4db84ce07de3d72aa5c61cd8e1feb23765",
+    "assets/forecourt_materials/worn_shutter_diff_1k.jpg": "1e1a84c4f2ce5d005c9c3e8860d23370e2ad6dcc4040cd972803ad700e516a08",
+    "assets/forecourt_materials/worn_shutter_nor_gl_1k.jpg": "924e3948a4f654322ddb595b9abca4b0b491d70fd69453f479c108d5ac815c93",
+    "assets/forecourt_materials/yellow_brick_diff_1k.jpg": "babf44008391330321730aed4334d4d9c9de35af6b2e50c4bac0ffaf384a36df",
+    "assets/forecourt_materials/yellow_brick_nor_gl_1k.jpg": "f0b1ed10580c98b5bd84f87864732a91a61e66b1e9c60241831e361c0a5a21cb",
+    "assets/forecourt_materials/yughues_hedge/diffuse.tga": "3b156e2329b85ab6ba44fc5ad9f6f73902a1f53f927a7d4e99033d628ff93d06",
+    "assets/unit_404_cladding.jpg": "3232d15b2050ee2d584d6b88bc5cc0a4e345b16f665b376fc382b1a15d091f2b",
+    "assets/unit_404_front.webp": "ac7e97c3c0c9c7a2b376843491b0c319aff8baabbbc5bbb33eb3d8ddbcc70ef3",
+    "map:levels/perryngton/art/shapes/customobjects/js_auto_repairs/material_5.jpg": "a5397f7a5ac1168ce44d022ffd03e62deff469ce9ad5ed0808c789674d815264"
+  },
+  "textures": {
+    "image_0": {
+      "material": "forecourt",
+      "sha256": "d3c21ac76f807ae3eef1ff7a662155c3ad0f5dbff991056fcdc37d70f2bbc774",
+      "image_inputs": [
+        "assets/forecourt_materials/asphalt_track_diff_1k.jpg",
+        "assets/forecourt_materials/asphalt_track_nor_gl_1k.jpg"
+      ],
+      "used_on": [
+        "forecourt",
+        "road (fine asphalt aggregate)",
+        "verge"
+      ]
+    },
+    "image_1": {
+      "material": "road",
+      "sha256": "cadb54b7e0131e35999efe15b2bd78e7dbff2af8e0c2b71ecccbe3d579845110",
+      "image_inputs": [
+        "assets/forecourt_materials/aerial_asphalt_01_diff_2k.jpg"
+      ],
+      "used_on": [
+        "road"
+      ]
+    },
+    "image_2": {
+      "material": "footway",
+      "sha256": "6c979652008c5a8d0dac6b70c3a32a0401ba95715d4ab95af965f542b0a08f96",
+      "image_inputs": [
+        "assets/forecourt_materials/concrete_pavement_diff_2k.jpg",
+        "assets/forecourt_materials/concrete_pavement_nor_gl_2k.jpg"
+      ],
+      "used_on": [
+        "footway"
+      ]
+    },
+    "image_3": {
+      "material": "kerb",
+      "sha256": "48749d36ac40ab46118f0d5ee8084f3afd7fb23e9af62545b2309bf1297a9605",
+      "image_inputs": [
+        "assets/forecourt_materials/granular_concrete_diff_2k.jpg",
+        "assets/forecourt_materials/granular_concrete_nor_gl_2k.jpg"
+      ],
+      "used_on": [
+        "kerb"
+      ]
+    },
+    "image_4": {
+      "material": "factory_brick",
+      "sha256": "989fc9def40bf774c7621f9ee2b76816f80ff32acbcd0acc88966eaed8240a4f",
+      "image_inputs": [
+        "assets/forecourt_materials/factory_brick_diff_1k.jpg",
+        "assets/forecourt_materials/factory_brick_nor_gl_1k.jpg"
+      ],
+      "used_on": [
+        "levels/perryngton/art/shapes/customobjects/factory6/factory6.dae"
+      ]
+    },
+    "image_5": {
+      "material": "flashing",
+      "sha256": "020c82b22fac4dc20a221df05a2432d4f6e1d283e8511b01a140f5248778e782",
+      "image_inputs": [
+        "assets/forecourt_materials/box_profile_metal_sheet_diff_1k.jpg",
+        "assets/forecourt_materials/box_profile_metal_sheet_nor_gl_1k.jpg"
+      ],
+      "used_on": [
+        "levels/perryngton/art/shapes/customobjects/factory2/factory2.dae",
+        "levels/perryngton/art/shapes/customobjects/factory6/factory6.dae",
+        "levels/perryngton/art/shapes/customobjects/factory7/factory7.dae",
+        "levels/perryngton/art/shapes/customobjects/js_auto_repairs/js_auto_repairs.dae"
+      ]
+    },
+    "image_6": {
+      "material": "warehouse_roof",
+      "sha256": "abe3c24e7e62a521a2867354eb8e0050523a7ee6ccb3bee138561dcc4e0ca6c0",
+      "image_inputs": [
+        "assets/forecourt_materials/corrugated_iron_diff_1k.jpg",
+        "assets/forecourt_materials/corrugated_iron_nor_gl_1k.jpg"
+      ],
+      "used_on": [
+        "levels/perryngton/art/shapes/customobjects/factory6/factory6.dae"
+      ]
+    },
+    "image_7": {
+      "material": "steel_door",
+      "sha256": "b3ccbafbdee5746e11a06e7f465a9674662156069c2afdfa60ed01eaa2b47d93",
+      "image_inputs": [
+        "assets/forecourt_materials/box_profile_metal_sheet_diff_1k.jpg",
+        "assets/forecourt_materials/box_profile_metal_sheet_nor_gl_1k.jpg"
+      ],
+      "used_on": [
+        "levels/perryngton/art/shapes/customobjects/factory6/factory6.dae"
+      ]
+    },
+    "image_8": {
+      "material": "yellow_brick",
+      "sha256": "10eef8262111885c11b05899ec296ace1e0061fb93b909b3f7de10814f05b8c9",
+      "image_inputs": [
+        "assets/forecourt_materials/yellow_brick_diff_1k.jpg",
+        "assets/forecourt_materials/yellow_brick_nor_gl_1k.jpg"
+      ],
+      "used_on": [
+        "levels/perryngton/art/shapes/customobjects/factory7/factory7.dae"
+      ]
+    },
+    "image_9": {
+      "material": "rooflight",
+      "sha256": "a4d62d0560ca1cccd41ccbdf14e2f402ff06789e039a9e5a2d5dd3cc776deb2d",
+      "image_inputs": [
+        "assets/forecourt_materials/box_profile_metal_sheet_diff_1k.jpg",
+        "assets/forecourt_materials/box_profile_metal_sheet_nor_gl_1k.jpg"
+      ],
+      "used_on": [
+        "levels/perryngton/art/shapes/customobjects/factory2/factory2.dae",
+        "levels/perryngton/art/shapes/customobjects/factory7/factory7.dae"
+      ]
+    },
+    "image_10": {
+      "material": "unit_roof",
+      "sha256": "40a83ef94a13e608dda41de7755b3f41a55c4f84f9dd927f30e108ee7840cc3e",
+      "image_inputs": [
+        "assets/forecourt_materials/box_profile_metal_sheet_diff_1k.jpg",
+        "assets/forecourt_materials/box_profile_metal_sheet_nor_gl_1k.jpg"
+      ],
+      "used_on": [
+        "levels/perryngton/art/shapes/customobjects/factory2/factory2.dae",
+        "levels/perryngton/art/shapes/customobjects/factory7/factory7.dae"
+      ]
+    },
+    "image_11": {
+      "material": "warehouse_shutter",
+      "sha256": "42a39d30e66b9124d10bdca33ee155befe893130b51a79be30a016abaaf5ef96",
+      "image_inputs": [
+        "assets/forecourt_materials/worn_shutter_diff_1k.jpg",
+        "assets/forecourt_materials/worn_shutter_nor_gl_1k.jpg"
+      ],
+      "used_on": [
+        "levels/perryngton/art/shapes/customobjects/factory2/factory2.dae",
+        "levels/perryngton/art/shapes/customobjects/factory7/factory7.dae"
+      ]
+    },
+    "image_12": {
+      "material": "roof_felt",
+      "sha256": "54728f745d2ac007db83b04b2bdb3aa634435d3d964f274428d9d1f08c4cb199",
+      "image_inputs": [
+        "assets/forecourt_materials/bitumen_diff_1k.jpg"
+      ],
+      "used_on": [
+        "levels/perryngton/art/shapes/customobjects/factory2/factory2.dae",
+        "levels/perryngton/art/shapes/customobjects/factory7/factory7.dae",
+        "levels/perryngton/art/shapes/customobjects/js_auto_repairs/js_auto_repairs.dae"
+      ]
+    },
+    "image_13": {
+      "material": "unit_render",
+      "sha256": "da002027ec98d9f456fd4eec0b101c51cee140b97df0e554d5635e9944787c06",
+      "image_inputs": [
+        "assets/forecourt_materials/plastered_wall_02_diff_1k.jpg",
+        "assets/forecourt_materials/plastered_wall_02_nor_gl_1k.jpg"
+      ],
+      "used_on": [
+        "levels/perryngton/art/shapes/customobjects/factory2/factory2.dae"
+      ]
+    },
+    "image_14": {
+      "material": "unit_404_details",
+      "sha256": "631779a39a4eb365cb2e806fce73159e2ae82ec7e6a3882ae1a2a72cd2cef84c",
+      "image_inputs": [
+        "assets/unit_404_front.webp",
+        "assets/unit_404_cladding.jpg",
+        "assets/forecourt_materials/plastered_wall_02_diff_1k.jpg",
+        "assets/forecourt_materials/plastered_wall_02_nor_gl_1k.jpg"
+      ],
+      "used_on": [
+        "levels/perryngton/art/shapes/customobjects/factory2/factory2.dae"
+      ]
+    },
+    "image_15": {
+      "material": "brick_wall_11",
+      "sha256": "13940f57621e0a7a6a47cdcebca643960dfc7f4359466e921ff23c657f1102eb",
+      "image_inputs": [
+        "assets/forecourt_materials/brick_wall_11_diff_1k.jpg",
+        "assets/forecourt_materials/brick_wall_11_nor_gl_1k.jpg"
+      ],
+      "used_on": [
+        "levels/perryngton/art/shapes/customobjects/factory2/factory2.dae"
+      ]
+    },
+    "image_16": {
+      "material": "red_brick",
+      "sha256": "3234a28c3198e1a697c45f857fb1334463f51a0599d7ac884e812f8df50c251e",
+      "image_inputs": [
+        "assets/forecourt_materials/red_brick_diff_1k.jpg",
+        "assets/forecourt_materials/red_brick_nor_gl_1k.jpg"
+      ],
+      "used_on": [
+        "levels/perryngton/art/shapes/customobjects/js_auto_repairs/js_auto_repairs.dae"
+      ]
+    },
+    "image_17": {
+      "material": "workshop_siding",
+      "sha256": "05d4802fe4fa637f73386334085c4b5a7cf53f54eb8fdbf8cc327928adb3b6e6",
+      "image_inputs": [
+        "assets/forecourt_materials/box_profile_metal_sheet_diff_1k.jpg",
+        "assets/forecourt_materials/box_profile_metal_sheet_nor_gl_1k.jpg"
+      ],
+      "used_on": [
+        "levels/perryngton/art/shapes/customobjects/js_auto_repairs/js_auto_repairs.dae"
+      ]
+    },
+    "image_18": {
+      "material": "workshop_shutter",
+      "sha256": "a83b4c303f96b6934728914578b8779f659857d0922787fa3b7a0ece3f416625",
+      "image_inputs": [
+        "assets/forecourt_materials/painted_metal_shutter_diff_1k.jpg",
+        "assets/forecourt_materials/painted_metal_shutter_nor_gl_1k.jpg"
+      ],
+      "used_on": [
+        "levels/perryngton/art/shapes/customobjects/js_auto_repairs/js_auto_repairs.dae"
+      ]
+    },
+    "image_19": {
+      "material": "workshop_roof",
+      "sha256": "3fdfdbb53f116aca171f6228b5d0b0dd1ab6bc3c94ca58be75cf9e268896f488",
+      "image_inputs": [
+        "assets/forecourt_materials/box_profile_metal_sheet_diff_1k.jpg",
+        "assets/forecourt_materials/box_profile_metal_sheet_nor_gl_1k.jpg"
+      ],
+      "used_on": [
+        "levels/perryngton/art/shapes/customobjects/js_auto_repairs/js_auto_repairs.dae"
+      ]
+    },
+    "image_20": {
+      "material": "levels/perryngton/art/shapes/customobjects/js_auto_repairs/material_5.jpg",
+      "sha256": "d2ab89fd6a51dd16a0632e4bb32ec96c215d1a4e1e0d4b7bbb5ad646949448b7",
+      "image_inputs": [
+        "map:levels/perryngton/art/shapes/customobjects/js_auto_repairs/material_5.jpg"
+      ],
+      "used_on": [
+        "levels/perryngton/art/shapes/customobjects/js_auto_repairs/js_auto_repairs.dae"
+      ]
+    },
+    "image_21": {
+      "material": "streetlight",
+      "sha256": "ff876053f735c24444fb61d0570170d6a98a63064984eee207cb041e7aa29d30",
+      "image_inputs": [
+        "assets/forecourt_materials/streetlight.png"
+      ],
+      "used_on": [
+        "assets/forecourt_materials/streetlight.dae"
+      ]
+    },
+    "image_22": {
+      "material": "roadside_hedge",
+      "sha256": "0d5fa7dcfeab182a235713a96ff94ae3d7d356e95686e46150dbfd26fb9cec18",
+      "image_inputs": [
+        "assets/forecourt_materials/yughues_hedge/diffuse.tga"
+      ],
+      "used_on": [
+        "assets/forecourt_materials/yughues_hedge/HedgeLong.obj"
+      ]
+    },
+    "image_23": {
+      "material": "reception_joinery",
+      "sha256": "4b431ef35629c363d30071dd7f9fe0f3c8df4a142b11f3626304291b729ddc82",
+      "image_inputs": [
+        "assets/forecourt_materials/reception_joinery.jpg"
+      ],
+      "used_on": [
+        "assets/forecourt_materials/reception_joinery.dae"
+      ]
+    },
+    "image_24": {
+      "material": "art/shapes/beamxp_automotive/fascia.color.dds",
+      "sha256": "b1adac8883d585cba2621f84687c8facbfda7362c0078823acb47e9165fa6a27",
+      "image_inputs": [
+        "add-on:art/shapes/beamxp_automotive/fascia.color.dds"
+      ],
+      "used_on": [
+        "art/shapes/beamxp_automotive/beamxp_automotive_boards.dae"
+      ]
+    },
+    "image_25": {
+      "material": "art/shapes/beamxp_automotive/reception.color.dds",
+      "sha256": "7f6771e4f812a361566be1f5e32a336b9a6611eaf20b2fc760746c44372f216f",
+      "image_inputs": [
+        "add-on:art/shapes/beamxp_automotive/reception.color.dds"
+      ],
+      "used_on": [
+        "art/shapes/beamxp_automotive/beamxp_automotive_boards.dae"
+      ]
+    },
+    "image_26": {
+      "material": "solid RGB 28, 31, 33",
+      "sha256": "c2916dedbf67bc594ec395eb9a46643f10194cce01df4e448dabeee0ac7e1710",
+      "image_inputs": [],
+      "used_on": [
+        "art/shapes/beamxp_automotive/beamxp_automotive_boards.dae"
+      ]
+    },
+    "image_27": {
+      "material": "dark_brick_wall",
+      "sha256": "7714c3188ad14ab8e896c6282e6cf79df31fc9517f9b0a225af056749e7379be",
+      "image_inputs": [
+        "assets/forecourt_materials/dark_brick_wall_diff_1k.jpg",
+        "assets/forecourt_materials/dark_brick_wall_nor_gl_1k.jpg"
+      ],
+      "used_on": [
+        "NewMeshRoad4",
+        "NewMeshRoad612"
+      ]
+    },
+    "image_28": {
+      "material": "coping",
+      "sha256": "181331653dcb78708c52bd3e356506f75fdeb9aca7330673b49db6d663081890",
+      "image_inputs": [
+        "assets/forecourt_materials/concrete_floor_01_diff_1k.jpg"
+      ],
+      "used_on": [
+        "NewMeshRoad4",
+        "NewMeshRoad612"
+      ]
+    },
+    "image_29": {
+      "material": "oak_bark",
+      "sha256": "7fe30229712021eb15cc5b01f71ae19a44645bf24cc7a4d83d9d347aa3ff1539",
+      "image_inputs": [
+        "assets/forecourt_materials/sketchfab_trees/oak_bark.jpg"
+      ],
+      "used_on": [
+        "assets/forecourt_materials/sketchfab_trees/oak.npz"
+      ]
+    },
+    "image_30": {
+      "material": "oak_leaves",
+      "sha256": "8bc7f87453fb0d262bc418f2a26db6cf5fc0a9a8838c027fb26932824088f05b",
+      "image_inputs": [
+        "assets/forecourt_materials/sketchfab_trees/oak_leaves.png"
+      ],
+      "used_on": [
+        "assets/forecourt_materials/sketchfab_trees/oak.npz"
+      ]
+    },
+    "image_31": {
+      "material": "pine_dense_bark",
+      "sha256": "9d519ae3cfc76b336748ada29e68b4ed745d64697a55598cdf9336a6d887f60f",
+      "image_inputs": [
+        "assets/forecourt_materials/sketchfab_trees/pine_dense_bark.jpg"
+      ],
+      "used_on": [
+        "assets/forecourt_materials/sketchfab_trees/pine_dense.npz"
+      ]
+    },
+    "image_32": {
+      "material": "pine_dense_leaves",
+      "sha256": "469f61a2044562fa57612721437c4f6353121e0b49ab639065bdcd6b243a3a92",
+      "image_inputs": [
+        "assets/forecourt_materials/sketchfab_trees/pine_dense_leaves.png"
+      ],
+      "used_on": [
+        "assets/forecourt_materials/sketchfab_trees/pine_dense.npz"
+      ]
+    },
+    "image_33": {
+      "material": "pine_tall_bark",
+      "sha256": "fb6f12a0ed64f54f86c7e63d7f0f8dbfc05c191d10fc78c95361d3efa804d1ea",
+      "image_inputs": [
+        "assets/forecourt_materials/sketchfab_trees/pine_tall_bark.jpg"
+      ],
+      "used_on": [
+        "assets/forecourt_materials/sketchfab_trees/pine_tall.npz"
+      ]
+    },
+    "image_34": {
+      "material": "pine_tall_leaves",
+      "sha256": "54df1ad9314e9ced77e023623c8c63a447cf0940e70926ee220979ff5d93c221",
+      "image_inputs": [
+        "assets/forecourt_materials/sketchfab_trees/pine_tall_leaves.png"
+      ],
+      "used_on": [
+        "assets/forecourt_materials/sketchfab_trees/pine_tall.npz"
+      ]
+    },
+    "image_35": {
+      "material": "aliso_bark",
+      "sha256": "a0b164ed5dc5a36c3e1d36aed970c733d315e5de46fc6d7c170710d18ffef2a5",
+      "image_inputs": [
+        "assets/forecourt_materials/sketchfab_trees/aliso_bark.jpg"
+      ],
+      "used_on": [
+        "assets/forecourt_materials/sketchfab_trees/aliso.npz"
+      ]
+    },
+    "image_36": {
+      "material": "aliso_leaves",
+      "sha256": "422f1c3f3c7f8d0d1c567efcdc1388c5d4c0ed441fe65d977027132aa9a7bd3d",
+      "image_inputs": [
+        "assets/forecourt_materials/sketchfab_trees/aliso_leaves.png"
+      ],
+      "used_on": [
+        "assets/forecourt_materials/sketchfab_trees/aliso.npz"
+      ]
+    },
+    "image_37": {
+      "material": "hill_bark",
+      "sha256": "34f20fb673e8891e9ca75be11b402cfd7155cfd6564404b4069773cf7c4a3f9a",
+      "image_inputs": [
+        "assets/forecourt_materials/sketchfab_trees/hill_bark.jpg"
+      ],
+      "used_on": [
+        "assets/forecourt_materials/sketchfab_trees/hill.npz"
+      ]
+    },
+    "image_38": {
+      "material": "hill_leaves",
+      "sha256": "f3f9d82d2fe7a93e81955ef3ff668ba9ca3ccba4ab25ced1f076c14f80f8f867",
+      "image_inputs": [
+        "assets/forecourt_materials/sketchfab_trees/hill_leaves.png"
+      ],
+      "used_on": [
+        "assets/forecourt_materials/sketchfab_trees/hill.npz"
+      ]
+    },
+    "image_39": {
+      "material": "workshop_props",
+      "sha256": "957f7014380ca06cc24d6b65053056cfbac15a10a1e521aa373f627b522d4040",
+      "image_inputs": [],
+      "used_on": [
+        "loose litter",
+        "reception tyre stack"
+      ],
+      "recipe": "scripts/forecourt_props.py",
+      "recipe_sha256": "a07c20d4c9a27d1dfc7dbeb9c0bb94d142060e1927dc14d69f7ae92615b8ba24"
+    },
+    "image_40": {
+      "material": "litter_bin",
+      "sha256": "9a4caaec907a458c663bbdf10a5256fd87bdadf64df282418d3b50c6eace9dda",
+      "image_inputs": [
+        "assets/forecourt_materials/litter_bin.jpg"
+      ],
+      "used_on": [
+        "assets/forecourt_materials/litter_bin.npz"
+      ]
+    },
+    "grass": {
+      "material": "terrain grass",
+      "sha256": "8f7636c6a894ff1e2b8e44d3a56ce005f05c99020783fcffd5c52095e8fb5254",
+      "image_inputs": [
+        "assets/forecourt_materials/Grass004_2K-JPG_Color.jpg",
+        "assets/forecourt_materials/Grass004_2K-JPG_NormalGL.jpg",
+        "assets/forecourt_materials/Grass004_2K-JPG_AmbientOcclusion.jpg"
+      ],
+      "used_on": [
+        "forecourt and verge"
+      ]
+    },
+    "road_mask": {
+      "material": "paving, parking paint, tyre wear and verge mask",
+      "sha256": "5822f0123586162fab2c4307e380e447ef59d72e7e916988b21e1f01ed2632c0",
+      "image_inputs": [
+        "assets/forecourt_materials/aerial_asphalt_01_diff_1k.jpg"
+      ],
+      "used_on": [
+        "forecourt and verge"
+      ]
+    },
+    "weathering": {
+      "material": "building, paving and asphalt weathering masks",
+      "sha256": "d30a7cae578cd72d3809ace5eec475816875958863f4e54d05bb10180d188b0f",
+      "image_inputs": [],
+      "used_on": [
+        "NewMeshRoad4",
+        "NewMeshRoad612",
+        "art/shapes/beamxp_automotive/beamxp_automotive_boards.dae",
+        "crowned road",
+        "footway",
+        "forecourt and entrance asphalt",
+        "kerb",
+        "levels/perryngton/art/shapes/customobjects/factory2/factory2.dae",
+        "levels/perryngton/art/shapes/customobjects/factory6/factory6.dae",
+        "levels/perryngton/art/shapes/customobjects/factory7/factory7.dae",
+        "levels/perryngton/art/shapes/customobjects/js_auto_repairs/js_auto_repairs.dae"
+      ],
+      "recipe": "scripts/forecourt_weathering.py",
+      "recipe_sha256": "60a148fc00352b864a3b4abd305480352dcc4fc5f89007899aaac1c769733a80"
+    },
+    "lighting": {
+      "material": "static forecourt irradiance",
+      "sha256": "c2d4f77957102186e8d0e2b2b75f50a85ef01e0a1e273592113c20b4a44377b4",
+      "image_inputs": [],
+      "used_on": [
+        "NewMeshRoad4",
+        "NewMeshRoad612",
+        "art/shapes/beamxp_automotive/beamxp_automotive_boards.dae",
+        "assets/forecourt_materials/litter_bin.npz",
+        "assets/forecourt_materials/reception_joinery.dae",
+        "assets/forecourt_materials/sketchfab_trees/aliso.npz",
+        "assets/forecourt_materials/sketchfab_trees/hill.npz",
+        "assets/forecourt_materials/sketchfab_trees/oak.npz",
+        "assets/forecourt_materials/sketchfab_trees/pine_dense.npz",
+        "assets/forecourt_materials/sketchfab_trees/pine_tall.npz",
+        "assets/forecourt_materials/streetlight.dae",
+        "assets/forecourt_materials/yughues_hedge/HedgeLong.obj",
+        "footway",
+        "forecourt",
+        "kerb",
+        "levels/perryngton/art/shapes/customobjects/factory2/factory2.dae",
+        "levels/perryngton/art/shapes/customobjects/factory6/factory6.dae",
+        "levels/perryngton/art/shapes/customobjects/factory7/factory7.dae",
+        "levels/perryngton/art/shapes/customobjects/js_auto_repairs/js_auto_repairs.dae",
+        "loose litter",
+        "reception tyre stack",
+        "road",
+        "road (fine asphalt aggregate)",
+        "verge"
+      ],
+      "recipe": "scripts/forecourt_lighting.py",
+      "recipe_sha256": "f9e7482964171cc0fd89aae8d7c2c6dadd48a0a0d9d6ba5ce66c415ace57132c"
+    }
+  }
+}

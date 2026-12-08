@@ -331,6 +331,18 @@ def part_names(sources):
         # Only the part is owned here when its mount is outside the archive.
         source.external_slots = (types - sockets) & source.parts.keys()
         source.restore_slots = rename_text({source.parts[k]: k for k in source.external_slots})
+        # 2026-12-04: rear_window_sticker.apply_to_build names the optional glass
+        # after the original part (including lightweight variants). Read that ID
+        # before a shared Vivace/Tograc clone acquires a model prefix in the pack.
+        source.plain_glass = {}
+        for name, entries in source.jbeams.items():
+            if PurePosixPath(name).name != "beamxp_stickers.jbeam":
+                continue
+            for clone in entries:
+                match = re.fullmatch(r"(.+)_beamxp_sticker_[0-9a-f]{12}", clone)
+                if match:
+                    original = match[1]
+                    source.plain_glass[source.parts.get(clone, clone)] = source.parts.get(original, original)
 
 
 # 2026-11-26: A mesh and its owning part can have the same spelling.
@@ -355,12 +367,13 @@ def rewrite_part(body, source, parts_only, mesh_symbols, material_symbols):
 
 def rewrite_config(text, parts_only, source):
     result = parts_only(text)
-    if not source.external_slots:
+    if not source.external_slots and not (source.plain_glass and "_beamxp_sticker_" in result):
         return result
     pc = sjson.decode(result)
     restore = source.restore_slots
+    plain = source.plain_glass
     if "parts" in pc:
-        pc["parts"] = {restore(path): part for path, part in pc["parts"].items()}
+        pc["parts"] = {restore(path): plain.get(part, part) for path, part in pc["parts"].items()}
 
     def restore_tree(node):
         if not isinstance(node, dict):
@@ -368,9 +381,12 @@ def rewrite_config(text, parts_only, source):
         for field in ("id", "path"):
             if isinstance(node.get(field), str):
                 node[field] = restore(node[field])
+        chosen = node.get("chosenPartName")
+        if chosen in plain:
+            node["chosenPartName"] = plain[chosen]
         if isinstance(node.get("partPath"), str):
             path, sep, part = node["partPath"].rpartition("/")
-            node["partPath"] = restore(path) + sep + part
+            node["partPath"] = restore(path) + sep + plain.get(part, part)
         if isinstance(node.get("children"), dict):
             node["children"] = {restore(slot): child for slot, child in node["children"].items()}
             for child in node["children"].values():

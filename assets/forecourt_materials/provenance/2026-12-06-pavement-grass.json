@@ -1,0 +1,148 @@
+{
+  "checked_on": "2026-12-06",
+  "scope": "Footway, kerbs and grass in the BeamXP textured preview",
+  "bundle_sha256": "9ada697e54582d835ef990ab1d13dd7d7838f55e3c0727dc1d469cba50fad0b2",
+  "texture_inventory_sha256_lf": "65e683c2446598773acda0a6d38aa8620f872ca0339efc08a1e0a7b888f6fd8c",
+  "licence_evidence": {
+    "poly_haven": {
+      "publisher": "Poly Haven",
+      "licence": "CC0-1.0",
+      "terms": "https://polyhaven.com/license",
+      "observed_text": "Our assets are all licensed as CC0"
+    },
+    "ambientcg": {
+      "publisher": "ambientCG",
+      "licence": "CC0-1.0",
+      "terms": "https://docs.ambientcg.com/license/",
+      "observed_text": "Creative Commons CC0 1.0 Universal License."
+    }
+  },
+  "dedication": "https://creativecommons.org/publicdomain/zero/1.0/",
+  "downloaded_assets": {
+    "concrete_pavement": {
+      "title": "Concrete Pavement",
+      "publisher": "Poly Haven",
+      "contributors": {
+        "Charlotte Baglioni": "All"
+      },
+      "page": "https://polyhaven.com/a/concrete_pavement",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/concrete_pavement",
+      "published_scan_dimensions_mm": [
+        1800,
+        1800
+      ],
+      "files": [
+        {
+          "role": "Diffuse",
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/concrete_pavement/concrete_pavement_diff_2k.jpg",
+          "publisher_md5": "f7cdc6f38538e2739d48fbb4f1507ddb",
+          "local_path": "assets/forecourt_materials/concrete_pavement_diff_2k.jpg",
+          "local_sha256": "e5a1cecfe7765cc0b24a6ab0abf492bd21c9e7af64e97fc46ef6021d0645fbd3",
+          "bytes": 3817566
+        },
+        {
+          "role": "nor_gl",
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/concrete_pavement/concrete_pavement_nor_gl_2k.jpg",
+          "publisher_md5": "0b6ff8180e61242be0b89e8fe1d6fda7",
+          "local_path": "assets/forecourt_materials/concrete_pavement_nor_gl_2k.jpg",
+          "local_sha256": "72def937e418ccc9d7736c9b1f51ae22a127fa2a53a54f4d1fe4d3cf828b781c",
+          "bytes": 5179971
+        }
+      ]
+    },
+    "granular_concrete": {
+      "title": "Granular Concrete",
+      "publisher": "Poly Haven",
+      "contributors": {
+        "Dario Barresi": "Processing",
+        "Michael Jenkins": "Photography"
+      },
+      "page": "https://polyhaven.com/a/granular_concrete",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/granular_concrete",
+      "published_scan_dimensions_mm": [
+        2400,
+        2400
+      ],
+      "files": [
+        {
+          "role": "Diffuse",
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/granular_concrete/granular_concrete_diff_2k.jpg",
+          "publisher_md5": "005d50042c9d61cf9da9c71ce882e45f",
+          "local_path": "assets/forecourt_materials/granular_concrete_diff_2k.jpg",
+          "local_sha256": "37b70522207aff7a3ca7c70118b80ecc2d07a9fee983c2d544c5838e5fe8c8f5",
+          "bytes": 3397045
+        },
+        {
+          "role": "nor_gl",
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/granular_concrete/granular_concrete_nor_gl_2k.jpg",
+          "publisher_md5": "924897193be071ce80c02cd58de27a08",
+          "local_path": "assets/forecourt_materials/granular_concrete_nor_gl_2k.jpg",
+          "local_sha256": "56308c513a2aaebf532a01afcc7e9c0a5a0760b76a45ca2b6706215616a1ebd4",
+          "bytes": 5054567
+        }
+      ]
+    },
+    "Grass004": {
+      "title": "Grass 004",
+      "publisher": "ambientCG",
+      "credit": "Grass 004 from ambientCG.com",
+      "page": "https://ambientcg.com/a/Grass004",
+      "licence_evidence": "ambientcg",
+      "file_catalogue": "https://ambientcg.com/api/v2/full_json?q=Grass004&include=downloadData",
+      "published_on": "2021-03-28",
+      "method": "Height field photogrammetry",
+      "published_scan_dimensions_cm": [
+        140,
+        140
+      ],
+      "download": "https://ambientcg.com/get?file=Grass004_2K-JPG.zip",
+      "retrieved_from": "https://f003.backblazeb2.com/file/ambientCG-Web/download/Grass004_8f7ZrdgN/Grass004_2K-JPG.zip",
+      "archive_bytes": 39900302,
+      "archive_sha256": "d7d3f08e8bb1e59aed0c3dbb85ea0b46d5308481f89b6a3fd62c0ec9e862245b",
+      "files": [
+        {
+          "role": "Color",
+          "archive_member": "Grass004_2K-JPG_Color.jpg",
+          "zip_crc32": "ce831189",
+          "local_path": "assets/forecourt_materials/Grass004_2K-JPG_Color.jpg",
+          "local_sha256": "735b141c8f1972e70a45879424f1238fea9f887324173097785f4ac36e67e9a3",
+          "bytes": 7644307
+        },
+        {
+          "role": "NormalGL",
+          "archive_member": "Grass004_2K-JPG_NormalGL.jpg",
+          "zip_crc32": "55445d15",
+          "local_path": "assets/forecourt_materials/Grass004_2K-JPG_NormalGL.jpg",
+          "local_sha256": "15ccad231764049d6581a52076d02bb6b627df77895cb0508e4017d8a4877fef",
+          "bytes": 10015079
+        },
+        {
+          "role": "AmbientOcclusion",
+          "archive_member": "Grass004_2K-JPG_AmbientOcclusion.jpg",
+          "zip_crc32": "1a735b71",
+          "local_path": "assets/forecourt_materials/Grass004_2K-JPG_AmbientOcclusion.jpg",
+          "local_sha256": "0f9180993db4c7b9479ad2a4b65763d90e8668fb7e800baff68cac1883a9dff5",
+          "bytes": 3659925
+        }
+      ]
+    }
+  },
+  "preparation": {
+    "footway": {
+      "source": "concrete_pavement",
+      "dimensions_reference": "https://www.pavingexpert.com/pccflag1",
+      "edits": "Neutral grey from the original colour and normal maps. Three flags along the kerb and six staggered courses across each 2.7 x 3.6 m repeat. Nominal module 900 x 600 mm."
+    },
+    "kerb": {
+      "source": "granular_concrete",
+      "dimensions_reference": "https://media.marshalls.co.uk/image/upload/v1557476201/PS4_Kerb_for_Web_26.4.pdf#page=2",
+      "edits": "An unfolded strip of the neutralised aggregate and normal scan covers a 150 mm top and 125 mm exposed face. The bake adds three 914 mm units per repeat, 4 mm transverse joints, slightly varied concrete tones and darker material toward the gutter."
+    },
+    "grass": {
+      "source": "Grass004",
+      "edits": "The original colour, OpenGL normal and ambient occlusion are filtered to 1536 pixels and baked into one RGB turf tile. Both orientations keep the 1.4 m photographed footprint. A coarse sample varies the orientation blend and tint in yard coordinates."
+    }
+  }
+}

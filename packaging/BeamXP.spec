@@ -51,6 +51,7 @@ a = Analysis(
         (str(ROOT / "beamxp" / "runtime"), "beamxp/runtime"),
         (str(ROOT / "beamxp" / "blender_preview_backend.py"), "."),
         (str(ROOT / "assets" / "BeamXP_icon.ico"), "assets"),
+        (str(ROOT / "assets" / "perryngton_forecourt.npz"), "assets"),
         # Composited onto generated config previews; xp_sticker_path() looks
         # for it in sys._MEIPASS in frozen builds.
         (str(ROOT / "assets" / "xp_sticker.png"), "assets"),

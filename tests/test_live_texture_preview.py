@@ -283,6 +283,36 @@ def preview_root():
     root.destroy()
 
 
+def test_tk_forecourt_load_and_camera_across_render_modes(preview_root):
+    import time
+
+    viewer = mesh_preview.MeshPreview(preview_root)
+    try:
+        viewer.reset_view()
+
+        def switch(mode):
+            viewer.render_state_var.set(mode)
+            viewer._set_render_state()
+
+        assert viewer.renderer.dealership is None
+        switch("Ignition off")
+        assert viewer.pitch == mesh_preview.FORECOURT_PITCH
+        switch("Untextured")
+        assert viewer.pitch == mesh_preview.DEFAULT_PITCH
+        switch("Ignition off")
+        deadline = time.monotonic() + 5
+        while viewer.renderer.dealership is None and time.monotonic() < deadline:
+            preview_root.update()
+        dealership = viewer.renderer.dealership
+        assert dealership is not None
+        viewer.pitch = -.8
+        switch("Untextured")
+        switch("Ignition off")
+        assert viewer.pitch == -.8 and viewer.renderer.dealership is dealership
+    finally:
+        viewer.destroy()
+
+
 def test_tk_completion_uploads_both_variants_without_resetting_camera(tmp_path, monkeypatch, preview_root):
     import time
     from tkinter import ttk

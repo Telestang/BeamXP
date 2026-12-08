@@ -2,7 +2,6 @@
 
 import pickle
 import shutil
-import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
@@ -10,6 +9,7 @@ from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 
+from beamxp.core.cache_management import texture_worker_directory
 from beamxp.texture_workers import texture_executor
 from mesh_segmentation_transform.preview_image_cache import preview_image_cache
 
@@ -81,7 +81,7 @@ def export_daes(archive, loaded, parts, config, sweeps, output, colours, aliases
         else:
             jobs.append((index, part, target, images))
 
-    with tempfile.TemporaryDirectory(prefix="bx-textures-") as temporary:
+    with texture_worker_directory() as temporary:
         root = Path(temporary)
         retries = []
         if workers > 1 and jobs:

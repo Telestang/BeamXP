@@ -26,6 +26,7 @@ from .config_persistence import configuration_locked
 from .managed_occupants import is_seat_entry_trigger
 from .shared import *
 from .trigger_source_evidence import trigger_source_evidence
+from .workflow_tasks import track_cache_task
 
 TRIGGER_ROW_PREFIX = "trig"
 # Tk reports keyboard modifiers as bits in event.state.
@@ -332,6 +333,7 @@ class TriggersWorkflowMixin:
         cached_boxes = boxes[1] if boxes is not None and boxes[0] == key[:2] else None
         future = self.part_resolver.submit(
             self._prepare_trigger_data, self.context, key[1], dict(key[2]), cached_boxes)
+        track_cache_task(self, future)
         self._trigger_data_future = (key[:2], future)
         future.add_done_callback(lambda completed: self.worker_queue.put(
             ("trigger_data_done", (seq, key, completed))))

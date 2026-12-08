@@ -457,6 +457,25 @@ class TriggerBoxSceneTests(unittest.TestCase):
         self.assertEqual(renderer.pick(120, 90, **view), scene.trigger_names[0])
         self.assertIsNone(renderer.pick(2, 2, **view), "empty space picked something")
 
+    def test_dealership_roof_occludes_trigger_faces_outlines_and_pick(self) -> None:
+        renderer = mesh_preview.create_renderer()
+        try:
+            renderer.upload_scene(self._scene([self._box("hood_int", (0., 0., 1.))]))
+            renderer.set_visible(set())
+            camera = {"target": (0., 0., 1.), "pitch": .27, "yaw": mesh_preview.DEFAULT_YAW + np.pi,
+                      "distance": 28., "show_textures": True}
+            renderer.set_triggers_visible(False)
+            roof = np.asarray(renderer.render(320, 320, **camera))
+            renderer.set_triggers_visible(True)
+            self.assertGreater(renderer._trigger_outline_index_count, 0)
+            frame = np.asarray(renderer.render(320, 320, **camera))
+            np.testing.assert_allclose(frame[150:170, 150:170], roof[150:170, 150:170], atol=1)
+            self.assertIsNone(renderer.pick(160, 160, width=320, height=320, **camera))
+            self.assertEqual(renderer.pick(160, 160, width=320, height=320, **camera, show_dealership=False),
+                             renderer.scene.trigger_names[0])
+        finally:
+            renderer.ctx.release()
+
     def test_a_hidden_box_stays_unclickable(self) -> None:
         # Picking follows what is on screen: the boxes are exempt from the mesh
         # filter but not from the triggers toggle itself.

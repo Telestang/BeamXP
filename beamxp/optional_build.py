@@ -111,5 +111,7 @@ def mesh_roles(core, context, parts):
                 mesh = row.get("mesh")
                 if isinstance(mesh, str):
                     names.update(declared if mesh.startswith("$") else {mesh})
+        if section == "props":
+            names.difference_update(core.transform_helpers.LIGHT_PROP_TYPES)
         roles.append(names)
     return roles

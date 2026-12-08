@@ -12,11 +12,20 @@ from PIL import Image, ImageColor, ImageDraw, ImageFont
 from beamxp.core.sjson import decode
 
 DEFAULT_DESIGN = "vehicles/common/licenseplates/default/licensePlate-default.sktemplate.json"
+_GERMAN_LOGIC = "vehicles/common/licenseplates/driver_training/licensePlateGermany"
 _FONTS = {
     "plate": ("default/platefont.json", "default/platefont_d.png"),
     "plateFE": ("driver_training/platefont_FE.json", "driver_training/platefont_FE_d.png"),
     "plateIT": ("italy/platefont_IT.json", "italy/platefont_IT_d.png"),
 }
+
+
+class MissingPlateFormat(ValueError):
+    pass
+
+
+class UnsupportedPlateLogic(ValueError):
+    pass
 
 
 def _hash(text):
@@ -206,6 +215,15 @@ def _render(design, fmt, text, assets):
         return float(value[:-1]) * available / 100 if isinstance(value, str) and value.endswith("%") else float(value)
 
     def draw(node, box, root=False):
+        if design.get("logic") == _GERMAN_LOGIC and node.get("name") in ("plateRow", "line1Row"):
+            # 2026-12-08: licensePlateGermany.lua::resolve splits the first row
+            # at '*' for the inspection sticker. The static registration uses
+            # the template's FE glyphs and leaves a space at that position.
+            prefix = next((child for child in node.get("children", ()) if child.get("name") == "prefix"), None)
+            if prefix is None:
+                raise UnsupportedPlateLogic("German plate template has no prefix text")
+            variables["registration"] = variables["line1"].replace("*", " ", 1)
+            node = {**prefix, "text": "{registration}", "style": node.get("style", {}), "fit": "shrink"}
         x, y, w, h = box
         style = node.get("style", {})
         if not root:
@@ -234,7 +252,7 @@ def _render(design, fmt, text, assets):
 
 def native_plate_image(definition, fmt, archive, check, *, render=True):
     stamps = [(str(path), path.stat().st_size, path.stat().st_mtime_ns) for path in archive.archive_paths]
-    identity = ("native-1", fmt, definition, stamps)
+    identity = ("native-2", fmt, definition, stamps)
     if not render:
         return None, identity
     assets = _Assets(archive, check)
@@ -243,10 +261,10 @@ def native_plate_image(definition, fmt, archive, check, *, render=True):
         raise FileNotFoundError(DEFAULT_DESIGN)
     spec = design.get("vars", {}).get("plate", {})
     text = definition.get("registration") or _generated(spec, definition.get("seed", "BeamXP")) or "BEAMNG"
-    if fmt not in design.get("format", {}):
+    if fmt not in design.get("format", {}) and definition.get("design"):
         design = _design(DEFAULT_DESIGN, assets)
     if not design or fmt not in design.get("format", {}):
-        raise ValueError(f"No plate design for format {fmt}")
-    if design.get("logic"):
-        raise ValueError("This native plate requires game Lua template logic")
+        raise MissingPlateFormat(f"No plate design for format {fmt}")
+    if design.get("logic") and design["logic"] != _GERMAN_LOGIC:
+        raise UnsupportedPlateLogic(f"Unsupported plate template logic: {design['logic']}")
     return _render(design, fmt, text, assets), identity

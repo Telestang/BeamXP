@@ -45,6 +45,9 @@ class FolderSetupMixin:
             return
         if not self._missing_folder_names():
             return
+        if getattr(self, "_cache_modal", None) is not None:
+            self._folder_setup_after_cache = True
+            return
         self._open_folder_setup_dialog()
 
     def _open_folder_setup_dialog(self) -> None:

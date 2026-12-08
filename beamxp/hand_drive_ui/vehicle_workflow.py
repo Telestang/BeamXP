@@ -89,6 +89,10 @@ class VehicleWorkflowMixin:
     def _load_source_zip(self, source_zip: Path, vehicle_id: str | None = None) -> None:
         from .workflow_tasks import cancel_vehicle_metadata, submit
 
+        if getattr(self, "_cache_modal", None) is not None:
+            # 2026-12-05: The startup restore timer can fire under the cache dialog.
+            self._pending_cache_vehicle = (source_zip, vehicle_id)
+            return
         if prepare := getattr(self, "_prepare_config_switch", None):
             prepare()
         # 2026-11-07: Reading every catalog/info entry in a ZIP can block the
@@ -187,6 +191,8 @@ class VehicleWorkflowMixin:
         from .workflow_tasks import cancel_vehicle_metadata
         cancel_vehicle_metadata(self)
         seq = self.vehicle_load_seq
+        if hasattr(self, "_cache_session_projects"):
+            self._cache_session_projects.add(core.project_dir_for(self.source_zip, vehicle_id))
         if force_reload:
             self.status_var.set(f"Re-scanning vehicles/{vehicle_id} (ignoring cache)...")
         else:
@@ -339,6 +345,8 @@ class VehicleWorkflowMixin:
 
     def _refresh_vehicle_control_state(self) -> None:
         """Restate every vehicle-scoped control from the current context."""
+        if button := getattr(self, "manage_cache_button", None):
+            button.configure(state="disabled" if self.worker_running or configuration_locked(self) else "normal")
         state = "normal" if self._vehicle_controls_enabled() else "disabled"
         if state == "disabled" and getattr(self, "_steering_ref_picking", False):
             self._cancel_steering_ref_pick()

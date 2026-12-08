@@ -452,7 +452,7 @@ def build_mode_recommendations(
         # 2026-12-01: Bump the rule version when the inference changes.
         # Review selections, existing transforms and display labels are read
         # from the live project after the source recommendations return.
-        key = record_key("recommendations", 1, FITMENT_VERSION, INVENTORY_VERSION, source,
+        key = record_key("recommendations", 2, FITMENT_VERSION, INVENTORY_VERSION, source,
                          sorted(set(object_ids)), config_names, trigger_boxes or [])
         cache = WorkCache(context.project_dir / "prepared" / "recommendations", max_bytes=32 * 1024**2)
         previous = getattr(context, "_completed_recommendations", None)

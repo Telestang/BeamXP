@@ -1,0 +1,51 @@
+{
+  "checked_on": "2026-12-07",
+  "scope": "The five deciduous trees in the BeamXP dealership preview. The tyre stack and litter were modelled and textured by BeamXP.",
+  "licence_evidence": {
+    "broadleaf_kit": {
+      "licence": "CC0-1.0",
+      "page": "https://3d.freegameui.net/en/models/nature-tree-broadleaf-kit",
+      "dedication": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "observed_on_listing": "CC0 1.0 (public domain). Free for commercial use, modification and redistribution."
+    }
+  },
+  "downloaded_assets": {
+    "broadleaf_kit": {
+      "title": "Nature Tree Broadleaf Kit",
+      "publisher": "Free Game 3D Assets",
+      "download_page": "https://3d.freegameui.net/en/models/nature-tree-broadleaf-kit",
+      "download_url": "https://3d-api.freegameui.net/files/models/nature-tree-broadleaf-kit/6f8b22f2369f/glb.glb?dl=1",
+      "licence_evidence": "broadleaf_kit",
+      "files": [
+        {
+          "downloaded_filename": "nature-tree-broadleaf-kit.glb",
+          "bytes": 8770844,
+          "sha256": "6f8b22f2369f685ffcc542ab86f8ebed225e6f0baf91f0778bef067e462efdb6"
+        }
+      ]
+    }
+  },
+  "composites": {
+    "assets/forecourt_materials/broadleaf/beech_bark.jpg": {
+      "sha256": "b8668da28df78b7b2e0552a79c44731e6c729ff41e58169f82201fd1d59987e2",
+      "source": "Embedded base colour of beech bark from the source GLB, resized to 256 by 256 and stored as RGB JPEG."
+    },
+    "assets/forecourt_materials/broadleaf/birch_bark.jpg": {
+      "sha256": "e8ac4b883bafae1d3025112db62d370d103b57b91d183794d1043f4c5282ac35",
+      "source": "Embedded base colour of birch bark from the source GLB, resized to 256 by 256 and stored as RGB JPEG."
+    },
+    "assets/forecourt_materials/broadleaf/oak_bark.jpg": {
+      "sha256": "a404d096ba411070b6aa333dfba1699d192ee75ff311658344a6d21c7145473f",
+      "source": "Embedded base colour of oak bark from the source GLB, resized to 256 by 256 and stored as RGB JPEG."
+    },
+    "assets/forecourt_materials/broadleaf/summer_leaves.png": {
+      "sha256": "475772092bd977ff0750af1a86a1f80b017fcdcb4fec8a4f46424e72b9966711",
+      "source": "Original shared leaf base colour and alpha from MAT_NBT_LeafAtlas, losslessly stored as RGBA PNG."
+    },
+    "assets/forecourt_materials/broadleaf/trees.dae": {
+      "sha256": "1ee2ce3b3b0828d39e6f49db04a56d5c5540d1223063d7f2a064f8d7c855a419",
+      "source": "Oak (TOK), beech (TBE) and birch (TBI) trunk, branches and foliage from the source GLB. Rebased each trunk to its root, converted axes to Z-up and retained the original metric geometry, UVs and leaf opacity. Excludes linden and the unused PBR maps."
+    }
+  },
+  "placement_recipe": "scripts/forecourt_props.py"
+}

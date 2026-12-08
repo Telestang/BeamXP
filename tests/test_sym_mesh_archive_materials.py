@@ -30,6 +30,22 @@ from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (
 )
 
 
+def test_empty_material_declaration_keeps_the_same_objects_authored_fields():
+    def glass(folder, file, fields, archive=0):
+        return ArchiveMaterialRecord("glass", "glass", "glass", f"vehicles/{folder}/{file}.materials.json",
+                                     "", source_material={"name": "glass", "mapTo": "glass", **fields},
+                                     archive_index=archive)
+
+    from types import SimpleNamespace
+
+    empty = glass("car", "empty", {"Stages": [{}, {}, {}, {}]})
+    exterior = glass("car", "materials/glass", {"translucent": True, "Stages": [{"opacityMap": "mask.png"}]})
+    solid = glass("other", "main", {})
+    dependency = glass("car", "other", {}, archive=1)
+    archive = SimpleNamespace(materials=(), surface_materials=(empty, exterior, solid, dependency))
+    assert archive_materials_by_alias(archive, include_surfaces=True)["glass"] == [exterior, solid, dependency]
+
+
 def test_archive_inventory_reuses_declarations_in_both_mount_orders(tmp_path, monkeypatch):
     from concurrent.futures import CancelledError
     from unittest.mock import Mock

@@ -270,6 +270,7 @@ class LatestTexturePreparation:
         self._condition = Condition()
         self._pending = None
         self._active = None
+        self._active_context = None
         self._active_reuse = None
         self._active_source = None
         self._source_only = False
@@ -321,6 +322,11 @@ class LatestTexturePreparation:
             self.cancel()
             self._condition.notify()
 
+    def working_on_projects(self, projects):
+        with self._condition:
+            return any(context is not None and (projects is None or context.project_dir in projects) for context in
+                       (self._active_context, self._pending[1] if self._pending else None))
+
     def _run(self):
         while True:
             with self._condition:
@@ -330,6 +336,7 @@ class LatestTexturePreparation:
                 key, context, sources, cancelled, reuse, source = self._pending
                 self._pending = None
                 self._active = cancelled
+                self._active_context = context
                 self._active_reuse = reuse
                 self._active_source = source
                 self._source_only = getattr(sources, 'source_preview', False)
@@ -360,6 +367,7 @@ class LatestTexturePreparation:
                 error = str(exc)
             with self._condition:
                 self._active = None
+                self._active_context = None
                 self._active_reuse = None
                 self._active_source = None
                 self._active_geometry = None

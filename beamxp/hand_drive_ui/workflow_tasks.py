@@ -3,6 +3,7 @@
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from threading import Event
+from weakref import WeakSet
 
 
 @dataclass
@@ -14,6 +15,13 @@ class Request:
     def check(self):
         if self.cancelled.is_set():
             raise CancelledError()
+
+
+def track_cache_task(app, future):
+    # 2026-12-05: Cancelled or superseded work can still hold cache files until it returns.
+    if not hasattr(app, "_workflow_futures"):
+        app._workflow_futures = WeakSet()
+    app._workflow_futures.add(future)
 
 
 def submit(app, kind, key, work, *args, thumbnail=False):
@@ -42,6 +50,7 @@ def submit(app, kind, key, work, *args, thumbnail=False):
         return result
 
     request.future = executor.submit(run)
+    track_cache_task(app, request.future)
     request.future.add_done_callback(lambda future: app.worker_queue.put((kind, (request, future))))
     return request
 

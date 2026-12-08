@@ -3,6 +3,7 @@ from __future__ import annotations
 from beamxp.jbeam_structure_tolerance import DEFAULT_TOLERANCE_PERCENT
 
 from .build_and_preview import BuildAndPreviewMixin
+from .cache_workflow import CacheWorkflowMixin
 from .config_persistence import ConfigPersistenceMixin
 from .conversion_preparation import ConversionPreparationMixin
 from .exhaust_workflow import ExhaustWorkflowMixin
@@ -27,6 +28,7 @@ from .worker_handlers import WorkerHandlersMixin
 
 
 class HandDriveToolApp(
+    CacheWorkflowMixin,
     JbeamSuggestionsMixin,
     JbeamPreviewMixin,
     ConfigPersistenceMixin,
@@ -89,6 +91,8 @@ class HandDriveToolApp(
         self.settings = core.load_app_settings()
         self.worker_queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self.worker_running = False
+        self._cache_modal = None
+        self._cache_session_projects = set()
         self.part_resolver = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rhd-parts")
         self.part_table_builder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rhd-part-table")
         self.variant_detector = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rhd-variants")
@@ -269,14 +273,29 @@ def validate_source(source: Path, vehicle: str | None) -> None:
 
 
 def main() -> None:
+    from beamxp.core.cache_sessions import CacheSession, CacheSessionBusy
+
     args = parse_args()
+    session = CacheSession(core.USER_DATA_DIR)
     if args.validate:
         if not args.source:
             raise SystemExit("--validate requires --source")
-        validate_source(Path(args.source), args.vehicle)
+        session.start()
+        try:
+            validate_source(Path(args.source), args.vehicle)
+        finally:
+            session.close()
         return
 
     app = HandDriveToolApp()
+    app._cache_session = session
+    try:
+        app._cache_session.start()
+    except (OSError, CacheSessionBusy) as exc:
+        app.withdraw()
+        messagebox.showerror("Could not open BeamXP", str(exc), parent=app)
+        app.destroy()
+        return
     if args.source:
         app.after(50, lambda: app._load_source_zip(Path(args.source), args.vehicle))
     else:
@@ -290,7 +309,10 @@ def main() -> None:
                     last_vehicle or None,
                 ),
             )
-    app.mainloop()
+    try:
+        app.mainloop()
+    finally:
+        app._cache_session.close()
 
 
 if __name__ == "__main__":

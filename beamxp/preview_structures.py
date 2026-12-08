@@ -43,7 +43,6 @@ class StructureRenderer:
                 self.vaos.append(ctx.vertex_array(renderer.line_prog, [(buffer, '3f 3f', 'in_pos', 'in_rgb')]))
             self.key = key
         renderer.line_prog['mvp'].write(mvp.T.copy().tobytes())
-        ctx.disable(gl.DEPTH_TEST)
         line_width, point_size = ctx.line_width, ctx.point_size
         try:
             ctx.line_width = 1.0
@@ -54,7 +53,6 @@ class StructureRenderer:
             self.vaos[2].render(mode=gl.POINTS, vertices=len(self.draw_arrays[2]))
         finally:
             ctx.line_width, ctx.point_size = line_width, point_size
-            ctx.enable(gl.DEPTH_TEST)
         points = self.drawing['points'][:, :3]
         clip = np.column_stack((points, np.ones(len(points)))) @ mvp.T
         valid = clip[:, 3] > 1e-7

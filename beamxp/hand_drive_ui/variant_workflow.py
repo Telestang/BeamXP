@@ -10,6 +10,7 @@ from .prop_origin_preview import (
     scene_entry,
 )
 from .shared import *
+from .workflow_tasks import track_cache_task
 
 
 def notify_available_drive_sides(app):
@@ -529,6 +530,7 @@ class VariantWorkflowMixin:
         signature = self._variant_detection_signature()
         conversion_copy = json.loads(json.dumps(self.conversion, default=str))
         future = self.variant_detector.submit(self._variant_detection_worker, context, conversion_copy)
+        track_cache_task(self, future)
         future.add_done_callback(
             lambda completed, current_seq=seq, current_context=context, current_signature=signature: self.worker_queue.put(
                 ("variant_hands_done", (current_seq, current_context, current_signature, completed))

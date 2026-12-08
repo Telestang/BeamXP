@@ -20,6 +20,10 @@ class WindowingMixin:
 
         if getattr(self, "_closing", False):
             return
+        if modal := getattr(self, "_cache_modal", None):
+            self._close_after_cache_manager = True
+            modal.request_close()
+            return
         if (wait := getattr(self, "_wait_for_config_save_before_close", None)) and wait():
             return
         self._closing = True
@@ -59,7 +63,9 @@ class WindowingMixin:
             loading = any(thread.is_alive() for thread in getattr(self, "_vehicle_load_threads", ()))
             building = any(thread.is_alive() for thread in getattr(self, "_build_threads", ()))
             reviewing = any(not job.done() for job in getattr(self, "_recommendation_jobs", ()))
-            if not prepared or not preview_closed(self) or loading or building or reviewing or (texture_thread is not None and texture_thread.is_alive()):
+            caching = (any(not future.done() for future in getattr(self, "_workflow_futures", ()))
+                       or any(t.is_alive() for t in getattr(self, "_closing_cache_texture_threads", ())))
+            if not prepared or not preview_closed(self) or loading or building or reviewing or caching or (texture_thread is not None and texture_thread.is_alive()):
                 # 2026-11-08: Never join workers on Tk. Let their cancellation
                 # finish before mainloop exits and multiprocessing atexit joins
                 # the same children; closing handles concurrently races there.

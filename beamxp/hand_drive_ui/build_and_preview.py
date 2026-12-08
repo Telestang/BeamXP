@@ -536,6 +536,8 @@ class BuildAndPreviewMixin:
             args=(context, conversion, blender, output_name, preparation, job),
             daemon=True,
         )
+        self._build_threads = [thread for thread in getattr(self, "_build_threads", ()) if thread.is_alive()]
+        self._build_threads.append(worker)
         worker.start()
 
     def _resolve_blender(self) -> Path | None:

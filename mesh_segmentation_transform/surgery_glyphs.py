@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pickle
-import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 from functools import partial
@@ -13,6 +12,7 @@ from threading import Lock
 
 import numpy as np
 
+from beamxp.core.cache_management import texture_worker_directory
 from beamxp.core.texture_image import open_texture_image
 from beamxp.texture_workers import texture_executor
 from mesh_segmentation_transform.glyph_evidence_cache import cache_for_context
@@ -352,7 +352,7 @@ def _mixed_detection(batch, pending, context, output, workers, merge, finish, lo
     # 2026-11-12: Start larger meshes early so a long sweep does not sit
     # behind many glyph groups. Triangle count affects scheduling only.
     ordered_sweeps = sorted(batch.pending, key=cost, reverse=True)
-    with tempfile.TemporaryDirectory(prefix="bx-textures-") as workspace:
+    with texture_worker_directory() as workspace:
         snapshot = Path(workspace) / "source.pickle"
         with snapshot.open("wb") as stream:
             pickle.dump(context["loaded"], stream, protocol=5)
@@ -558,7 +558,7 @@ def prepare_surgery_glyphs(bindings, context, output_directory, sweep_cache, log
     if batch is not None and (pending or batch.pending):
         _mixed_detection(batch, pending, context, output_directory, workers, evidence.update, finish, log)
     elif workers > 1 and pending:
-        with tempfile.TemporaryDirectory(prefix="bx-textures-") as workspace, texture_executor(ProcessPoolExecutor,
+        with texture_worker_directory() as workspace, texture_executor(ProcessPoolExecutor,
             temporary_directory=workspace,
             max_workers=workers, initializer=rhd._texture_worker_init,
             initargs=(archive, str(loaded.path), config, context["mser_config"], context["relief_mser_config"], workspace),

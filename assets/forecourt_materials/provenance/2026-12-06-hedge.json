@@ -1,0 +1,51 @@
+{
+  "checked_on": "2026-12-06",
+  "scope": "Roadside hedge replacement in the BeamXP textured preview",
+  "bundle_sha256": "d87be2399f0b76b58c9da9e3df03dd89bcffb0fb5f23d74972716a22dc582d04",
+  "texture_inventory_sha256_lf": "f4ae09c9d84804af000c5e405cc5816af584639a0ef6a906e27bc1459d5f207f",
+  "licence_evidence": {
+    "yughues_hedges": {
+      "licence": "CC0-1.0",
+      "observed_on_listing": "CC0",
+      "included_readme": "assets/forecourt_materials/yughues_hedge/readme.txt",
+      "observed_in_readme": "CC0 1.0 Universal (CC0 1.0)",
+      "dedication": "https://creativecommons.org/publicdomain/zero/1.0/"
+    }
+  },
+  "downloaded_assets": {
+    "yughues_free_hedges": {
+      "title": "Free Hedges",
+      "contributors": {
+        "Yughues (Nobiax)": "Mesh, texture and UVs"
+      },
+      "publisher": "OpenGameArt.org (artist upload)",
+      "page": "https://opengameart.org/content/free-hedges",
+      "download": "https://opengameart.org/sites/default/files/Free%20Hedges.7z",
+      "published_on": "2014-05-10",
+      "licence_evidence": "yughues_hedges",
+      "archive_sha256": "6e4433d228277234ac3b9f783491af7d8f250f143bf0b54906aae62af4599f59",
+      "archive_bytes": 11796723,
+      "files": [
+        {
+          "archive_member": "Long/HedgeLong.obj",
+          "local_path": "assets/forecourt_materials/yughues_hedge/HedgeLong.obj",
+          "role": "source mesh and UVs",
+          "local_sha256": "3ff75867028fce62f5ea23a6662985b568b057470e52fcf530c80d9472dead4e"
+        },
+        {
+          "archive_member": "Long/diffuse.tga",
+          "local_path": "assets/forecourt_materials/yughues_hedge/diffuse.tga",
+          "role": "diffuse colour and leaf opacity",
+          "local_sha256": "3b156e2329b85ab6ba44fc5ad9f6f73902a1f53f927a7d4e99033d628ff93d06"
+        },
+        {
+          "archive_member": "readme.txt",
+          "local_path": "assets/forecourt_materials/yughues_hedge/readme.txt",
+          "role": "original author licence statement",
+          "local_sha256": "6af9f731273fe0b1d5ef85c1847cf118caf1dbcb2bd4e50cf764472aad0aed7e"
+        }
+      ],
+      "adaptation": "HedgeLong sections fitted upright to an authored line on the grass verge. The bake rotates sections, varies the height and width, thins the two-sided leaf cards and removes buried foliage and interior end faces. The original RGBA texture supplies both colour and opacity. Placement follows the site terrain, with perimeter and floor clipping."
+    }
+  }
+}

@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1634" height="962" viewBox="0 0 1634 962">
+  <title>Unit 404 shopfront</title>
+  <defs>
+    <image id="cladding" width="1634" height="962" xlink:href="unit_404_cladding.jpg"/>
+    <radialGradient id="gable-exposure">
+      <stop offset="0" stop-color="#353330" stop-opacity=".075"/>
+      <stop offset=".58" stop-color="#353330" stop-opacity=".075"/>
+      <stop offset=".84" stop-color="#353330" stop-opacity=".045"/>
+      <stop offset="1" stop-color="#353330" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="gable-paint" x1="0" y1="0" x2=".15" y2="1">
+      <stop stop-color="#3b3c37" stop-opacity=".38"/>
+      <stop offset=".48" stop-color="#343631" stop-opacity=".43"/>
+      <stop offset="1" stop-color="#2c302c" stop-opacity=".47"/>
+    </linearGradient>
+    <linearGradient id="red" x2="0" y2="1">
+      <stop stop-color="#c39a8e"/>
+      <stop offset="0.5" stop-color="#bb8b7e"/>
+      <stop offset="1" stop-color="#b38075"/>
+    </linearGradient>
+    <linearGradient id="enamel" x2="0.1" y2="1">
+      <stop stop-color="#f0eadb"/>
+      <stop offset="0.84" stop-color="#e7e1d3"/>
+      <stop offset="1" stop-color="#d9d4c6"/>
+    </linearGradient>
+    <g id="fixing">
+      <circle cy="0.8" r="2.7" fill="#554f48"/>
+      <circle r="2.1" fill="#b2ada0"/>
+      <path d="M-1.1 0.65 1.1 -0.65" stroke="#514f48" stroke-width="0.8"/>
+    </g>
+  </defs>
+
+  <use id="wall" xlink:href="#cladding"/>
+  <!-- 2026-12-06: Balance the pale area in the cladding photograph beneath the painted number. -->
+  <rect x="682" y="302" width="432" height="120" fill="url(#gable-exposure)"/>
+  <text id="unit-number" transform="translate(923 393) scale(.90 1)" text-anchor="middle"
+        font-family="Bahnschrift, Arial, sans-serif" font-weight="700" font-size="78"
+        letter-spacing="2" fill="url(#gable-paint)">UNIT 404</text>
+
+  <g id="letting-board" transform="translate(1136 749)" font-family="Arial, sans-serif">
+    <rect x="1.5" y="3" width="350" height="160" fill="#393431" opacity=".42"/>
+    <rect x=".5" y=".5" width="349" height="159" fill="url(#enamel)" stroke="#999486"/>
+    <path d="M1 1h348v100H1z" fill="url(#red)"/>
+    <text x="18" y="84" font-size="89" font-weight="700" fill="#f2ebdc">TO LET</text>
+    <text x="19" y="140" font-size="30" font-weight="700" fill="#77756f">Proprietor Not Found</text>
+    <svg x="1" y="1" width="348" height="158" viewBox="771 462 712 94"
+         preserveAspectRatio="none" opacity=".16" overflow="hidden">
+      <use xlink:href="#cladding"/>
+    </svg>
+    <path d="M2 2h56m6 0h3m242 0h18M2 3v9m346 56v9m-1 80h-13m-296 0H22"
+          fill="none" stroke="#d8c7a9" stroke-width="1.1" opacity=".77"/>
+    <use xlink:href="#fixing" x="8" y="8"/>
+    <use xlink:href="#fixing" x="342" y="8"/>
+    <use xlink:href="#fixing" x="8" y="152"/>
+    <use xlink:href="#fixing" x="342" y="152"/>
+  </g>
+</svg>

@@ -1,1 +1,4 @@
 release/BeamXP-*-windows.zip export-ignore
+assets/forecourt_materials/yughues_hedge/* -text -whitespace
+assets/forecourt_materials/streetlight.dae text eol=lf
+assets/forecourt_materials/broadleaf/trees.dae text eol=lf

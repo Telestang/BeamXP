@@ -7,8 +7,8 @@ from threading import Lock
 from beamxp.core.artifact_lock import preparation_lock
 from beamxp.preview_reuse import metadata_cache, metadata_key
 
-# 2026-12-03: Recompose PBR colour factors and restore authored paint defaults.
-MATERIAL_VERSION = 12
+# 2026-12-08: Rebind duplicate declarations and regenerate scripted plate previews.
+MATERIAL_VERSION = 14
 _ARCHIVES = OrderedDict()
 _ARCHIVE_LOCK = Lock()
 

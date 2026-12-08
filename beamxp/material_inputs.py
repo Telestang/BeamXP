@@ -105,3 +105,16 @@ class MaterialInputs:
                 "size": (pixels.shape[1], pixels.shape[0]), "normal_encoding": encoding}, reload)
 
         return self._once(('pixels', member, identity), load)
+
+    def warning(self, member):
+        from beamxp.preview_warning_textures import MISSING_NORMAL, warning_pixels
+
+        def load():
+            def read():
+                return warning_pixels(self.archive.archive_paths, member)
+
+            pixels = read()
+            return MaterialInput(pixels, {"member": member, "key": self.cache.store_pixels(pixels),
+                "size": (pixels.shape[1], pixels.shape[0]), "normal_encoding": int(member == MISSING_NORMAL)}, read)
+
+        return self._once(('warning', member), load)

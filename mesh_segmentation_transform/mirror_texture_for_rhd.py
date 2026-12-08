@@ -11277,6 +11277,7 @@ def export_parts_preview(
     if not parts:
         raise ValueError("No parts selected for preview export.")
     relief_mser_config = relief_mser_config or DEFAULT_RELIEF_DETECTION_CONFIG
+    from beamxp.core.cache_management import texture_worker_directory
     from beamxp.texture_workers import parallel_preparation_available, texture_executor
 
     # 2026-11-10: A daemon without an app-owned pool remains serial. Pixel
@@ -11604,7 +11605,7 @@ def export_parts_preview(
     if workers > 1:
         # 2026-11-10: Keep extracted mod paths short on Windows. The app also
         # tracks this root so forced preparation shutdown cannot strand it.
-        with tempfile.TemporaryDirectory(prefix="bx-textures-") as pixel_directory, texture_executor(
+        with texture_worker_directory() as pixel_directory, texture_executor(
             ProcessPoolExecutor,
             temporary_directory=pixel_directory,
             max_workers=workers,

@@ -72,6 +72,8 @@ class LayoutMixin:
             top, text="Import Config", command=self._import_config_dialog, state="disabled"
         )
         self.import_config_button.grid(row=0, column=6, sticky="e", padx=(6, 0))
+        self.manage_cache_button = ttk.Button(top, text="Manage Cache", command=self._open_cache_manager)
+        self.manage_cache_button.grid(row=0, column=7, sticky="e", padx=(6, 0))
 
         # Row 1 -- which vehicle, directly under the source buttons.  The
         # thumbnail beside it follows the dropdown highlight, so scrolling the
@@ -85,7 +87,7 @@ class LayoutMixin:
         # 2026-11-14: Keep source, persistent analysis and autosave status on
         # the Model row; the source path clips to leave both statuses visible.
         source_row = ttk.Frame(top)
-        source_row.grid(row=1, column=3, columnspan=4, sticky="ew", padx=(8, 0), pady=(6, 0))
+        source_row.grid(row=1, column=3, columnspan=5, sticky="ew", padx=(8, 0), pady=(6, 0))
         source_row.columnconfigure(0, weight=1)
         ttk.Label(source_row, textvariable=self.source_var, width=1).grid(
             row=0, column=0, sticky="ew")

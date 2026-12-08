@@ -162,6 +162,11 @@ class ConversionPreparer:
             self.cancel()
             self._condition.notify()
 
+    def working_on_projects(self, projects):
+        with self._condition:
+            return any(request is not None and (projects is None or request.context.project_dir in projects)
+                       for request in (self._active, self._pending))
+
     @property
     def closed(self):
         # 2026-11-08: Cancellation is only the start of shutdown. The worker

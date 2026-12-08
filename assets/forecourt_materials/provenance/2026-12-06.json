@@ -1,0 +1,502 @@
+{
+  "checked_on": "2026-12-06",
+  "scope": "BeamXP in-app dealership preview",
+  "bundle_sha256": "13cf992230bcaeaf04870724e1c6c156d31906078adaf4f364bbdf0a21342b72",
+  "licence_evidence": {
+    "poly_haven": {
+      "publisher": "Poly Haven",
+      "licence": "CC0-1.0",
+      "terms": "https://polyhaven.com/license",
+      "observed_text": "Our assets are all licensed as CC0",
+      "dedication": "https://creativecommons.org/publicdomain/zero/1.0/legalcode.en"
+    },
+    "innerscene": {
+      "publisher": "Innerscene",
+      "licence": "CC0-1.0",
+      "observed_text": "Public domain (CC0). Free to use, modify and redistribute for any purpose",
+      "evidence": "Each model page identifies Innerscene as its source and links to the CC0 dedication."
+    }
+  },
+  "downloaded_assets": {
+    "aerial_asphalt_01": {
+      "title": "Aerial Asphalt 01",
+      "contributors": {
+        "Rob Tuytel": "All"
+      },
+      "page": "https://polyhaven.com/a/aerial_asphalt_01",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/aerial_asphalt_01",
+      "files": [
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/aerial_asphalt_01/aerial_asphalt_01_diff_1k.jpg",
+          "publisher_md5": "b41fc0114556f15fe59b260cf0978b89",
+          "bytes": 635143,
+          "verified_source_sha256": "28bfd71288b364f825e0feb750e487410422d80bf3c31d32da01cae3bf085b58",
+          "local_path": "assets/forecourt_materials/aerial_asphalt_01_diff_1k.jpg",
+          "local_sha256": "28bfd71288b364f825e0feb750e487410422d80bf3c31d32da01cae3bf085b58"
+        }
+      ]
+    },
+    "asphalt_track": {
+      "title": "Asphalt Track",
+      "contributors": {
+        "Dimitrios Savva": "All"
+      },
+      "page": "https://polyhaven.com/a/asphalt_track",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/asphalt_track",
+      "files": [
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/asphalt_track/asphalt_track_diff_1k.jpg",
+          "publisher_md5": "92e0682878c39430e521cce235ac1f75",
+          "bytes": 858925,
+          "verified_source_sha256": "05c4e79cd99160075969d37bfc6ef72be262153a410bb45510b2c23f7303894c",
+          "local_path": "assets/forecourt_materials/asphalt_track_diff_1k.jpg",
+          "local_sha256": "05c4e79cd99160075969d37bfc6ef72be262153a410bb45510b2c23f7303894c"
+        },
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/asphalt_track/asphalt_track_nor_gl_1k.jpg",
+          "publisher_md5": "d61d8e22e24ea0e44873b9c9c97d4e0c",
+          "bytes": 832851,
+          "verified_source_sha256": "18caf02427a7cd9cd577ceae5aa9daa7bb3ffba60598e2df8aaf75d1925a8a94",
+          "local_path": "assets/forecourt_materials/asphalt_track_nor_gl_1k.jpg",
+          "local_sha256": "18caf02427a7cd9cd577ceae5aa9daa7bb3ffba60598e2df8aaf75d1925a8a94"
+        }
+      ]
+    },
+    "bitumen": {
+      "title": "Bitumen",
+      "contributors": {
+        "Rob Tuytel": "All"
+      },
+      "page": "https://polyhaven.com/a/bitumen",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/bitumen",
+      "files": [
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/bitumen/bitumen_diff_1k.jpg",
+          "publisher_md5": "1a906cd5bcba943454d6f01065e0b1d9",
+          "bytes": 451335,
+          "verified_source_sha256": "fa09ed33d59c3bb90ef70d36352207e2e1ca5564cfc61295c0124d1a7d785808",
+          "local_path": "assets/forecourt_materials/bitumen_diff_1k.jpg",
+          "local_sha256": "fa09ed33d59c3bb90ef70d36352207e2e1ca5564cfc61295c0124d1a7d785808"
+        }
+      ]
+    },
+    "box_profile_metal_sheet": {
+      "title": "Box Profile Metal Sheet",
+      "contributors": {
+        "Amal Kumar": "All"
+      },
+      "page": "https://polyhaven.com/a/box_profile_metal_sheet",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/box_profile_metal_sheet",
+      "files": [
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/box_profile_metal_sheet/box_profile_metal_sheet_diff_1k.jpg",
+          "publisher_md5": "478efb2f3594434ac12eeaad9096cf67",
+          "bytes": 346711,
+          "verified_source_sha256": "c2c3643bb2e07554f805f56525ec2ffbc23117be95e324af46ac98f56fa7961f",
+          "local_path": "assets/forecourt_materials/box_profile_metal_sheet_diff_1k.jpg",
+          "local_sha256": "c2c3643bb2e07554f805f56525ec2ffbc23117be95e324af46ac98f56fa7961f"
+        },
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/box_profile_metal_sheet/box_profile_metal_sheet_nor_gl_1k.jpg",
+          "publisher_md5": "ac870b33c1f09ae1b95b550a07a30f10",
+          "bytes": 550993,
+          "verified_source_sha256": "9cc5ca3135164dbc4eef21cf12ea488b02ce7ec252dc2b803be14eb7c3719fcb",
+          "local_path": "assets/forecourt_materials/box_profile_metal_sheet_nor_gl_1k.jpg",
+          "local_sha256": "9cc5ca3135164dbc4eef21cf12ea488b02ce7ec252dc2b803be14eb7c3719fcb"
+        }
+      ]
+    },
+    "brick_wall_11": {
+      "title": "Brick Wall 11",
+      "contributors": {
+        "Rob Tuytel": "All"
+      },
+      "page": "https://polyhaven.com/a/brick_wall_11",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/brick_wall_11",
+      "files": [
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/brick_wall_11/brick_wall_11_diff_1k.jpg",
+          "publisher_md5": "d08e7f1bb03792245125d258e5d3666f",
+          "bytes": 817558,
+          "verified_source_sha256": "af3b21728bc0ab2ad2e5166e22ca8ece9b1caed3d5bec883f936ad7ea482992c",
+          "local_path": "assets/forecourt_materials/brick_wall_11_diff_1k.jpg",
+          "local_sha256": "af3b21728bc0ab2ad2e5166e22ca8ece9b1caed3d5bec883f936ad7ea482992c"
+        },
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/brick_wall_11/brick_wall_11_nor_gl_1k.jpg",
+          "publisher_md5": "06df4d294493aabd154ab29dc8eaa6b1",
+          "bytes": 936927,
+          "verified_source_sha256": "e095dd2cf9069e1e01c8a1cf24fc9a7e5da4abbd93e9df8fd6292ab096d70047",
+          "local_path": "assets/forecourt_materials/brick_wall_11_nor_gl_1k.jpg",
+          "local_sha256": "e095dd2cf9069e1e01c8a1cf24fc9a7e5da4abbd93e9df8fd6292ab096d70047"
+        }
+      ]
+    },
+    "concrete_floor_01": {
+      "title": "Concrete Floor 01",
+      "contributors": {
+        "Rob Tuytel": "All"
+      },
+      "page": "https://polyhaven.com/a/concrete_floor_01",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/concrete_floor_01",
+      "files": [
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/concrete_floor_01/concrete_floor_01_diff_1k.jpg",
+          "publisher_md5": "187065cfc20a35eb421eac6d4f38c58f",
+          "bytes": 755740,
+          "verified_source_sha256": "db7c800f1464359b5f359fc743e82ac51b34e014fdfd53844f4af34bb1949229",
+          "local_path": "assets/forecourt_materials/concrete_floor_01_diff_1k.jpg",
+          "local_sha256": "db7c800f1464359b5f359fc743e82ac51b34e014fdfd53844f4af34bb1949229"
+        }
+      ]
+    },
+    "corrugated_iron": {
+      "title": "Corrugated Iron",
+      "contributors": {
+        "Jenelle van Heerden": "Processing",
+        "Dimitrios Savva": "Photography"
+      },
+      "page": "https://polyhaven.com/a/corrugated_iron",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/corrugated_iron",
+      "files": [
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/corrugated_iron/corrugated_iron_diff_1k.jpg",
+          "publisher_md5": "fabb629c5ad6f427e6862bb4043564bd",
+          "bytes": 719557,
+          "verified_source_sha256": "7f3649dd0d056a55a910146f09b1d5298370696a90f511a255fb4c5715bb4b58",
+          "local_path": "assets/forecourt_materials/corrugated_iron_diff_1k.jpg",
+          "local_sha256": "7f3649dd0d056a55a910146f09b1d5298370696a90f511a255fb4c5715bb4b58"
+        },
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/corrugated_iron/corrugated_iron_nor_gl_1k.jpg",
+          "publisher_md5": "02249d61a2b1839552938f35a20d075a",
+          "bytes": 755185,
+          "verified_source_sha256": "e98b839ae681ba929eb80f07348c70d0731b48239abe69268effab18420cd271",
+          "local_path": "assets/forecourt_materials/corrugated_iron_nor_gl_1k.jpg",
+          "local_sha256": "e98b839ae681ba929eb80f07348c70d0731b48239abe69268effab18420cd271"
+        }
+      ]
+    },
+    "dark_brick_wall": {
+      "title": "Dark Brick Wall",
+      "contributors": {
+        "Dario Barresi": "Processing",
+        "Dimitrios Savva": "Photography"
+      },
+      "page": "https://polyhaven.com/a/dark_brick_wall",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/dark_brick_wall",
+      "files": [
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/dark_brick_wall/dark_brick_wall_diff_1k.jpg",
+          "publisher_md5": "b1e82a72dddf31ae97c3b0b8fab0e690",
+          "bytes": 917619,
+          "verified_source_sha256": "5ec2718d497fadae9492d0b6977a1de3f0867c9ccbf65a835f9bbe48d632a228",
+          "local_path": "assets/forecourt_materials/dark_brick_wall_diff_1k.jpg",
+          "local_sha256": "5ec2718d497fadae9492d0b6977a1de3f0867c9ccbf65a835f9bbe48d632a228"
+        },
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/dark_brick_wall/dark_brick_wall_nor_gl_1k.jpg",
+          "publisher_md5": "656efc89b0c03084add1042cb77362ac",
+          "bytes": 1327208,
+          "verified_source_sha256": "89b4b43655f87ca41734021986ff6261b41e624108eeb17ac24ea67593cb5858",
+          "local_path": "assets/forecourt_materials/dark_brick_wall_nor_gl_1k.jpg",
+          "local_sha256": "89b4b43655f87ca41734021986ff6261b41e624108eeb17ac24ea67593cb5858"
+        }
+      ]
+    },
+    "factory_brick": {
+      "title": "Factory Brick",
+      "contributors": {
+        "Rob Tuytel": "All"
+      },
+      "page": "https://polyhaven.com/a/factory_brick",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/factory_brick",
+      "files": [
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/factory_brick/factory_brick_diff_1k.jpg",
+          "publisher_md5": "bc502c7667ac15f641c57e18bd725cce",
+          "bytes": 1018112,
+          "verified_source_sha256": "3de1dbf92a786ce7785bac87447961f496404cb4f76dc80510f6e967e6577e6a",
+          "local_path": "assets/forecourt_materials/factory_brick_diff_1k.jpg",
+          "local_sha256": "3de1dbf92a786ce7785bac87447961f496404cb4f76dc80510f6e967e6577e6a"
+        },
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/factory_brick/factory_brick_nor_gl_1k.jpg",
+          "publisher_md5": "fba45dbffac876040ceadfcf82207f68",
+          "bytes": 1057278,
+          "verified_source_sha256": "7bb81d1b359f260094faa6afc31454602a912b3aa7d8c08842680459ed3029fc",
+          "local_path": "assets/forecourt_materials/factory_brick_nor_gl_1k.jpg",
+          "local_sha256": "7bb81d1b359f260094faa6afc31454602a912b3aa7d8c08842680459ed3029fc"
+        }
+      ]
+    },
+    "painted_metal_shutter": {
+      "title": "Painted Metal Shutter",
+      "contributors": {
+        "Dario Barresi": "Baking",
+        "Rico Cilliers": "Processing",
+        "Charlotte Baglioni": "Photography"
+      },
+      "page": "https://polyhaven.com/a/painted_metal_shutter",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/painted_metal_shutter",
+      "files": [
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/painted_metal_shutter/painted_metal_shutter_diff_1k.jpg",
+          "publisher_md5": "b2b648a56ca737d51999525e857f499a",
+          "bytes": 627333,
+          "verified_source_sha256": "278394aabcb5a5bd560d9904358682acc5af23666b22bd1f12558789da4aa4d2",
+          "local_path": "assets/forecourt_materials/painted_metal_shutter_diff_1k.jpg",
+          "local_sha256": "278394aabcb5a5bd560d9904358682acc5af23666b22bd1f12558789da4aa4d2"
+        },
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/painted_metal_shutter/painted_metal_shutter_nor_gl_1k.jpg",
+          "publisher_md5": "a18c51114f00627f9e48254e870ceb91",
+          "bytes": 730726,
+          "verified_source_sha256": "7545d778669c55e3e9bdc89355ce7190077c3ffdfb324e988ff9803a5bae5a46",
+          "local_path": "assets/forecourt_materials/painted_metal_shutter_nor_gl_1k.jpg",
+          "local_sha256": "7545d778669c55e3e9bdc89355ce7190077c3ffdfb324e988ff9803a5bae5a46"
+        }
+      ]
+    },
+    "plastered_wall_02": {
+      "title": "Plastered Wall 02",
+      "contributors": {
+        "Charlotte Baglioni": "All"
+      },
+      "page": "https://polyhaven.com/a/plastered_wall_02",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/plastered_wall_02",
+      "files": [
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/plastered_wall_02/plastered_wall_02_diff_1k.jpg",
+          "publisher_md5": "3ca0d02e87ad5c6eb21efa4b05b7748e",
+          "bytes": 436395,
+          "verified_source_sha256": "0a316ffd3f953a902325c06afb5a5863bbf71d13a353f9d85378562adca79603",
+          "local_path": "assets/forecourt_materials/plastered_wall_02_diff_1k.jpg",
+          "local_sha256": "0a316ffd3f953a902325c06afb5a5863bbf71d13a353f9d85378562adca79603"
+        },
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/plastered_wall_02/plastered_wall_02_nor_gl_1k.jpg",
+          "publisher_md5": "5419137dd937f95a849b884258fb8bb5",
+          "bytes": 960241,
+          "verified_source_sha256": "0f1b4ea0c4707ea133f133c020923bddd8610a43a153281dad15d49f39ad9624",
+          "local_path": "assets/forecourt_materials/plastered_wall_02_nor_gl_1k.jpg",
+          "local_sha256": "0f1b4ea0c4707ea133f133c020923bddd8610a43a153281dad15d49f39ad9624"
+        }
+      ]
+    },
+    "red_brick": {
+      "title": "Red Brick",
+      "contributors": {
+        "Rob Tuytel": "All"
+      },
+      "page": "https://polyhaven.com/a/red_brick",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/red_brick",
+      "files": [
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/4k/red_brick/red_brick_diff_4k.jpg",
+          "publisher_md5": "a4668c67511593c90f45ef282d50ac85",
+          "bytes": 13380210,
+          "verified_source_sha256": "85b7a5eadd14766126069a6ee0033873cbe96a4a09246e8d21226613028b739c",
+          "source_member": "textures/red_brick_diff_4k.jpg",
+          "transformation": "Downsampled and saved as a 1K JPEG by BeamXP.",
+          "local_path": "assets/forecourt_materials/red_brick_diff_1k.jpg",
+          "local_sha256": "db1d22e57c8ad9745b0fa8a20abd6d3f4007ae92faf8d384bfa91a053a60232d"
+        },
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/exr/4k/red_brick/red_brick_nor_gl_4k.exr",
+          "publisher_md5": "e408acd71adb2cafd75eedea7cd59511",
+          "bytes": 33323377,
+          "verified_source_sha256": "df31f41ebf211789d8ff27c92dd866681639ad6ff7ece8100109a94cbc5f0eae",
+          "source_member": "textures/red_brick_nor_gl_4k.exr",
+          "transformation": "Downsampled and saved as a 1K JPEG by BeamXP.",
+          "local_path": "assets/forecourt_materials/red_brick_nor_gl_1k.jpg",
+          "local_sha256": "c148b067671940f68a0a856e1c80c2ca51e5bcde483ef76c48bc792aa31c3f88"
+        }
+      ],
+      "supplied_archive": "red_brick_4k.blend.zip",
+      "supplied_archive_sha256": "35a454bbc673cc4c598244700d9e89c2752bc481662fd8de16f411c306b8977f"
+    },
+    "worn_shutter": {
+      "title": "Worn Shutter",
+      "contributors": {
+        "Dimitrios Savva": "All"
+      },
+      "page": "https://polyhaven.com/a/worn_shutter",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/worn_shutter",
+      "files": [
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/worn_shutter/worn_shutter_diff_1k.jpg",
+          "publisher_md5": "c6acc47a7bf04379cbf779d64aac8c3b",
+          "bytes": 560285,
+          "verified_source_sha256": "1e1a84c4f2ce5d005c9c3e8860d23370e2ad6dcc4040cd972803ad700e516a08",
+          "local_path": "assets/forecourt_materials/worn_shutter_diff_1k.jpg",
+          "local_sha256": "1e1a84c4f2ce5d005c9c3e8860d23370e2ad6dcc4040cd972803ad700e516a08"
+        },
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/worn_shutter/worn_shutter_nor_gl_1k.jpg",
+          "publisher_md5": "77ea82308a69cfefeb9b42ef55d34179",
+          "bytes": 717669,
+          "verified_source_sha256": "924e3948a4f654322ddb595b9abca4b0b491d70fd69453f479c108d5ac815c93",
+          "local_path": "assets/forecourt_materials/worn_shutter_nor_gl_1k.jpg",
+          "local_sha256": "924e3948a4f654322ddb595b9abca4b0b491d70fd69453f479c108d5ac815c93"
+        }
+      ]
+    },
+    "yellow_brick": {
+      "title": "Yellow Brick",
+      "contributors": {
+        "Rob Tuytel": "All"
+      },
+      "page": "https://polyhaven.com/a/yellow_brick",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/yellow_brick",
+      "files": [
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/yellow_brick/yellow_brick_diff_1k.jpg",
+          "publisher_md5": "8ba32b1b8ad1fd25f083354ca70d06d6",
+          "bytes": 1176449,
+          "verified_source_sha256": "babf44008391330321730aed4334d4d9c9de35af6b2e50c4bac0ffaf384a36df",
+          "local_path": "assets/forecourt_materials/yellow_brick_diff_1k.jpg",
+          "local_sha256": "babf44008391330321730aed4334d4d9c9de35af6b2e50c4bac0ffaf384a36df"
+        },
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/yellow_brick/yellow_brick_nor_gl_1k.jpg",
+          "publisher_md5": "28fcb48fc5b4030cbf730bea81891e87",
+          "bytes": 930252,
+          "verified_source_sha256": "f0b1ed10580c98b5bd84f87864732a91a61e66b1e9c60241831e361c0a5a21cb",
+          "local_path": "assets/forecourt_materials/yellow_brick_nor_gl_1k.jpg",
+          "local_sha256": "f0b1ed10580c98b5bd84f87864732a91a61e66b1e9c60241831e361c0a5a21cb"
+        }
+      ]
+    },
+    "poly_haven_studio": {
+      "title": "Poly Haven Studio",
+      "contributors": {
+        "Greg Zaal": "All"
+      },
+      "page": "https://polyhaven.com/a/poly_haven_studio",
+      "licence_evidence": "poly_haven",
+      "file_catalogue": "https://api.polyhaven.com/files/poly_haven_studio",
+      "files": [
+        {
+          "download": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/poly_haven_studio_2k.hdr",
+          "publisher_md5": "38ea0ff2dbf4b4c7a272106bc0e89f7a",
+          "bytes": 6602301,
+          "verified_source_sha256": "65ffbd4ffdce0914d61e5c28e078a14491a973cdbebbd82fc3c47b30153955b5",
+          "use": "Office panorama used in the reception glass composite."
+        }
+      ]
+    }
+  },
+  "innerscene_models": [
+    {
+      "source_page": "https://www.innerscene.com/tools/library/3d-parts/obscure-glass-casement-window-600-x-1200-white-upvc-1b6c8988",
+      "licence_evidence": "innerscene",
+      "downloaded_as": "reception-casement.glb",
+      "local_sha256": "256c9e54a4a74a2b4760a4d7cd0dd720027be6227fa1a297b5058b3887c28b83"
+    },
+    {
+      "source_page": "https://www.innerscene.com/tools/library/3d-parts/outside-access-lever-with-key-cylinder-040d887b",
+      "licence_evidence": "innerscene",
+      "downloaded_as": "reception-lever.glb",
+      "local_sha256": "3bcaa28f5c5a1fd94761b50414c1a252dbe1503d770ea50878841c207ce22de0"
+    }
+  ],
+  "archives": {
+    "map": {
+      "file": "Perryngton.zip",
+      "sha256": "29f436eeb64a21a793014ec87f061615f952053057a35e9937a7a151a3e00703",
+      "author_credit": "Xertyk",
+      "credit_location": "levels/perryngton/info.json, authors",
+      "public_release_thread": "https://www.beamng.com/threads/0-40-perryngton-uk-v1-4.107929/",
+      "permission_status": "Pending. Ashley reported on 2026-12-06 that the original author would consider permission. Scope, conditions and redistribution grant unconfirmed. Individual upstream contributors are unverified."
+    },
+    "add-on": {
+      "file": "beamxp_automotive_perryngton.zip",
+      "sha256": "afc88001f098a883bc15e6419896140f8224d0cf47050319686ed94abe3b3c7d",
+      "basis": "Project sign artwork, and earlier user-reported permission to use the BeamXP add-on location in the preview. Any written grant and wider scope remain unverified."
+    }
+  },
+  "composites": {
+    "assets/unit_404_front.webp": {
+      "parents": [
+        "assets/unit_404_cladding.jpg",
+        "assets/unit_404_signs.svg"
+      ],
+      "process": "Rasterised SVG sign lettering and letting board composited over the edited shopfront. System fonts named in the SVG; font binaries are not in this texture.",
+      "sha256": "ac7e97c3c0c9c7a2b376843491b0c319aff8baabbbc5bbb33eb3d8ddbcc70ef3"
+    },
+    "assets/unit_404_cladding.jpg": {
+      "parents": [
+        "map:levels/perryngton/art/shapes/customobjects/factory2/wall_2_1.jpg"
+      ],
+      "process": "Image-assisted edit using the map shopfront as reference and UV guide. Paint and repairs preserve the openings and silhouette. Reference-dependent.",
+      "sha256": "3232d15b2050ee2d584d6b88bc5cc0a4e345b16f665b376fc382b1a15d091f2b"
+    },
+    "assets/unit_404_signs.svg": {
+      "parents": [
+        "assets/unit_404_cladding.jpg"
+      ],
+      "process": "Project-authored vector text and sign design. The complete SVG also references the background JPEG. The text and letting-board elements can be transferred separately.",
+      "sha256": "ab4cb58c49b2e508a7f5cb1994d53a13751908736cf1490b787ef2126c3fc7a8"
+    },
+    "assets/forecourt_materials/reception_joinery.jpg": {
+      "parents": [
+        "poly_haven_studio",
+        "authoring:reception-court-reflection.jpg"
+      ],
+      "process": "Interior panorama, synthetic blinds and material swatches, plus a 30% contribution from a blurred rendered view of this dealership in the glazing.",
+      "sha256": "0d957cc449d119fba75beadb239c08763aa0ea346c4f807fdf8e46e0f5201dcc"
+    },
+    "assets/forecourt_materials/reception_joinery.dae": {
+      "parents": [
+        "reception-casement.glb",
+        "reception-lever.glb"
+      ],
+      "process": "Casement frame and reduced exterior lever fitted in metres; door leaf and other joinery modelled for the opening. Geometry uses a separate JPEG atlas.",
+      "sha256": "eb5f4aca68b0ec5ebc1ba9c242af2d6b8b629db2e7065f89f3d729f1ae7d8d2b"
+    },
+    "add-on:art/shapes/beamxp_automotive/fascia.color.dds": {
+      "parents": [
+        "Screenshots/beamxp_logo.png"
+      ],
+      "process": "BeamXP sign generator used the supplied logo, rasterised Arial Narrow Bold Italic lettering and procedural weathering.",
+      "sha256": "327f1e05e19406f23f07258b9811d28ed02b1dff26e79b9e41317fafd7194738"
+    },
+    "add-on:art/shapes/beamxp_automotive/reception.color.dds": {
+      "parents": [],
+      "process": "BeamXP sign generator drew the board and fixings with rasterised Arial Bold lettering and procedural weathering.",
+      "sha256": "abc5c79941df3faacf18ed27d21f96b6bb391bb8dfc86d12489a4b101e4c7755"
+    }
+  },
+  "authoring_evidence": {
+    "Screenshots/beamxp_logo.png": "369242cc427a7d80fe46bffcbb789b4d94b626118bb8b647046c24707a3f797d",
+    "reception-court-reflection.jpg": "f93662aea624cb2acc8c19ae9ffa638cd48a42afc68fb2208a0696e5d092fecd",
+    "reception-pano-full.png": "2b412c2306d3a2a430cb82bb8b46902e59238ee9a33d7bd6b73631ae52d0c962"
+  },
+  "texture_inventory_sha256_lf": "51b80f2e77e6e35980233742d76ae5f4a8109fc931fb724f1f44c98294fb4733",
+  "authoring_snapshot": {
+    "file": "authoring-2026-12-06.zip",
+    "sha256": "400f6b13ea59c5bff14d5024ca543a3b72e50f07198c10164d53ff63047224e9",
+    "members": {
+      "unit404-art-prompt.txt": "643c8731eccf11cc0c2a6e4951a992a4b7b8d4822dc7dc40b591da5a35c00b75",
+      "unit404-wall-repair-prompt.txt": "edb0b1fefb1fc810ad238a568211ff22e72cae62dcdfdd7ef01290c13092c28e",
+      "author_reception.py": "33052dbaf904829f889cca8cbc35683bb76a4b89f24be8a3e91a236c87398719",
+      "artwork.py": "a2efa7251fdc46b0ec6056876dde2aab8db6a0197b2885e18ce4a5ac8a6e9aa1",
+      "perryngton_forecourt.textures.json": "51b80f2e77e6e35980233742d76ae5f4a8109fc931fb724f1f44c98294fb4733"
+    }
+  }
+}

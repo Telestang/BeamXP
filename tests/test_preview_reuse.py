@@ -417,7 +417,7 @@ def test_cross_config_source_rasters_follow_resolved_materials_and_mount_content
     cache = DecodedTextureCache(tmp_path / 'pixels')
     compose = Mock(wraps=preview_materials.compose_material)
     monkeypatch.setattr(preview_materials, 'compose_material', compose)
-    monkeypatch.setattr(assets, '_material_alias_groups_for_part', lambda loaded, part: ((part.key,),))
+    monkeypatch.setattr(assets, '_material_alias_groups_for_part', lambda loaded, part, *_: ((part.key,),))
     scan = Mock(side_effect=lambda: assets.scan_vehicle_archive(path, include_surface_materials=True,
                                                                 workspace=tmp_path / 'index'))
     def visit(config, color):
