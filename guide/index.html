@@ -53,6 +53,7 @@
         </ol>
         <h2 class="reference-heading">Feature reference</h2>
         <ul class="reference-links">
+          <li><a href="#renderer">Use the in-app renderer</a></li>
           <li><a href="#transforms">Meshes and triggers</a></li>
           <li><a href="#hotkeys">Keyboard shortcuts</a></li>
           <li><a href="#offsets">Placement offsets</a></li>
@@ -115,7 +116,7 @@
               <img src="images/percheron-untextured.webp" width="942" height="579" loading="lazy" alt="Percheron exterior with coloured mesh transforms and red trigger outlines on the cab.">
               <figcaption>Choose <strong>Show</strong> in the Triggers panel to see the clickable areas. Red marks a trigger that stays in its original position. That may be exactly right for a door handle. A switch that moved across the cab should still have a trigger over it.</figcaption>
           </figure>
-          <p>Only change parts that need attention. Use the <a href="#hotkeys">transform reference</a> to decide whether a part should move, mirror, swap with its counterpart or stay where it is. Use <a href="#offsets">offsets</a> for fine adjustments and <a href="#textures">textured preview modes</a> to check lettering and lights. Show the triggers to check interactive controls. If you’re converting several configurations, inspect the different interiors and optional parts too.</p>
+          <p>Only change parts that need attention. Use the <a href="#hotkeys">transform reference</a> to decide whether a part should move, mirror, swap with its counterpart or stay where it is. Use <a href="#offsets">offsets</a> for fine adjustments and the <a href="#renderer">in-app renderer</a> to check lettering and lights. Show the triggers to check interactive controls. If you’re converting several configurations, inspect the different interiors and optional parts too.</p>
           <p>If everything looks right, you’re ready to build. More involved changes, such as <a href="#pipes">rerouting an exhaust</a>, are covered separately below; they are not routine steps for every conversion.</p>
         </section>
         <section class="step" id="drive">
@@ -129,15 +130,42 @@
           <aside class="note"><strong>On Windows</strong> you can choose <strong>eXPort Vehicle + Test</strong> instead. BeamXP installs the ZIP and launches the selected trim on Gridmap V2 in a temporary game profile. On Linux, use <strong>eXPort Vehicle</strong> and launch the game yourself.</aside>
           <p>From the driver’s seat, check the steering, instruments, pedals, mirrors and interactive controls. Each click target should sit over its control and operate the expected side. Check lighting, including the dipped-beam pattern for the intended market, and test configurations with different fitted parts. Take the vehicle for a drive. If something needs adjusting, return to the same trim in BeamXP, change the mesh or trigger, and build again.</p>
         </section>
-        <section class="step" id="transforms">
+        <section class="step" id="renderer">
           <p class="eyebrow reference-label">Feature reference</p>
+          <header class="step-heading"><h2>Use the in-app renderer</h2></header>
+          <p>Open a vehicle and choose the trim under <strong>Build Settings → Config</strong>. Above the vehicle preview, open the dropdown that reads <strong>Untextured</strong> and choose <strong>Ignition off</strong>. The vehicle appears on the forecourt in daylight. Watch the texture count beneath the preview while its materials load.</p>
+          <h3>Frame the part you want to inspect</h3>
+          <p>Left-drag to orbit, right- or middle-drag to pan, and scroll to zoom. To see a dashboard detail, select its mesh in the preview or the <strong>Mesh Transforms</strong> table and click <strong>Focus</strong>. Tick <strong>Original layout</strong> to see the stock part from the same angle. Clear it to see the conversion. <strong>Reset</strong> frames the visible vehicle again.</p>
+          <p>Tick <strong>JBeam / Nodes</strong> to inspect the structure beneath the bodywork. Clear it when you want to judge paint, glass or lighting.</p>
+          <h3>Choose a lighting state</h3>
+          <p>Use the preview dropdown or press a number key. If you’re typing in a search or offset field, click the preview first.</p>
+          <table>
+            <caption class="sr-only">Preview shortcuts and what to inspect in each state</caption>
+            <thead><tr><th scope="col">Key</th><th scope="col">Preview state</th><th scope="col">What to check</th></tr></thead>
+            <tbody>
+              <tr><td><kbd>1</kbd></td><th scope="row">Untextured</th><td>Use the transform colours to check which parts moved or mirrored.</td></tr>
+              <tr><td><kbd>2</kbd></td><th scope="row">Ignition off</th><td>Check materials in daylight. Zoom in on switch lettering and instrument faces.</td></tr>
+              <tr><td><kbd>3</kbd></td><th scope="row">Ignition on</th><td>Check illuminated instruments and supported dashboard screens in daylight.</td></tr>
+              <tr><td><kbd>4</kbd></td><th scope="row">Sidelights</th><td>Under heavy cloud, orbit the car to inspect its front and rear position lamps.</td></tr>
+              <tr><td><kbd>5</kbd></td><th scope="row">Headlights</th><td>In the moonlit scene, look from behind the car to see where the dipped beams fall. Toggle <strong>Original layout</strong> to compare their cut-off.</td></tr>
+              <tr><td><kbd>6</kbd></td><th scope="row">High beam</th><td>Keep the same camera angle and compare the reach and spread of the full beams with the dipped pattern.</td></tr>
+            </tbody>
+          </table>
+          <figure class="ui-shot">
+            <img src="images/ardente-dipped-beams.jpg" width="1920" height="1080" loading="lazy" alt="Rear view of the Ardente in BeamXP. Its dipped headlights light the tarmac and the lower part of the building ahead.">
+            <figcaption>From behind the Ardente you can see the dipped beams on the forecourt and the lamps above the rear number plate.</figcaption>
+          </figure>
+          <h3>Go fullscreen and save a clean screenshot</h3>
+          <p>Move the BeamXP window to the monitor you want, then click <strong>Fullscreen</strong> or press <kbd>F11</kbd>. You can still move the camera, switch lighting and compare layouts. Press <kbd>Esc</kbd> or <kbd>F11</kbd> to return to the editor.</p>
+          <p>Press <kbd>F12</kbd> in either view to save a PNG at the monitor’s full resolution. BeamXP leaves the toolbar, selection outlines and inspection overlays out of the image. The save notice shows the path in your <strong>Pictures/BeamXP</strong> folder. The filename includes the lighting state and layout, so you can tell two comparison shots apart.</p>
+        </section>
+        <section class="step" id="transforms">
           <header class="step-heading"><h2>Edit meshes and triggers</h2></header>
           <p>Choose a transformation according to what the part needs to do in the converted vehicle, not just where it needs to go. For example, a steering wheel should move without reversing its buttons, while an asymmetric dashboard needs to be reflected to fit the other side of the cabin.</p>
           <p>A <strong>mesh</strong> is a visible part. A <strong>trigger</strong> is the clickable area that operates a control in game. Choose <strong>Show</strong> in the Triggers panel to see the boxes. Click a mesh or a box in the preview to select its table row. You can also click its name in <strong>Mesh Transforms</strong> or <strong>Triggers</strong>.</p>
           <p><strong>Ctrl+click works across both tables and in the preview.</strong> Click a switch mesh, hold <kbd>Ctrl</kbd> and click its bezel and its trigger box. Release Ctrl and press <kbd>W</kbd> to move all three together. Ctrl+click a selected item to remove just that item. Click empty preview space to clear the selection.</p>
           <h3 id="hotkeys">Keyboard shortcuts</h3>
-          <p>Press <kbd>F11</kbd> to toggle the fullscreen preview or <kbd>Esc</kbd> to return to the conversion interface. Camera controls and <strong>Original layout</strong> work in both views. Press <kbd>F12</kbd> to save the scene at your monitor&rsquo;s full resolution in <strong>Pictures/BeamXP</strong>. The PNG excludes controls, selections and inspection overlays.</p>
-          <p>Choose a preview state with <kbd>1</kbd> (Untextured), <kbd>2</kbd> (Ignition off), <kbd>3</kbd> (Ignition on), <kbd>4</kbd> (Sidelights), <kbd>5</kbd> (Headlights, dipped) or <kbd>6</kbd> (High beam).</p>
+          <p>For lighting, fullscreen and screenshot shortcuts, see <a href="#renderer">Use the in-app renderer</a>.</p>
           <div class="table-scroll">
             <table class="hotkeys">
               <caption>Shortcuts for the selected rows</caption>
