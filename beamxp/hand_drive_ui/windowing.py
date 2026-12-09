@@ -171,38 +171,8 @@ class WindowingMixin:
                 self.geometry(f"{self.winfo_screenwidth()}x{self.winfo_screenheight()}+0+0")
 
     def _current_monitor_work_area(self) -> tuple[int, int, int, int]:
-        if sys.platform == "win32":
-            try:
-                import ctypes
-                from ctypes import wintypes
-
-                class RECT(ctypes.Structure):
-                    _fields_ = (
-                        ("left", wintypes.LONG),
-                        ("top", wintypes.LONG),
-                        ("right", wintypes.LONG),
-                        ("bottom", wintypes.LONG),
-                    )
-
-                class MONITORINFO(ctypes.Structure):
-                    _fields_ = (
-                        ("cbSize", wintypes.DWORD),
-                        ("rcMonitor", RECT),
-                        ("rcWork", RECT),
-                        ("dwFlags", wintypes.DWORD),
-                    )
-
-                monitor = ctypes.windll.user32.MonitorFromWindow(self.winfo_id(), 2)
-                info = MONITORINFO()
-                info.cbSize = ctypes.sizeof(MONITORINFO)
-                if monitor and ctypes.windll.user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
-                    work = info.rcWork
-                    return work.left, work.top, work.right, work.bottom
-            except Exception:
-                pass
-        left = self.winfo_vrootx()
-        top = self.winfo_vrooty()
-        return left, top, left + self.winfo_vrootwidth(), top + self.winfo_vrootheight()
+        from beamxp.preview_window import monitor_bounds
+        return monitor_bounds(self, work_area=True)
 
     def _place_modal_on_app_monitor(self, modal: tk.Toplevel) -> None:
         self.update_idletasks()

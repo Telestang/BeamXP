@@ -37,11 +37,12 @@ def shared_delta(core, conversion, payload):
     return payload.get('pose_auto_delta_magnitude')
 
 
-def display_layout_edited(payload, changed):
-    # 2026-12-02: An edit to the host can reposition an otherwise unedited
-    # overlay. Let the fitted assembly worker update both together.
-    affected = payload.get('display_layout_meshes', ())
-    return bool(affected) and any(key.split('@@', 1)[0] in affected for key in changed)
+def fitted_mount_edited(payload, changed):
+    # 2026-12-08: A host edit can also move its display overlay or light
+    # projector. The fitted assembly worker updates their transforms together.
+    affected = set(payload.get('display_layout_meshes', ()))
+    affected.update(payload.get('projector_mount_meshes', ()))
+    return any(key.split('@@', 1)[0] in affected for key in changed)
 
 
 def mesh_transform(core, context, conversion, payload, mesh, mode, stock):
@@ -106,7 +107,7 @@ def transform_scene(core, context, scene, snapshot):
                 or right.get('mirrorSource') or right.get('includeChildren')):
             return None
         changed[mesh] = modes
-    if display_layout_edited(scene.texture_payload, changed) or set(changed) & set(getattr(scene, 'pose_raw_meshes', ())):
+    if fitted_mount_edited(scene.texture_payload, changed) or set(changed) & set(getattr(scene, 'pose_raw_meshes', ())):
         return None
     scoped_meshes = {key.split("@@", 1)[0] for key in scoped}
     if scoped_meshes & (set(getattr(scene, 'pose_raw_meshes', ())) | set(getattr(scene, 'corrected_geometry_meshes', ()))):

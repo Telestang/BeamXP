@@ -122,11 +122,11 @@
           <header class="step-heading"><span class="number" aria-hidden="true">05</span><h2>Build and test your conversion</h2></header>
           <p>When the preview looks right, let BeamXP generate the mod. Before building, you can choose a registration and licence plate design in <strong>Build Settings</strong> to suit your intended market. These are optional finishing touches, not part of changing the driving position.</p>
           <ol class="instructions">
-            <li>Choose <strong>Build + Install</strong>. Build time depends on the vehicle, the number of selected configurations and the corrections required.</li>
+            <li>Choose <strong>eXPort Vehicle</strong>. Build time depends on the vehicle, the number of selected configurations and the corrections required.</li>
             <li>Wait for <strong>Built and installed</strong> in the status bar. It gives the path to the generated mod ZIP. If a <strong>Build review</strong> opens, choose <strong>Open report</strong> to see what to check in game.</li>
             <li>Open BeamNG.drive’s vehicle selector and choose the <strong>original vehicle model</strong>. Find your trim with <strong>RHD</strong> or <strong>LHD</strong> at the end of its name. Spawn it, switch to the driver’s camera, and check your view, mirrors and controls.</li>
           </ol>
-          <aside class="note"><strong>On Windows</strong> you can choose <strong>Build+Install+Test</strong> instead. BeamXP installs the ZIP and launches the selected trim on Gridmap V2 in a temporary game profile. On Linux, use <strong>Build + Install</strong> and launch the game yourself.</aside>
+          <aside class="note"><strong>On Windows</strong> you can choose <strong>eXPort Vehicle + Test</strong> instead. BeamXP installs the ZIP and launches the selected trim on Gridmap V2 in a temporary game profile. On Linux, use <strong>eXPort Vehicle</strong> and launch the game yourself.</aside>
           <p>From the driver’s seat, check the steering, instruments, pedals, mirrors and interactive controls. Each click target should sit over its control and operate the expected side. Check lighting, including the dipped-beam pattern for the intended market, and test configurations with different fitted parts. Take the vehicle for a drive. If something needs adjusting, return to the same trim in BeamXP, change the mesh or trigger, and build again.</p>
         </section>
         <section class="step" id="transforms">
@@ -136,6 +136,8 @@
           <p>A <strong>mesh</strong> is a visible part. A <strong>trigger</strong> is the clickable area that operates a control in game. Choose <strong>Show</strong> in the Triggers panel to see the boxes. Click a mesh or a box in the preview to select its table row. You can also click its name in <strong>Mesh Transforms</strong> or <strong>Triggers</strong>.</p>
           <p><strong>Ctrl+click works across both tables and in the preview.</strong> Click a switch mesh, hold <kbd>Ctrl</kbd> and click its bezel and its trigger box. Release Ctrl and press <kbd>W</kbd> to move all three together. Ctrl+click a selected item to remove just that item. Click empty preview space to clear the selection.</p>
           <h3 id="hotkeys">Keyboard shortcuts</h3>
+          <p>Press <kbd>F11</kbd> to toggle the fullscreen preview or <kbd>Esc</kbd> to return to the conversion interface. Camera controls and <strong>Original layout</strong> work in both views. Press <kbd>F12</kbd> to save the scene at your monitor&rsquo;s full resolution in <strong>Pictures/BeamXP</strong>. The PNG excludes controls, selections and inspection overlays.</p>
+          <p>Choose a preview state with <kbd>1</kbd> (Untextured), <kbd>2</kbd> (Ignition off), <kbd>3</kbd> (Ignition on), <kbd>4</kbd> (Sidelights), <kbd>5</kbd> (Headlights, dipped) or <kbd>6</kbd> (High beam).</p>
           <div class="table-scroll">
             <table class="hotkeys">
               <caption>Shortcuts for the selected rows</caption>
@@ -222,7 +224,7 @@
           <dl class="answers">
             <dt>My vehicle is missing from the Model list.</dt><dd>Check the two folder buttons, then choose <strong>Refresh</strong>. For a mod archive outside those folders, use <strong>Load Zip...</strong>.</dd>
             <dt>My converted trim is missing in game.</dt><dd>Check that its <strong>Build</strong> cell was <strong>Y</strong>, that the ZIP landed in the active user folder’s <code>mods</code> directory, and that it is enabled in BeamNG’s Mod Manager. For a mod vehicle, enable the original mod too.</dd>
-            <dt>How do I try another adjustment?</dt><dd>Reopen the same vehicle in BeamXP. Project settings autosave. Change the part, check the preview, then run <strong>Build + Install</strong> again to update the conversion.</dd>
+            <dt>How do I try another adjustment?</dt><dd>Reopen the same vehicle in BeamXP. Project settings autosave. Change the part, check the preview, then run <strong>eXPort Vehicle</strong> again to update the conversion.</dd>
           </dl>
         </section>
         <section class="step" id="starter-project">

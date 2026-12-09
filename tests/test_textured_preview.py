@@ -520,19 +520,68 @@ def test_forecourt_bake_projects_soft_shadows_through_cutouts(monkeypatch):
         images[key] = data.getvalue()
     atlas = lighting.bake_lighting(vertices, [("solid", 12, 0), ("hole", 6, 0)], images)
     indices = -vertices[:3, 5].astype(int) - 1
-    texels = np.column_stack(np.unravel_index(indices, atlas.shape))
+    texels = np.column_stack(np.unravel_index(indices, atlas.shape[:2]))
 
-    def floor_light(x, y):
+    def floor_light(x, y, channel=0):
         # 2026-12-07: All probes lie inside the first of the two floor triangles.
         weights = np.array([(6-x)/12, (x-y)/12, (y+6)/12])
         assert weights.min() >= 0
-        return map_coordinates(atlas, (weights @ texels)[:, None], order=1)[0]
+        return map_coordinates(atlas[..., channel], (weights @ texels)[:, None], order=1)[0]
 
     # 2026-12-07: At 2 m the reference sun casts 2.5 m towards the road
     # and 1.6 m along it. The feather straddles the far roof edge.
     shade, edge, sun = [int(floor_light(x, -1.58)) for x in (2.50, 3.20, 3.85)]
     assert 140 < shade < edge - 10 and edge + 10 < sun
     assert floor_light(2.50, .92) > shade + 30
+    # 2026-12-08: The direct shadow disappears in the sky-only channel.
+    assert abs(int(floor_light(2.50, -1.58, 1)) - int(floor_light(3.85, -1.58, 1))) < 8
+
+
+def test_streetlight_filter_stays_local_on_a_narrow_wall_triangle():
+    from scipy.ndimage import map_coordinates
+
+    from scripts.forecourt_lighting import ATLAS_WIDTH, lighting_receivers
+
+    vertices = np.zeros((3, 8), np.float32)
+    vertices[:, :2] = [(0., 0.), (8., 0.), (0., .105)]
+    *_, street = lighting_receivers(vertices, np.array([False]), street=True)
+    chart = street[:, 0].reshape(-1, ATLAS_WIDTH)
+    pixels = np.column_stack(np.unravel_index(-vertices[:, 5].astype(int)-1, chart.shape))
+    weights = np.array([.05, .75, .20])
+    sample = map_coordinates(chart, (weights @ pixels)[:, None], order=1)[0]
+    assert abs(sample - weights @ vertices[:, 0]) < .001
+
+
+def test_baked_street_diffuser_casts_a_penumbra(monkeypatch):
+    import io
+
+    from PIL import Image
+    from scipy.ndimage import map_coordinates
+
+    from scripts import forecourt_lighting as lighting
+
+    monkeypatch.setattr(lighting, "SHADOW_SIZE", 512)
+    monkeypatch.setattr(lighting, "light_directions", lambda: ())
+    vertices = np.zeros((18, 8), np.float32)
+    for i, (half, z) in enumerate(((5., 0.), (.28, 1.5), (.20, 3.))):
+        square = np.array([(-half, -half, z), (half, -half, z), (half, half, z), (-half, half, z)])
+        order = [0, 2, 1, 0, 3, 2] if i == 2 else [0, 1, 2, 0, 2, 3]
+        vertices[i*6:i*6+6, :3] = square[order]
+    vertices[-6:, 4] = .9
+    data = io.BytesIO()
+    Image.new("RGB", (1, 1), "white").save(data, "PNG")
+    batches = [("solid", 12, 0), ("solid", 6, lighting.STREET_LAMP_SURFACE)]
+    atlas = lighting.bake_lighting(vertices, batches, {"solid": data.getvalue()})
+    indices = -vertices[:3, 5].astype(int) - 1
+    texels = np.column_stack(np.unravel_index(indices, atlas.shape[:2]))
+    # 2026-12-08: At twice the blocker distance, a point lamp ends its
+    # shadow at x=.56. This .4 m diffuser feathers it from .36 to .76.
+    x = np.array([.25, .46, .56, .66, .9])
+    weights = np.column_stack(((5.-x)/10., x/10., np.full(len(x), .5)))
+    levels = map_coordinates(atlas[..., 2], (weights @ texels).T, order=1).astype(int)
+    assert levels[0] == 0 and levels[-1] > 150
+    assert (np.diff(levels) > 4).all()
+    assert not atlas[..., 3].any()
 
 
 def test_foliage_keeps_partial_coverage_from_both_sides(textured_renderer):
@@ -657,7 +706,8 @@ def test_dealership_floor_and_walls_allow_inspection(textured_renderer):
         return np.asarray(image)[100, 100]
 
     sky = np.array(SKY) * 255
-    np.testing.assert_allclose(centre(-1.2), sky, atol=1)
+    above = renderer.render(200, 200, target=(0, 0, 75), pitch=-1.2, yaw=0, distance=4, show_textures=True)
+    np.testing.assert_allclose(centre(-1.2), np.asarray(above)[100, 100], atol=1)
     assert not np.allclose(centre(1.2), sky, atol=8)
     for yaw in (-1., preview.DEFAULT_YAW, 2.4, 3.9):
         assert not np.allclose(centre(0, yaw), sky, atol=8)

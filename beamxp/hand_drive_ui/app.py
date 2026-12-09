@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from beamxp.jbeam_structure_tolerance import DEFAULT_TOLERANCE_PERCENT
+from beamxp.preview_window import bind_preview_shortcuts
 
 from .build_and_preview import BuildAndPreviewMixin
 from .cache_workflow import CacheWorkflowMixin
@@ -226,6 +227,7 @@ class HandDriveToolApp(
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._configure_theme()
         self._build_ui()
+        bind_preview_shortcuts(self, lambda: self.viewer if self.viewer_supports_scene else None)
         self.bind("<KeyPress-h>", self._toggle_selected_parts_visibility_shortcut)
         self.bind("<KeyPress-H>", self._toggle_selected_parts_visibility_shortcut)
         for key in ("t", "T"):

@@ -1,0 +1,45 @@
+{
+  "date": "2026-12-08",
+  "recipe": "scripts/forecourt_lighting.py",
+  "recipe_sha256": "cb00365ea0d4b7e7436dc358ca0410aa06bbfc0813e7261eb05e9abc3aa4dcc1",
+  "lighting_sha256": "e4b1c05584799bcd7b7b6336aee95fd096dc62f15e7af451e645b5071b8387fd",
+  "previous_lighting_sha256": "5096c1a7270be0bfcfd6ec00747054a7729e8a38d49154c2b850adc1fce74bcb",
+  "channels": [
+    "combined daylight",
+    "diffuse skylight",
+    "street lamp 1",
+    "street lamp 2"
+  ],
+  "geometry_layout": "Little-endian float32 XYZ and UV0, in draw order",
+  "geometry_sha256": "9e4738c47f81df27292f9b5cb361971e038563255fe0baaf67ce1e8b0922305a",
+  "batch_layout_sha256": "3bc2cfbc46e7efe37d9ff6ad2d1d0892ebafeafbfc784b5190910ec55212707e",
+  "opacity_sources": {
+    "image_22": "0d5fa7dcfeab182a235713a96ff94ae3d7d356e95686e46150dbfd26fb9cec18",
+    "image_30": "8bc7f87453fb0d262bc418f2a26db6cf5fc0a9a8838c027fb26932824088f05b",
+    "image_32": "469f61a2044562fa57612721437c4f6353121e0b49ab639065bdcd6b243a3a92",
+    "image_34": "54df1ad9314e9ced77e023623c8c63a447cf0940e70926ee220979ff5d93c221",
+    "image_36": "422f1c3f3c7f8d0d1c567efcdc1388c5d4c0ed441fe65d977027132aa9a7bd3d",
+    "image_38": "f3f9d82d2fe7a93e81955ef3ff668ba9ca3ccba4ab25ced1f076c14f80f8f867"
+  },
+  "samples_per_diffuser": 128,
+  "power": 48.0,
+  "range_metres": 18.0,
+  "outer_cone_cosine": 0.24,
+  "inner_cone_cosine": 0.64,
+  "diffusers": [
+    {
+      "material": "image_21",
+      "material_sha256": "ff876053f735c24444fb61d0570170d6a98a63064984eee207cb041e7aa29d30",
+      "first_vertex": 26814,
+      "vertex_count": 8496,
+      "projected_area_m2": 0.08271530270576477
+    },
+    {
+      "material": "image_21",
+      "material_sha256": "ff876053f735c24444fb61d0570170d6a98a63064984eee207cb041e7aa29d30",
+      "first_vertex": 35310,
+      "vertex_count": 8496,
+      "projected_area_m2": 0.08271531760692596
+    }
+  ]
+}

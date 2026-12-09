@@ -139,6 +139,44 @@ def test_ignition_and_light_presets_supply_parked_engine_signals():
         assert values['wheelspeed'] == 0
 
 
+def test_dimmed_dashboard_materials_share_the_running_screen_in_every_light_preset(tmp_path, monkeypatch):
+    from beamxp.core import constants
+    from beamxp.preview_materials import match_surface, prepare_materials
+    from beamxp.texture_preparation import TextureSource
+    from mesh_segmentation_transform import beamxp_transform_sym_mesh_POC as assets
+
+    monkeypatch.setattr(constants, 'USER_DATA_DIR', tmp_path)
+    path = tmp_path / 'car.zip'
+    definitions = {'off': {'name': 'off', 'mapTo': 'off', 'version': 1.5}}
+    for name, nits in [('day', 1000), ('dim', 150)]:
+        definitions[name] = {'name': name, 'mapTo': name, 'version': 1.5, 'Stages': [
+            {'emissiveMap': '@cluster', 'emissiveFactor': [1, 1, 1], 'emissiveIntensityNits': nits}]}
+    with zipfile.ZipFile(path, 'w') as z:
+        z.writestr('vehicles/car/car.dae', '<COLLADA/>')
+        z.writestr('vehicles/car/main.materials.json', json.dumps(definitions))
+    archive = assets.scan_vehicle_archive(path, tmp_path / 'assets', include_surface_materials=True)
+    monkeypatch.setattr(assets, '_material_alias_groups_for_part', lambda *_: (('cluster',),))
+    capture = Mock(return_value=np.full((2, 2, 4), 255, np.uint8))
+    monkeypatch.setattr('beamxp.preview_display_browser.display_pixels', capture)
+    spec = {'controller': 'gauges/genericGauges', 'page': 'vehicles/car/cluster.html', 'size': [2, 2], 'config': {}}
+    view = {'displays': {'@cluster': spec}, 'glow_maps': {'cluster': {
+        'simpleFunction': {'ignitionLevel': .1, 'lowhighbeam': 1}, 'off': 'off', 'on': 'day', 'on_intense': 'dim'}}}
+    part = SimpleNamespace(key='panel', node_id='panel', node_name='panel')
+    source = TextureSource(str(path), 'vehicles/car/car.dae', ('panel',))
+    materials = prepare_materials(archive, None, [part], source, DecodedTextureCache(tmp_path / 'pixels'),
+                                  lambda: None, appearance={'converted': view, 'stock': view})
+    capture.assert_called_once()
+    assert capture.call_args.args[0]['running'] is True
+    surface = Surface(str(path), source.dae_member, 'panel', 'cluster', 'cluster', 0, 2, 'panel')
+    expected = dict.fromkeys(RENDER_STATES[1:], 'dim')
+    expected.update({'Ignition off': 'off', 'Ignition on': 'day'})
+    for state, screen_material in expected.items():
+        material = match_surface(surface, materials, state)
+        assert material['recipe']['material_key'] == screen_material
+        for plan in (material['layers'], material['stock_layers']):
+            assert bool(plan.get('display_slots')) == (state != 'Ignition off')
+
+
 @pytest.mark.skipif(browser_path() is None, reason='requires a local Chromium browser')
 def test_browser_uses_authored_page_parked_state_and_validates_cached_assets(tmp_path, monkeypatch):
     from beamxp import preview_display_browser as browser
@@ -150,7 +188,8 @@ def test_browser_uses_authored_page_parked_state_and_validates_cached_assets(tmp
         with zipfile.ZipFile(file, 'w') as z:
             z.writestr(page, '<html><body style="margin:0;background:black"><div style="width:50%;height:100vh" '
                              'id="dial"></div><script src="screen.js"></script></body></html>')
-            z.writestr(js, f'window.updateData = data => dial.style.background = data.electrics.rpm ? "blue" : "{color}"')
+            z.writestr(js, 'window.updateData = data => dial.style.background = '
+                       f'data.electrics.engineRunning && data.running && data.electrics.rpm ? "blue" : "{color}"')
     write('red')
     archive = SimpleNamespace(archive_paths=[file], member_by_lower={page: page, js: js}, member_source_zips={page: file, js: file})
     cache = DecodedTextureCache(tmp_path / 'cache' / 'pixels')

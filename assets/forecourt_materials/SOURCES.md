@@ -25,6 +25,9 @@ Poly Haven publishes the replacement surface scans under CC0. Each of the two do
 | [Earlier Broadleaf Kit evidence](provenance/2026-12-07-dealership-trees.json) | The preceding planting used the Broadleaf Kit under CC0. This record preserves its source and fingerprints. |
 | [Exterior and ground weathering recipe](../../scripts/forecourt_weathering.py) | Original BeamXP procedural artwork, 7 December 2026. The current inventory fingerprints the recipe (UTF-8, LF) and its baked atlas and lists the surfaces it covers. |
 | [Static daylight bake](../../scripts/forecourt_lighting.py) | BeamXP generated the lightmap and vertex lighting from the finished scene geometry and foliage coverage on 7 December 2026. The inventory fingerprints the recipe and lightmap. |
+| [Overcast and moonlight bake](provenance/2026-12-08-forecourt-lighting.json) | On 8 December 2026 BeamXP separated diffuse sky visibility from direct illumination in the same lightmap and vertex samples. The receipt identifies the geometry, draw order, opacity maps, recipe and output. The cloud ceiling and moon are rendered procedurally. |
+| [Night streetlight bake](provenance/2026-12-08-streetlight-bake.json) | The two roadside lanterns each have a lightmap channel. The bake samples the underside of each glass diffuser against the forecourt geometry and foliage opacity, including the lantern's own column. The vehicle receives light at its preview position and casts into each lamp's contribution. |
+| [Ignition daylight panorama](provenance/2026-12-08-daylight-sky.json) | Greg Zaal photographed the partly cloudy Kloofendal sky and Jarod Guest prepared the sky-only version for Poly Haven. BeamXP aligns its sun with the yard shadows and bundles the tone-mapped upper hemisphere as a separate runtime texture. |
 | [Current bake inventory](../perryngton_forecourt.textures.json) | Every encoded preview texture, including the grass and road mask, its SHA-256, direct image inputs and the surfaces using it. Archive references give the exact member path, including separate opacity maps. Flat RGB materials list their geometry and have no image inputs. |
 | [Original authoring records](provenance/authoring-2026-12-06.zip) | The two shopfront edit prompts, the reception joinery and atlas generator, the sign add-on artwork generator, and a frozen copy of that day's inventory. The dated evidence includes the hash of each file. |
 
@@ -75,6 +78,8 @@ The pavement beside the forecourt wall uses *Litter (trash) bin* by Ikarus under
 ## Streetlights
 
 The two roadside columns use colkaih's *Street Lights* under CC0 1.0. BeamXP pairs the maintenance-cover column with the compact `LampTop2A` lantern, extends the straight shaft to give a 6 m overall height, and uses an original daytime finish for galvanised steel, the housing, seals and prismatic diffuser. The source's embedded images are excluded. [Author's listing](https://blendswap.com/blend/25810) · [CC0 dedication](https://creativecommons.org/publicdomain/zero/1.0/) · [Blender preparation script](../../scripts/prepare_dealership_streetlight.py)
+
+The moonlit preview uses the existing prismatic diffuser on each lantern as the light source. Its bounds place the warm pool on the road and pavement beneath that column.
 
 ## Pavement, kerbs and grass
 

@@ -13,7 +13,7 @@ from beamxp.mesh_preview import (
     trigger_palette_index,
     vertex_normals,
 )
-from beamxp.preview_pose import display_layout_edited, mesh_transform
+from beamxp.preview_pose import fitted_mount_edited, mesh_transform
 from beamxp.preview_scene_cache import _ranges
 
 
@@ -80,7 +80,7 @@ def draft_scene(core, context, scene, snapshot):
         if not set(modes) <= ordinary or left != right or right.get('mirrorSource') or right.get('includeChildren'):
             return None
         changed[mesh] = modes
-    if not changed or display_layout_edited(payload, changed):
+    if not changed or fitted_mount_edited(payload, changed):
         return None
     from beamxp.exhaust.settings import selected_meshes
     if set(changed) & selected_meshes(new.get('exhaustReroute')):

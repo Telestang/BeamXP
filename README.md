@@ -2,9 +2,9 @@
 
 BeamXP builds OEM-quality right-hand-drive conversions for BeamNG.drive, from a single race car to an entire model range. It converts the cockpit, controls and supporting hardware together, so the finished car looks and drives like a factory right-hand-drive variant. It works with stock vehicles and compatible mods, and can also convert right-hand-drive vehicles to left-hand drive.
 
-**Get BeamXP for Windows** · [Microsoft Store](https://apps.microsoft.com/detail/9msncq8zhp84) · [Download the v0.4.0.5 Windows ZIP](https://github.com/Telestang/BeamXP/releases/download/v0.4.0.5/BeamXP-0.4.0.5-windows.zip)
+**Get BeamXP for Windows** · [Microsoft Store](https://apps.microsoft.com/detail/9msncq8zhp84) · [Download the v0.4.0.6 Windows ZIP](https://github.com/Telestang/BeamXP/releases/download/v0.4.0.6/BeamXP-0.4.0.6-windows.zip)
 
-**Linux x86-64** · [Download the Ubuntu installer or portable archive](https://github.com/Telestang/BeamXP/releases/tag/v0.4.0.5) · [Installation instructions](#running-on-linux)
+**Linux x86-64** · [Download the Ubuntu installer or portable archive](https://github.com/Telestang/BeamXP/releases/tag/v0.4.0.6) · [Installation instructions](#running-on-linux)
 
 For your first project, take the stock Cherrier Ardente from BeamXP’s recommended transforms to the author’s right-hand-drive setup. [Step-by-step Ardente walkthrough](https://telestang.github.io/BeamXP/ardente.html) · [Controls and advanced Percheron examples](https://telestang.github.io/BeamXP/)
 
@@ -33,9 +33,9 @@ The published Cherrier Percheron UKDM covers all 22 configurations, including th
 For a walkthrough with screenshots, follow the [BeamXP Quick Start Guide](https://telestang.github.io/BeamXP/).
 
 1. **Open a vehicle.** Install BeamXP from the Store, or extract the Windows ZIP and run `BeamXP.exe` beside its `_internal` folder. Choose your game vehicle and mods folders, then select a model or open a vehicle ZIP. BeamXP detects the stock driving side and applies its recommendations to a new project.
-2. **Review the trims.** Choose which configurations to build. Compare original and converted layouts in the textured 3D preview, switch on the lights or isolate a part. You can move, mirror or swap a mesh, pair equivalent parts, or set a clickable control to follow its switch. Even the two sets of pedals in a driving-school car can be positioned independently. [See the BeamXP editor](Screenshots/sunburst2_tool.png)
+2. **Review the trims.** Choose which configurations to build. Compare original and converted layouts in the textured 3D preview, switch on the lights or isolate a part. Sidelights run under heavy cloud. In the two moonlit presets, the street lamps come on and you can compare where the vehicle’s dipped and full beams fall on the forecourt. You can move, mirror or swap a mesh, pair equivalent parts, or set a clickable control to follow its switch. Even the two sets of pedals in a driving-school car can be positioned independently. [See the BeamXP editor](Screenshots/sunburst2_tool.png)
 3. **Check the physical conversion.** Enable **JBeam structures** to move supported assemblies, such as steering linkages, with their mounts. Inspect attachments in the node overlay or use **Suggest fixes**. The build report names each trim and part where only the visual conversion could be verified.
-4. **Install and drive.** **Build + Install** installs a mod ZIP. The converted trims appear alongside the originals in the vehicle selector. **Build+Install+Test** also opens the selected conversion on Gridmap V2 in a temporary BeamNG profile. Projects autosave, and you can import settings for a matching vehicle. [Example conversion settings](examples/conversion_configs/)
+4. **Install and drive.** **eXPort Vehicle** installs a mod ZIP. The converted trims appear alongside the originals in the vehicle selector. **eXPort Vehicle + Test** also opens the selected conversion on Gridmap V2 in a temporary BeamNG profile. Projects autosave, and you can import settings for a matching vehicle. [Example conversion settings](examples/conversion_configs/)
 
 ### How long does a conversion take?
 
@@ -55,11 +55,11 @@ Design EU, US or Japanese plates with independent front and rear artwork, your o
 
 ## Running on Linux
 
-The Linux packages include Python and Tk. On Ubuntu 24.04 x86-64, open the `.deb` with your software installer, then choose **BeamXP** from the applications menu. To install the GitHub download from a terminal, run `sudo apt install ./beamxp_0.4.0.5_amd64.deb` from the download directory.
+The Linux packages include Python and Tk. On Ubuntu 24.04 x86-64, open the `.deb` with your software installer, then choose **BeamXP** from the applications menu. To install the GitHub download from a terminal, run `sudo apt install ./beamxp_0.4.0.6_amd64.deb` from the download directory.
 
-For a portable copy, extract `BeamXP-0.4.0.5-linux-x86_64.tar.gz` and run `./BeamXP/BeamXP`. Keep the adjacent `_internal` directory with the executable. On first launch, select the game’s `content/vehicles` and mods folders. **Build + Install** writes the converted mod to that folder. The in-game test launcher currently looks for the Windows BeamNG executable.
+For a portable copy, extract `BeamXP-0.4.0.6-linux-x86_64.tar.gz` and run `./BeamXP/BeamXP`. Keep the adjacent `_internal` directory with the executable. On first launch, select the game’s `content/vehicles` and mods folders. **eXPort Vehicle** writes the converted mod to that folder. The in-game test launcher currently looks for the Windows BeamNG executable.
 
-To build both packages from a source checkout, run `python3 packaging/build_linux.py 0.4.0.5` on x86-64 Linux or WSL2. The build needs Python 3.11 or newer with Tkinter, venv and pip, plus GNU tar, binutils and dpkg. The packages are written to `release/`.
+To build both packages from a source checkout, run `python3 packaging/build_linux.py 0.4.0.6` on x86-64 Linux or WSL2. The build needs Python 3.11 or newer with Tkinter, venv and pip, plus GNU tar, binutils and dpkg. The packages are written to `release/`.
 
 ## Running from source
 

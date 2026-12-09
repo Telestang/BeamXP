@@ -44,11 +44,12 @@ def fixture(*, inactive=False, hand='RHD', kind='flex', offsets=None):
 
 
 @pytest.mark.parametrize("draft", [False, True])
-def test_display_host_edit_refreshes_its_fitted_overlay(draft):
+@pytest.mark.parametrize("mounts", ["display_layout_meshes", "projector_mount_meshes"])
+def test_host_edit_refreshes_its_fitted_overlay_or_light(draft, mounts):
     from beamxp.preview_pose_draft import draft_scene
 
     scene = fixture()
-    scene.texture_payload["display_layout_meshes"] = ["part", "untouched"]
+    scene.texture_payload[mounts] = ["part", "untouched"]
     update = draft_scene if draft else transform_scene
     assert update(core, SimpleNamespace(), scene, snapshot("mirror")) is None
 

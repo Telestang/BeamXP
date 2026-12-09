@@ -544,7 +544,7 @@
     },
     "lighting": {
       "material": "static forecourt irradiance",
-      "sha256": "c2d4f77957102186e8d0e2b2b75f50a85ef01e0a1e273592113c20b4a44377b4",
+      "sha256": "e4b1c05584799bcd7b7b6336aee95fd096dc62f15e7af451e645b5071b8387fd",
       "image_inputs": [],
       "used_on": [
         "NewMeshRoad4",
@@ -573,7 +573,16 @@
         "verge"
       ],
       "recipe": "scripts/forecourt_lighting.py",
-      "recipe_sha256": "f9e7482964171cc0fd89aae8d7c2c6dadd48a0a0d9d6ba5ce66c415ace57132c"
+      "recipe_sha256": "cb00365ea0d4b7e7436dc358ca0410aa06bbfc0813e7261eb05e9abc3aa4dcc1",
+      "channels": [
+        "combined daylight",
+        "diffuse skylight",
+        "street lamp 1",
+        "street lamp 2"
+      ]
     }
+  },
+  "runtime_texture_sha256": {
+    "assets/forecourt_materials/daylight_sky.jpg": "62a33683cb0dbabe525282db3617883e5f46f55e4e4803965acbea0570feb510"
   }
 }

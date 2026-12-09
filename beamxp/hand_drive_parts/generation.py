@@ -4009,12 +4009,44 @@ def full_vehicle_preview_payload(
 
     output_name = config_name if target_hand is None else variant_output_name(config_name, target_hand)
     from beamxp.preview_appearance import appearance_inputs
+    from beamxp.preview_projectors import cookie_images, fitted_projectors, projector_signals
+
+    appearance = appearance_inputs(context, config_name, selected, source_selected, source_preview_pc, conversion)
+    mount_meshes = set()
+    stock_electrics = appearance.get("stock_custom_electrics", ())
+    signals = projector_signals(stock_electrics)
+    original_lamps = fitted_projectors(core, context, source_selected, source_selected_nodes, signals, mount_meshes,
+                                       cancel_check=cancel_check)
+    converted_lamps = original_lamps
+    if target_hand or selected is not source_selected:
+        bake = SharedBakeContext(context, config_name, target_hand, "", object_modes, source_meshes,
+                                 part_translate_magnitudes(context, conversion, object_modes), [],
+                                 additional_translations(conversion, object_modes)) if target_hand else None
+        electrics = appearance.get("custom_electrics", ())
+        if electrics != stock_electrics:
+            signals = projector_signals(electrics)
+        placed = slot_plan_placed_parts(context, config_name, slot_plan, resolved=selected)
+        excluded = authored_group_source_parts(slot_plan) | placed.keys()
+        skip_roots = tuple(child_skip_paths | relocation_targets | relocation_paths)
+        converted_lamps = fitted_projectors(core, context, selected, selected_nodes, signals, mount_meshes,
+                                            bake=bake, excluded=excluded, skip_roots=skip_roots, cancel_check=cancel_check)
+        for child_tree, nodes, _, _, root, _, _ in child_preview_groups:
+            converted_lamps.extend(fitted_projectors(core, context, child_tree, nodes, signals, mount_meshes,
+                                                     only_roots=(root,), cancel_check=cancel_check))
+        if relocation_paths:
+            converted_lamps.extend(fitted_projectors(core, context, source_selected, source_selected_nodes, signals,
+                                                     mount_meshes, only_roots=tuple(relocation_paths),
+                                                     relocated_hand=target_hand, cancel_check=cancel_check))
+    cookies = {lamp["cookie"] for lamps in (original_lamps, converted_lamps) for lamp in lamps if lamp["cookie"]}
 
     payload = {
         "vehicle_id": context.vehicle_id,
         "config_name": config_name,
         "output_name": output_name,
-        "appearance": appearance_inputs(context, config_name, selected, source_selected, source_preview_pc, conversion),
+        "appearance": appearance,
+        "projector_mount_meshes": sorted(mount_meshes | {source_ids[m] for m in mount_meshes if m in source_ids}),
+        "projectors": {"stock": original_lamps, "converted": converted_lamps,
+                       "cookies": cookie_images(context, cookies, (Path(d["zip"]) for d in dae_entries)) if cookies else {}},
         "plate_source": {"parts_order": list(source_selected.get("parts_order", sorted(source_selected.get("parts", ())))),
                          "licenseName": source_preview_pc.get("licenseName")},
         "structural_fallbacks": list(structural_fallbacks),

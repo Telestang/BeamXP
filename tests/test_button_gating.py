@@ -89,7 +89,7 @@ class VehicleButtonGatingTests(unittest.TestCase):
         self.assertEqual(app.open_button.state, "normal")
 
     def test_a_finished_build_does_not_re_enable_over_an_empty_window(self) -> None:
-        # _set_busy(False) used to flip Build + Install and Blender Preview
+        # _set_busy(False) used to flip eXPort Vehicle and Blender Preview
         # back to normal on its own, whatever was loaded.
         app = Harness()
         app._set_busy(False)

@@ -14,7 +14,29 @@ WORLD_SUN = np.r_[np.array([INWARD[1], -INWARD[0]]) * YARD_SUN[0] + INWARD * YAR
 SHADOW_SIZE = 1024
 SHADOW_UNIT = 15
 
-SHADOW_SHADER = """
+SHADOW_FILTER = """
+#ifndef BEAMXP_SHADOW_FILTER
+#define BEAMXP_SHADOW_FILTER
+// 2026-12-08: Compare depth before interpolating visibility, clamping each
+// neighbour within its own atlas tile. Sloped receivers pass their depth gradient.
+float filtered_visibility(sampler2D atlas, ivec2 origin, ivec2 size, vec2 uv,
+                          float depth, vec2 depth_per_texel) {
+    vec2 texel = uv * vec2(size) - .5;
+    ivec2 base = ivec2(floor(texel));
+    vec2 weights = fract(texel);
+    float visible = 0.;
+    for (int y = 0; y <= 1; y++) for (int x = 0; x <= 1; x++) {
+        ivec2 at = clamp(base + ivec2(x,y), ivec2(0), size - 1);
+        float receiver = depth + dot(vec2(at) - texel, depth_per_texel);
+        visible += step(receiver, texelFetch(atlas, origin + at, 0).r)
+                 * (x == 0 ? 1.-weights.x : weights.x) * (y == 0 ? 1.-weights.y : weights.y);
+    }
+    return visible;
+}
+#endif
+"""
+
+SHADOW_SHADER = SHADOW_FILTER + """
 uniform bool forecourt_daylight;
 uniform sampler2D shadow_atlas;
 uniform vec3 shadow_extent;
@@ -55,8 +77,11 @@ float sun_visibility(float half_index, vec2 gradient) {
     for (int i = 0; i < 12; ++i) {
         vec2 delta = taps[i] * radius;
         vec2 uv = clamp(p.xy + delta, inset, 1. - inset);
-        float depth = texture(shadow_atlas, vec2((uv.x + half_index)*.5, uv.y)).r;
-        lit += step(p.z + dot(gradient, delta) - bias, depth);
+        float receiver = p.z + dot(gradient, delta) - bias;
+        if (half_index == 0.)
+            lit += filtered_visibility(shadow_atlas, ivec2(0), ivec2(size), uv, receiver, gradient / size);
+        else
+            lit += step(receiver, texture(shadow_atlas, vec2((uv.x + half_index)*.5, uv.y)).r);
     }
     return lit / 12.;
 }
@@ -106,6 +131,7 @@ class VehicleShadows:
                 for axis, column in enumerate(vertices[start:end].T):
                     lo[axis] = min(lo[axis], column.min())
                     hi[axis] = max(hi[axis], column.max())
+        self.caster_bounds = lo, hi
         slope = WORLD_SUN[:2] / WORLD_SUN[2]
         shear = np.outer([lo[2], hi[2]], slope)
         lower = lo[:2] - shear.max(axis=0) - .4

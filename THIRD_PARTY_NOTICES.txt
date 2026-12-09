@@ -23,6 +23,10 @@ permission. The author (uFiFAN on the BeamNG forums) also created the workshop
 model in SketchUp.
 
 The replacement surface materials use Poly Haven CC0 assets.
+The daylight panorama uses Kloofendal 38d Partly Cloudy (Pure Sky) by Greg Zaal
+and Jarod Guest, released under CC0 1.0. BeamXP aligned the sun, cropped the
+upper hemisphere and tone-mapped the photograph for the ignition previews.
+https://polyhaven.com/a/kloofendal_38d_partly_cloudy_puresky
 The verge uses ambientCG's Grass 004 colour, normal and ambient occlusion maps,
 released under CC0 1.0 (https://ambientcg.com/a/Grass004).
 The roadside hedge mesh and foliage texture come from Yughues (Nobiax), Free

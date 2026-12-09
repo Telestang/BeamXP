@@ -57,3 +57,6 @@ def test_every_bundled_forecourt_texture_has_matching_provenance():
         else:
             assert hashlib.sha256((assets.parent / ref).read_bytes()).hexdigest() == digest, ref
             assert (ref, digest) in documented, ref
+    for ref, digest in inventory["runtime_texture_sha256"].items():
+        assert hashlib.sha256((assets.parent / ref).read_bytes()).hexdigest() == digest, ref
+        assert (ref, digest) in documented, ref

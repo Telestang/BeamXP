@@ -8,22 +8,34 @@ import numpy as np
 from beamxp.preview_lighting import (  # noqa: F401
     LAYER_SHADER,
     LIGHTING_SHADER,
+    RESERVED_TEXTURE_UNITS,
     SAMPLERS,
 )
 from beamxp.preview_map_specs import MAP_SPECS, stages
 
 
 def _map_array(keys):
-    return "array:" + hashlib.sha256(json.dumps(keys).encode()).hexdigest() if len(keys) > SAMPLERS else None
+    return "array:" + hashlib.sha256(json.dumps(keys).encode()).hexdigest()
 
 
-def upgrade_sampler_plan(material):
-    # 2026-12-07: Previously saved fifteen-map descriptors can reuse all
-    # decoded images. Only the GPU binding for those plans moves to an array.
+def _layer_keys(layers):
+    return tuple(dict.fromkeys(key for layer in layers for key in layer["maps"] if key))
+
+
+def upgrade_sampler_plan(material, samplers=SAMPLERS):
+    # 2026-12-09: Prepared descriptors are portable. Choose the binding on
+    # the active GPU so cached overflow arrays can also return to individual maps.
     for field in ("layers", "stock_layers", "uncorrected_layers"):
         plan = material.get(field)
-        if plan and not plan.get("array") and len(plan.get("keys", ())) > SAMPLERS:
-            material = {**material, field: {**plan, "array": _map_array(plan["keys"])}}
+        if not plan:
+            continue
+        keys = plan.get("keys")
+        if keys is None:
+            keys = _layer_keys(plan["layers"])
+        needs_array = len(keys) > samplers
+        if bool(plan.get("array")) != needs_array or "keys" not in plan:
+            array = _map_array(keys) if needs_array else None
+            material = {**material, field: {**plan, "keys": keys, "array": array}}
     return material
 
 
@@ -90,8 +102,9 @@ def layer_plan(recipe):
                        (("paletteClearCoat", pbr), ("paletteClearCoatRoughness", pbr), ("instanceEmissive", False), ("instanceOpacity", False))],
             "specular": colour_factor(stage.get("specular", [1, 1, 1] if maps[16] else [.04, .04, .04])),
         })
-    keys = tuple(dict.fromkeys(key for layer in layers for key in layer["maps"] if key))
-    return {"layers": layers, "sizes": sizes, "pbr": pbr, "keys": keys, "array": _map_array(keys),
+    keys = _layer_keys(layers)
+    return {"layers": layers, "sizes": sizes, "pbr": pbr, "keys": keys,
+            "array": _map_array(keys) if len(keys) > SAMPLERS else None,
             **({"display_slots": display_slots} if display_slots else {}),
             "emission_scale": recipe.get("emission_scale", 1.),
             "paints": recipe.get("paints") or [[1., 1., 1., 1.]] * 3,
@@ -104,7 +117,7 @@ def layer_plan(recipe):
 def material_keys(material, stock=False):
     plan = material.get("stock_layers" if stock else "layers")
     if plan:
-        return tuple(dict.fromkeys(key for layer in plan["layers"] for key in layer["maps"] if key))
+        return _layer_keys(plan["layers"])
     return (material.get("stock_key", material["key"]) if stock else material["key"],)
 
 
@@ -141,8 +154,10 @@ def bind_layers(program, plan, resident):
     if plan.get("array"):
         resident[plan["array"]][0].use(location=SAMPLERS)
     else:
-        for unit, key in enumerate(keys):
-            value("albedo" if unit == 0 else f"map{unit}", unit)
+        for index, key in enumerate(keys):
+            # 2026-12-09: Units 11–15 hold the overflow array and forecourt lighting.
+            unit = index if index < SAMPLERS else index + RESERVED_TEXTURE_UNITS
+            value("albedo" if index == 0 else f"map{index}", unit)
             resident[key][0].use(location=unit)
     indices = {key: i for i, key in enumerate(keys)}
     array("map_ids", [indices.get(key, -1) for layer in plan["layers"] for key in layer["maps"]], np.int32)

@@ -31,15 +31,29 @@ import numpy as np
 
 from beamxp.core.artifact_lock import preparation_lock
 from beamxp.core.dae_scene import node_local_matrix as _node_local_matrix
+from beamxp.preview_antialias import (
+    ACCUMULATE_FRAGMENT,
+    ACCUMULATE_VERTEX,
+    SUBPIXEL_OFFSETS,
+    frame_target,
+)
 from beamxp.preview_daylight import SHADOW_SHADER, WORLD_SUN
-from beamxp.preview_layers import LAYER_SHADER, LIGHTING_SHADER, bind_layers, gpu_keys
+from beamxp.preview_layers import bind_layers, gpu_keys
+from beamxp.preview_lighting import (
+    LAYER_SHADER,
+    LIGHTING_SHADER,
+    RESERVED_TEXTURE_UNITS,
+    layer_shader,
+)
 from beamxp.preview_materials import normalise
+from beamxp.preview_projection_lighting import VEHICLE_LAMP_UNIT
 from beamxp.preview_surfaces import (
     Surface,
     geometry_attributes,
     transform_normals,
     vertex_normals,
 )
+from beamxp.preview_weather import DAYLIGHT, LAMP_WEATHER, OVERCAST
 
 GEOMETRY_CACHE_VERSION = 5  # 2026-10-28: Retain authored normals and hard edges.
 
@@ -801,6 +815,7 @@ in float in_dimmed;
 in vec2 in_uv;
 in vec2 in_uv1;
 out vec3 v_viewpos;
+out vec3 world_position;
 out vec3 shadow_coord;
 out vec3 v_normal;
 out float v_color;
@@ -812,6 +827,7 @@ void main() {
     gl_Position = mvp * vec4(in_pos, 1.0);
     shadow_coord = (shadow_matrix * vec4(in_pos, 1.0)).xyz * .5 + .5;
     v_viewpos = (view * vec4(in_pos, 1.0)).xyz;
+    world_position = in_pos;
     v_normal = mat3(view) * in_normal;
     v_color = in_color;
     v_selected = in_selected;
@@ -821,7 +837,7 @@ void main() {
 }
 """
 
-FRAGMENT_SHADER = """
+_FRAGMENT_TEMPLATE = """
 #version 330
 uniform vec3 palette[PALETTE_SIZE];
 uniform vec3 background;
@@ -864,11 +880,14 @@ void main() {
         vec3 smooth_normal = unit_vector(v_normal, normal);
         if (dot(smooth_normal, -v_viewpos) < 0.0) smooth_normal = -smooth_normal;
         color = material_lighting(base, smooth_normal);
-    } else if (forecourt_daylight && !pending_texture) {
+    } else if (forecourt_daylight && (!pending_texture || weather != 0)) {
         vec3 n = unit_vector(v_normal, normal);
         if (dot(n, -v_viewpos) < 0.) n = -n;
-        float irradiance = daylight_fill(n) + .43 * max(dot(n, sun_view), 0.) / dot(sun_view, up_view) * direct_visibility();
-        color = use_texture ? base * irradiance : base * pow(irradiance, 1./2.2);
+        vec3 irradiance = sky_power * daylight_fill(n) + direct_power * .43 * max(dot(n, sun_view), 0.)
+                          / dot(sun_view, up_view) * direct_visibility();
+        if (street_count > 0) irradiance += street_fill(n);
+        if (lamp_count > baked_lamp_count) irradiance += projected_diffuse(transpose(mat3(view)) * n);
+        color = use_texture ? base * irradiance : base * pow(irradiance, vec3(1./2.2));
     }
     if (use_texture) {
         color = mix(1.055 * pow(max(color, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055,
@@ -893,7 +912,7 @@ void main() {
 
 # 2026-11-01: Keep shader bounds aligned with the transform palette as new
 # preview-only colours are added; the last entry is the selection colour.
-FRAGMENT_SHADER = FRAGMENT_SHADER.replace("PALETTE_SIZE", str(SELECTED_INDEX + 1)).replace(
+_FRAGMENT_TEMPLATE = _FRAGMENT_TEMPLATE.replace("PALETTE_SIZE", str(SELECTED_INDEX + 1)).replace(
     "PALETTE_LAST", str(TRIGGER_UNMOVED_INDEX))
 
 LINE_VERTEX_SHADER = """
@@ -947,7 +966,7 @@ void main() {
 }
 """
 
-PICK_FRAGMENT_SHADER = """
+_PICK_FRAGMENT_TEMPLATE = """
 #version 330
 flat in float v_id;
 in vec2 v_uv;
@@ -970,9 +989,9 @@ void main() {
 """
 
 # 2026-10-27: Share UV-aware material opacity with the picking pass.
-FRAGMENT_SHADER = FRAGMENT_SHADER.replace("// LAYER_FUNCTIONS", LAYER_SHADER)
-FRAGMENT_SHADER = FRAGMENT_SHADER.replace("// LIGHTING_FUNCTIONS", SHADOW_SHADER + LIGHTING_SHADER)
-PICK_FRAGMENT_SHADER = PICK_FRAGMENT_SHADER.replace("// LAYER_FUNCTIONS", LAYER_SHADER)
+_FRAGMENT_TEMPLATE = _FRAGMENT_TEMPLATE.replace("// LIGHTING_FUNCTIONS", SHADOW_SHADER + LIGHTING_SHADER)
+FRAGMENT_SHADER = _FRAGMENT_TEMPLATE.replace("// LAYER_FUNCTIONS", LAYER_SHADER)
+PICK_FRAGMENT_SHADER = _PICK_FRAGMENT_TEMPLATE.replace("// LAYER_FUNCTIONS", LAYER_SHADER)
 
 OUTLINE_FRAGMENT_SHADER = """
 #version 330
@@ -1022,7 +1041,14 @@ class GLRenderer:
 
         self._moderngl = moderngl
         self.ctx = moderngl.create_standalone_context()
-        self.prog = self.ctx.program(vertex_shader=VERTEX_SHADER, fragment_shader=FRAGMENT_SHADER)
+        self.material_samplers = min(80, self.ctx.info["GL_MAX_TEXTURE_IMAGE_UNITS"] - RESERVED_TEXTURE_UNITS)
+        layers = layer_shader(self.material_samplers)
+        self._aa_program = self.ctx.program(vertex_shader=ACCUMULATE_VERTEX, fragment_shader=ACCUMULATE_FRAGMENT)
+        self._aa_vao = self.ctx.vertex_array(self._aa_program, [])
+        self.prog = self.ctx.program(
+            vertex_shader=VERTEX_SHADER,
+            fragment_shader=_FRAGMENT_TEMPLATE.replace("// LAYER_FUNCTIONS", layers),
+        )
         self.line_prog = self.ctx.program(vertex_shader=LINE_VERTEX_SHADER, fragment_shader=LINE_FRAGMENT_SHADER)
         self.outline_prog = self.ctx.program(
             vertex_shader=OUTLINE_VERTEX_SHADER,
@@ -1030,17 +1056,19 @@ class GLRenderer:
         )
         self.pick_prog = self.ctx.program(
             vertex_shader=PICK_VERTEX_SHADER,
-            fragment_shader=PICK_FRAGMENT_SHADER,
+            fragment_shader=_PICK_FRAGMENT_TEMPLATE.replace("// LAYER_FUNCTIONS", layers),
         )
         from beamxp.preview_texture_renderer import TextureRenderer
 
         self.textures = TextureRenderer(self)
         self.dealership = None
+        self.bloom = None
         from beamxp.preview_structures import StructureRenderer
         self.structures = StructureRenderer(self)
         from beamxp.preview_transparency import DiagnosticTransparency
         self.transparency = DiagnosticTransparency(self)
         bind_layers(self.prog, None, {})
+        self.prog["lamp_cookies"].value = VEHICLE_LAMP_UNIT + 1
         bind_layers(self.pick_prog, None, {})
         self._vbo_uv = None
         self._vbo_uv1 = None
@@ -1056,8 +1084,10 @@ class GLRenderer:
         self.outline_prog["color"].write(np.asarray(OUTLINE_COLOR, dtype=np.float32).tobytes())
         self.size = (0, 0)
         self.samples = 4
+        self._frame_resources = ExitStack()
         self._fbo_ms = None
         self._fbo = None
+        self._display_fbo = None
         self.scene: SceneData | None = None
         self._vbo_conv = None
         self._vbo_stock = None
@@ -1497,29 +1527,38 @@ class GLRenderer:
             self._ibo_outline.write(indices.tobytes())
         self._outline_index_count = len(indices)
 
-    def _ensure_fbo(self, width: int, height: int) -> None:
-        if (width, height) == self.size and self._fbo is not None:
+    def _ensure_fbo(self, width: int, height: int, *, hdr: bool) -> None:
+        # 2026-12-09: The lamp shader can return values above display white.
+        # Preserve them through glass and the MSAA resolve for the bloom pass.
+        dtype = "f2" if hdr else "f1"
+        if ((width, height) == self.size and self._fbo is not None
+                and self._fbo.color_attachments[0].dtype == dtype):
             return
+        if self._fbo is not None:
+            # 2026-12-08: ModernGL restores the current binding while creating
+            # a framebuffer. Unbind the old size before its GL name is freed.
+            self.ctx.detect_framebuffer(0).use()
         self.transparency.release()
-        for fbo in (self._fbo_ms, self._fbo):
-            if fbo is not None:
-                fbo.release()
-        self.size = (width, height)
-        try:
-            self._fbo_ms = self.ctx.framebuffer(
-                color_attachments=[self.ctx.renderbuffer((width, height), samples=self.samples)],
-                depth_attachment=self.ctx.depth_renderbuffer((width, height), samples=self.samples),
-            )
-        except Exception:
-            self._fbo_ms = None
-        self._fbo = self.ctx.framebuffer(
-            color_attachments=[self.ctx.renderbuffer((width, height))],
-            depth_attachment=self.ctx.depth_renderbuffer((width, height)),
-        )
+        self._frame_resources.close()
+        self.size = (0, 0)
+        size = (width, height)
+        self._fbo_ms = None
+        with ExitStack() as resources:
+            for samples in (4, 2):
+                if samples > min(self.samples, self.ctx.max_samples):
+                    continue
+                try:
+                    self._fbo_ms = frame_target(self.ctx, resources, size, samples=samples, dtype=dtype)
+                    break
+                except self._moderngl.Error:
+                    continue
+            self._fbo = frame_target(self.ctx, resources, size, texture=True, depth=self._fbo_ms is None, dtype=dtype)
+            self._display_fbo = None
+            self._frame_resources = resources.pop_all()
+        self.size = size
 
-    def _compute_view_proj(self, width, height, target, yaw, pitch, distance):
-        """(view, proj, mvp float32). Shared by render() and pick() so the
-        picking pass sees exactly the same projection as the visible frame."""
+    def _compute_view_proj(self, width, height, target, yaw, pitch, distance, subpixel=(0., 0.)):
+        """Use the centred camera for picking and offset it for refinement samples."""
         cos_pitch = math.cos(pitch)
         eye = np.array(
             [
@@ -1544,6 +1583,8 @@ class GLRenderer:
         view[2, :3] = -forward
         view[:3, 3] = -view[:3, :3] @ eye
         proj = _perspective(45.0, width / height, max(distance * 0.01, 0.01), max(distance * 40.0, 50.0))
+        proj[0, 2] -= 2. * subpixel[0] / width
+        proj[1, 2] -= 2. * subpixel[1] / height
         mvp = (proj @ view).astype(np.float32)
         return view, proj, mvp
 
@@ -1570,18 +1611,29 @@ class GLRenderer:
         show_structures: bool = False,
         show_proposals: bool = False,
         background: tuple[float, float, float] = PREVIEW_BACKGROUND,
+        refinement_sample: int = 0,
+        clean: bool = False,
     ):
+        """Return the centred frame at 0. Samples 1–4 refine that same view in order."""
         from PIL import Image
 
         width = max(16, int(width))
         height = max(16, int(height))
-        self._ensure_fbo(width, height)
+        structures = show_structures and self.structures.model is not None
+        bloom_enabled = show_textures and self.scene is not None and (clean or not structures)
+        self._ensure_fbo(width, height, hdr=bloom_enabled)
+        if refinement_sample == 1:
+            if self._display_fbo is None:
+                self._display_fbo = frame_target(self.ctx, self._frame_resources, self.size, depth=False)
+            self.ctx.copy_framebuffer(self._display_fbo, self._fbo)
 
-        view, _proj, mvp = self._compute_view_proj(width, height, target, yaw, pitch, distance)
+        offset = SUBPIXEL_OFFSETS[refinement_sample - 1] if refinement_sample else (0., 0.)
+        view, projection, mvp = self._compute_view_proj(width, height, target, yaw, pitch, distance, offset)
 
         fbo = self._fbo_ms or self._fbo
         fbo.use()
         self.ctx.viewport = (0, 0, width, height)
+        self.prog["dimmed_opacity"].value = 1.0 if clean else DIMMED_OPACITY
         self.prog["background"].write(np.asarray(background, dtype=np.float32).tobytes())
         self.ctx.enable(self._moderngl.DEPTH_TEST)
         self.ctx.disable(self._moderngl.CULL_FACE)
@@ -1592,30 +1644,38 @@ class GLRenderer:
 
         fbo.depth_mask = True
         dealership = self._view_dealership(show_textures, show_dealership)
+        lighting = LAMP_WEATHER.get(self.textures.state, DAYLIGHT) if dealership is not None else DAYLIGHT
         shadows = None
         if dealership is not None:
-            if self._index_count:
+            if self._index_count and lighting is not OVERCAST:
                 shadows = dealership.vehicle_shadows(self, show_stock, fbo)
-            dealership.draw(self.scene, mvp, self._index_count / (3 * self.scene.triangle_count), shadows=shadows)
+            dealership.draw(self.scene, mvp, self._index_count / (3 * self.scene.triangle_count),
+                            shadows=shadows, lighting=lighting, state=self.textures.state, original=show_stock, renderer=self)
+            dealership.draw_sky(lighting, view, projection)
         else:
             self.ctx.clear(*background, 1.0)
             self.line_prog["mvp"].write(mvp.T.copy().tobytes())
-            if self._grid_vao is not None:
+            if self._grid_vao is not None and not clean:
                 self._grid_vao.render(mode=self._moderngl.LINES)
 
         vao = self._vao_stock if show_stock else self._vao_conv
         self.prog["use_texture"].value = False
         self.prog["alpha_scale"].value = 1.0
         if vao is not None and self._index_count:
-            if shadows is not None:
-                shadows.bind(self.prog)
+            if dealership is not None:
+                if shadows is not None:
+                    shadows.bind(self.prog)
+                self.prog["forecourt_daylight"].value = True
+                lighting.bind(self.prog)
+                dealership.projections.bind(self.prog, VEHICLE_LAMP_UNIT)
+                dealership.projections.bind_street(self.prog, view)
                 self.prog["sun_view"].value = tuple(view[:3, :3] @ WORLD_SUN)
                 self.prog["up_view"].value = tuple(view[:3, 2])
             else:
                 self.prog["forecourt_daylight"].value = False
             self.prog["mvp"].write(mvp.T.copy().tobytes())
             self.prog["view"].write(view.astype(np.float32).T.copy().tobytes())
-            if show_structures and self.structures.model is not None:
+            if structures and not clean:
                 with self.transparency.surfaces(fbo, distance) as translucent_fbo:
                     if show_textures:
                         self.textures.render(show_stock, view, translucent_fbo, diagnostic=True)
@@ -1634,7 +1694,21 @@ class GLRenderer:
         # on buffer order; writes off so two overlapping boxes cannot reject
         # each other, and so a box never hides a mesh behind it.
         trigger_vao = self._vao_trigger_stock if show_stock else self._vao_trigger_conv
-        if trigger_vao is not None and self._trigger_index_count:
+        triggers = not clean and trigger_vao is not None and self._trigger_index_count
+        lines = not clean and (self._trigger_outline_index_count or self._outline_index_count or structures)
+        if bloom_enabled:
+            from beamxp.preview_bloom import PreviewBloom
+
+            if self.bloom is None:
+                self.bloom = PreviewBloom(self.ctx)
+            if self._fbo_ms is not None:
+                self.ctx.copy_framebuffer(self._fbo, fbo)
+            # 2026-12-09: Overlays need the original multisample depth. An
+            # ordinary photo can finish on the resolved colour target directly.
+            if not (triggers or lines):
+                fbo = self._fbo
+            self.bloom.draw(self._fbo, fbo, self._frame_resources, lighting)
+        if triggers:
             if self.prog.get("mvp", None) is not None:
                 self.prog["mvp"].write(mvp.T.copy().tobytes())
                 self.prog["view"].write(view.astype(np.float32).T.copy().tobytes())
@@ -1643,8 +1717,7 @@ class GLRenderer:
             trigger_vao.render(mode=self._moderngl.TRIANGLES, vertices=self._trigger_index_count)
             fbo.depth_mask = True
             self.prog["alpha_scale"].value = 1.0
-        structures = show_structures and self.structures.model is not None
-        if self._trigger_outline_index_count or self._outline_index_count or structures:
+        if lines:
             # 2026-12-06: Inspection lines show through the vehicle, while a
             # foreground roof or wall occludes them exactly like the bodywork.
             if dealership is None:
@@ -1659,18 +1732,29 @@ class GLRenderer:
                     fbo.color_mask = (True, True, True, True)
                     fbo.use()
             fbo.depth_mask = False
+            line_width = self.ctx.line_width
             try:
-                self._draw_inspection_lines(mvp, show_stock, structures, width, height, show_proposals)
+                self._draw_inspection_lines(mvp, show_stock, structures, width, height, show_proposals,
+                                            update_hover=not refinement_sample)
             finally:
+                self.ctx.line_width = line_width
                 fbo.depth_mask = True
                 self.ctx.enable(self._moderngl.DEPTH_TEST)
-        if self._fbo_ms is not None:
+        if fbo is self._fbo_ms:
             self.ctx.copy_framebuffer(self._fbo, self._fbo_ms)
-        data = self._fbo.read(components=3)
-        image = Image.frombytes("RGB", (width, height), data)
-        return image.transpose(Image.FLIP_TOP_BOTTOM)
+        result = self._fbo
+        if refinement_sample:
+            result = self._display_fbo
+            result.use()
+            self._fbo.color_attachments[0].use(0)
+            self._aa_program["weight"].value = 1. / (refinement_sample + 1)
+            self._aa_vao.render(vertices=3)
+            if refinement_sample < len(SUBPIXEL_OFFSETS):
+                return None
+        data = result.read(components=3)
+        return Image.frombytes("RGB", (width, height), data, "raw", "RGB", 0, -1)
 
-    def _draw_inspection_lines(self, mvp, show_stock, structures, width, height, show_proposals):
+    def _draw_inspection_lines(self, mvp, show_stock, structures, width, height, show_proposals, *, update_hover):
         trigger = self._vao_trigger_outline_stock if show_stock else self._vao_trigger_outline_conv
         selected = self._vao_outline_stock if show_stock else self._vao_outline_conv
         for vao, count, line_width, color in (
@@ -1691,7 +1775,7 @@ class GLRenderer:
             selection = {aliases.get(name, name) for name in self._selected_names}
             visible = ({aliases.get(name, name) for name in visible_group_names(self.scene, self._visible_names, False)}
                        if self.scene is not None and self._visible_names is not None else None)
-            self.structures.draw(mvp, width, height, selection, show_stock, visible, show_proposals)
+            self.structures.draw(mvp, width, height, selection, show_stock, visible, show_proposals, update_hover)
 
     def _ensure_pick_fbo(self, width: int, height: int) -> None:
         if self._pick_fbo is not None and self._pick_size == (width, height):
@@ -1793,7 +1877,7 @@ class MeshPreview:
         from tkinter import ttk
 
         self._tk = tk
-        self.frame = ttk.Frame(parent)
+        self.frame = tk.Frame(parent, borderwidth=0, highlightthickness=0)
         self.renderer = create_renderer()  # raises -> caller falls back
         self.scene: SceneData | None = None
         self.visible_ids: set[str] | None = None
@@ -1830,6 +1914,7 @@ class MeshPreview:
         self._press_moved = False
         self._press_time = 0.0
         self._render_pending = False
+        self._render_timer = None
         self._photo = None
         # Set by the host app: called with the picked mesh name (an object_id)
         # on a stationary left click, or None when empty space is clicked.
@@ -1841,7 +1926,8 @@ class MeshPreview:
 
         toolbar = ttk.Frame(self.frame)
         toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 4))
-        ttk.Label(toolbar, text="Preview").pack(side="left")
+        fullscreen_button = ttk.Button(toolbar, text="Fullscreen", command=lambda: self.presentation.toggle())
+        fullscreen_button.pack(side="left")
         self.status_var = tk.StringVar(value=self.status_text)
         ttk.Label(toolbar, textvariable=self.status_var, foreground="#888888").pack(side="left", padx=(10, 0))
         ttk.Button(toolbar, text="Reset", command=self.reset_view, width=8).pack(side="right")
@@ -1861,10 +1947,10 @@ class MeshPreview:
                         command=self._toggle_structures).pack(side="right", padx=(0, 10))
         from beamxp.preview_vehicle_state import RENDER_STATES
         self.render_state_var = tk.StringVar(value="Untextured")
-        render_mode = ttk.Combobox(toolbar, textvariable=self.render_state_var,
-                                  values=RENDER_STATES, state="readonly", width=14)
-        render_mode.pack(side="right", padx=(0, 10))
-        render_mode.bind("<<ComboboxSelected>>", self._set_render_state)
+        self.render_mode = ttk.Combobox(toolbar, textvariable=self.render_state_var,
+                                        values=RENDER_STATES, state="readonly", width=14)
+        self.render_mode.pack(side="right", padx=(0, 10))
+        self.render_mode.bind("<<ComboboxSelected>>", self._set_render_state)
 
         self.canvas = tk.Canvas(self.frame, width=420, height=420, background="#131519", highlightthickness=1)
         self.canvas.grid(row=1, column=0, sticky="nsew")
@@ -1911,11 +1997,17 @@ class MeshPreview:
             self.canvas.bind("<Button-4>", lambda _e: self._zoom(1 / 1.15))
             self.canvas.bind("<Button-5>", lambda _e: self._zoom(1.15))
 
+        from beamxp.preview_window import PreviewPresentation
+        self.presentation = PreviewPresentation(self, toolbar, fullscreen_button)
+
     # --- tk plumbing -----------------------------------------------------
     def grid(self, **kwargs) -> None:
         self.frame.grid(**kwargs)
 
     def destroy(self) -> None:
+        self.presentation.close()
+        if self._render_timer is not None:
+            self.frame.after_cancel(self._render_timer)
         self._texture_upload_generation += 1
         self.diagnostics.detach("textures")
         self.diagnostics.detach("structures")
@@ -1936,6 +2028,11 @@ class MeshPreview:
             self.renderer.textures.cancel_uploads()
             self.renderer.structures.release()
             self.renderer.transparency.release()
+            if self.renderer.bloom is not None:
+                self.renderer.bloom.release()
+            self.renderer._frame_resources.close()
+            self.renderer._aa_vao.release()
+            self.renderer._aa_program.release()
             self.renderer.ctx.release()
         except Exception:
             pass
@@ -2205,7 +2302,7 @@ class MeshPreview:
                             for _surface, material in self.renderer.textures.matches)
             total = len(self.scene.surfaces) if self.scene else 0
             reduced = self.renderer.textures.reduced_maps
-            quality = f" · Reduced resolution: {reduced} map(s)" if reduced else ""
+            quality = f" · Downscaled maps: {reduced} (preview texture budget)" if reduced else ""
             missing = f" ({total - available} unavailable)" if not pending and available < total else ""
             self.texture_status_var.set(
                 f"Textures: {available}/{total} surfaces{missing}{quality} · {self._correction_status}")
@@ -2421,6 +2518,8 @@ class MeshPreview:
             self.set_message(f"pick failed: {exc}")
             return
         self.on_pick(mesh, accumulate)
+        if getattr(self, "presentation", None) and self.presentation.fullscreen:
+            self.canvas.focus_set()
 
     def _mouse_wheel(self, event) -> None:
         self._zoom(1 / 1.15 if event.delta > 0 else 1.15)
@@ -2439,37 +2538,49 @@ class MeshPreview:
         self.request_render()
 
     # --- rendering ---------------------------------------------------------
+    def render_view(self, width, height, *, clean=False, refinement_sample=0):
+        return self.renderer.render(
+            width, height, target=self.target, yaw=self.yaw, pitch=self.pitch, distance=self.distance,
+            show_stock=self.show_stock, show_textures=self.show_textures,
+            show_dealership=self.renderer.dealership is not None, show_structures=self.show_structures,
+            show_proposals=self.show_proposals, refinement_sample=refinement_sample, clean=clean,
+        )
+
     def request_render(self) -> None:
+        if presentation := getattr(self, "presentation", None):
+            presentation.finish_capture()
         if self._render_pending:
             return
+        if self._render_timer is not None:
+            self.frame.after_cancel(self._render_timer)
         self._render_pending = True
-        self.frame.after_idle(self._render_now)
+        self._render_timer = self.frame.after_idle(self._render_now)
 
-    def _render_now(self) -> None:
+    def _render_now(self, refinement_sample=0) -> None:
         self._render_pending = False
+        self._render_timer = None
         width = self.canvas.winfo_width()
         height = self.canvas.winfo_height()
         if width < 16 or height < 16:
             return
+        if refinement_sample and (self.renderer.size != (width, height) or self._texture_uploading):
+            refinement_sample = 0
+        started = time.perf_counter()
         try:
-            image = self.renderer.render(
-                width,
-                height,
-                target=self.target,
-                yaw=self.yaw,
-                pitch=self.pitch,
-                distance=self.distance,
-                show_stock=self.show_stock,
-                show_textures=self.show_textures,
-                show_dealership=self.renderer.dealership is not None,
-                show_structures=self.show_structures,
-                show_proposals=self.show_proposals,
-            )
+            image = self.render_view(width, height, refinement_sample=refinement_sample)
         except Exception as exc:  # keep the GUI alive on driver hiccups
             self.set_message(f"render failed: {exc}")
             return
-        from PIL import ImageTk
+        if image is not None:
+            from PIL import ImageTk
 
-        self._photo = ImageTk.PhotoImage(image)
-        self.canvas.itemconfigure(self._image_item, image=self._photo)
-        self.canvas.tag_raise(self._message_item)
+            self._photo = ImageTk.PhotoImage(image)
+            self.canvas.itemconfigure(self._image_item, image=self._photo)
+            self.canvas.tag_raise(self._message_item)
+        # 2026-12-08: Let input and texture updates interrupt between samples.
+        # Only the immediate frame and the finished average cross back to Tk.
+        if self.scene is not None and not self._texture_uploading and refinement_sample < len(SUBPIXEL_OFFSETS):
+            if not refinement_sample:
+                self._refinement_interval_ms = max(20, math.ceil((time.perf_counter() - started) * 1000))
+            delay = self._refinement_interval_ms if refinement_sample else max(120, self._refinement_interval_ms)
+            self._render_timer = self.frame.after(delay, self._render_now, refinement_sample + 1)

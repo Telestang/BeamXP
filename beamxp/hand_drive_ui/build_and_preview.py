@@ -206,7 +206,7 @@ class BuildAndPreviewMixin:
             else:
                 cancel()
         self.worker_running = busy
-        # Build + Install and Blender Preview are vehicle-scoped like the rest,
+        # eXPort Vehicle and Blender Preview are vehicle-scoped like the rest,
         # so finishing a build must not re-enable them over an empty window.
         self._refresh_vehicle_control_state()
         if hasattr(self, "busy_progress"):
@@ -440,7 +440,7 @@ class BuildAndPreviewMixin:
             self.install_button.configure(text="Cancelling…" if stopping else "Cancel",
                                           state="disabled" if stopping or job.committing else "normal")
         else:
-            self.install_button.configure(text="Build + Install")
+            self.install_button.configure(text="eXPort Vehicle")
 
     def _cancel_build(self):
         job = getattr(self, "_foreground_job", None)

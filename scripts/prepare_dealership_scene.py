@@ -34,7 +34,8 @@ from beamxp.preview_dealership import (
     MARKING_RGB,
     STREET_SURFACE,
 )
-from scripts.forecourt_lighting import bake_lighting
+from beamxp.preview_projection_lighting import STREET_LAMP_SURFACE
+from scripts.forecourt_lighting import LIGHT_CHANNELS, bake_lighting
 from scripts.forecourt_props import (
     TREE_TEXTURES,
     plant_trees,
@@ -1494,13 +1495,16 @@ def texture_inventory(arrays, uses, level, signs, weathered_surfaces):
     record("weathering", "building, paving and asphalt weathering masks", [], weathered_surfaces)
     outputs["weathering"]["recipe"] = "scripts/forecourt_weathering.py"
     record("lighting", "static forecourt irradiance", [], set().union(*uses.values()))
+    outputs["lighting"]["channels"] = LIGHT_CHANNELS
     outputs["lighting"]["recipe"] = "scripts/forecourt_lighting.py"
     for info in outputs.values():
         if "recipe" in info:
             source = (FORECOURT_MATERIALS.parents[1] / info["recipe"]).read_text(encoding="utf-8")
             info["recipe_sha256"] = hashlib.sha256(source.encode()).hexdigest()
     return {"archives": {k: Path(z.filename).name for k, z in archives.items()},
-            "image_input_sha256": dict(sorted(inputs.items())), "textures": outputs}
+            "image_input_sha256": dict(sorted(inputs.items())), "textures": outputs,
+            "runtime_texture_sha256": {folder + "daylight_sky.jpg":
+                                       hashlib.sha256((FORECOURT_MATERIALS / "daylight_sky.jpg").read_bytes()).hexdigest()}}
 
 
 def ground_weather_charts(sections, mask, contacts, height, geometry, centre):
@@ -1705,9 +1709,17 @@ def bake(map_path, signs_path, output):
         for i, (key, chunks) in enumerate(geometry.items()):
             batches.append(("image_" + str(i), sum(map(len, chunks)), modes.get(key, 0)))
         vertices = np.vstack([chunk for chunks in geometry.values() for chunk in chunks]).astype("f4")
-        arrays["lighting"] = image_bytes(bake_lighting(vertices, batches, arrays))
+        # 2026-12-08: Preserve one draw range per physical streetlight. The
+        # preview locates each lantern using its authored diffuser UV band.
+        render_batches = []
+        for (key, chunks), batch in zip(geometry.items(), batches, strict=True):
+            if key == "streetlight":
+                render_batches.extend((batch[0], len(chunk), STREET_LAMP_SURFACE) for chunk in chunks)
+            else:
+                render_batches.append(batch)
+        arrays["lighting"] = image_bytes(bake_lighting(vertices, render_batches, arrays))
         inventory = texture_inventory(arrays, uses, level, signs, weathering.surfaces)
-    np.savez_compressed(output, vertices=vertices, batches=json.dumps(batches), **arrays)
+    np.savez_compressed(output, vertices=vertices, batches=json.dumps(render_batches), **arrays)
     Path(output).with_suffix(".textures.json").write_text(
         json.dumps(inventory, indent=2) + "\n", encoding="utf-8", newline="\n")
 

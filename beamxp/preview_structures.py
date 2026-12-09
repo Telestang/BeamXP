@@ -26,7 +26,7 @@ class StructureRenderer:
             self.model = model
             self.drawing = None
 
-    def draw(self, mvp, width, height, selection, original, visible=None, show_proposals=False):
+    def draw(self, mvp, width, height, selection, original, visible=None, show_proposals=False, update_hover=True):
         if self.model is None:
             return
         key = frozenset(selection), original, None if visible is None else frozenset(visible), show_proposals
@@ -53,6 +53,8 @@ class StructureRenderer:
             self.vaos[2].render(mode=gl.POINTS, vertices=len(self.draw_arrays[2]))
         finally:
             ctx.line_width, ctx.point_size = line_width, point_size
+        if not update_hover:
+            return
         points = self.drawing['points'][:, :3]
         clip = np.column_stack((points, np.ones(len(points)))) @ mvp.T
         valid = clip[:, 3] > 1e-7

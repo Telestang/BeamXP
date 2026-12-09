@@ -1,0 +1,26 @@
+{
+  "date": "2026-12-08",
+  "downloaded_assets": {
+    "kloofendal_38d_partly_cloudy_puresky": {
+      "title": "Kloofendal 38d Partly Cloudy (Pure Sky)",
+      "photography": "Greg Zaal",
+      "sky_edits": "Jarod Guest",
+      "source": "https://polyhaven.com/a/kloofendal_38d_partly_cloudy_puresky",
+      "licence": "CC0 1.0",
+      "licence_url": "https://polyhaven.com/license",
+      "files": [{
+        "url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/4k/kloofendal_38d_partly_cloudy_puresky_4k.hdr",
+        "publisher_md5": "f0e9e19f824767c92f36d2af7ae605b8",
+        "sha256": "257fa01e23f33197156c4d69234a89111b143f747c8f1a356846256b747d150e"
+      }]
+    }
+  },
+  "composites": {
+    "assets/forecourt_materials/daylight_sky.jpg": {
+      "sha256": "62a33683cb0dbabe525282db3617883e5f46f55e4e4803965acbea0570feb510",
+      "image_inputs": ["kloofendal_38d_partly_cloudy_puresky_4k.hdr"],
+      "recipe": "scripts/prepare_daylight_sky.py",
+      "edits": "Crop to the upper hemisphere, align the photographed solar disc to the forecourt light while keeping the horizon level, tone-map to display RGB and encode a 4096 by 1024 JPEG."
+    }
+  }
+}

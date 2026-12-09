@@ -18,6 +18,10 @@ def test_saved_material_can_use_all_maps_alongside_the_shadow_atlas():
     assert upgraded["layers"]["array"].startswith("array:")
     assert plan["array"] is None
     assert upgrade_sampler_plan(upgraded) is upgraded
+    direct = upgrade_sampler_plan(upgraded, len(plan["keys"]))
+    assert direct == material
+    assert upgrade_sampler_plan(direct, len(plan["keys"])) is direct
+    assert upgrade_sampler_plan(direct) == upgraded
 
 
 def test_vehicle_receives_and_casts_forecourt_shadows(textured_renderer, monkeypatch):

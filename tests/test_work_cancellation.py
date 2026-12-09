@@ -65,7 +65,7 @@ def test_cancel_button_signals_job_and_ignores_late_progress():
     app._show_error.assert_not_called()
     app._handle_build_progress.assert_not_called()
     app._refresh_build_button()
-    app.install_button.configure.assert_called_with(text='Build + Install')
+    app.install_button.configure.assert_called_with(text='eXPort Vehicle')
 
 
 def test_cancellation_releases_only_its_adopted_preparation():

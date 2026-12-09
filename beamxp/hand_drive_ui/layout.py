@@ -686,11 +686,11 @@ class LayoutMixin:
         buttons.grid(row=3, column=0, sticky="ew", pady=(8, 0))
         buttons.columnconfigure((0, 1, 2), weight=1, uniform="build_actions")
         self.install_button = ttk.Button(
-            buttons, text="Build + Install", command=lambda: self._start_build(install=True), state="disabled"
+            buttons, text="eXPort Vehicle", command=lambda: self._start_build(install=True), state="disabled"
         )
         self.install_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         self.test_button = ttk.Button(
-            buttons, text="Build+Install+Test", command=lambda: self._start_build(install=True, test=True), state="disabled"
+            buttons, text="eXPort Vehicle + Test", command=lambda: self._start_build(install=True, test=True), state="disabled"
         )
         self.test_button.grid(row=0, column=1, sticky="ew", padx=4)
         self.blender_button = ttk.Button(

@@ -8,7 +8,7 @@ import pytest
 from test_textured_preview import CAMERA
 from test_textured_preview import textured_renderer as _textured_renderer
 
-from beamxp.preview_layers import layer_plan
+from beamxp.preview_layers import SAMPLERS, layer_plan
 from beamxp.preview_map_specs import MAP_SPECS, normal_encoding
 from beamxp.preview_materials import corrected_materials
 from beamxp.preview_vehicle_state import switch_target
@@ -154,7 +154,7 @@ def test_corrected_normal_is_live_and_stock_remains_original(textured_renderer):
     np.testing.assert_allclose(uncorrected, old, atol=3)
 
 
-def test_four_layers_over_sampler_limit_render_and_pick(textured_renderer):
+def test_wide_material_renders_and_picks_with_native_maps_or_an_overflow_array(textured_renderer):
     renderer, _ = textured_renderer
     images, stages = {}, []
     for i in range(4):
@@ -164,12 +164,28 @@ def test_four_layers_over_sampler_limit_render_and_pick(textured_renderer):
             stage[MAP_SPECS[channel][0][0]] = reference
             images[reference] = [128 + i, 128 + channel, 255, 255] if channel == 3 else [170 + i * 3 + channel]*3 + [255]
         stages.append(stage)
+    images["map0_0"] = np.full((32, 64, 4), images["map0_0"], np.uint8)
     descriptor = material(stages[0], images, Stages=stages, activeLayers=4)
-    assert descriptor["layers"]["array"]
-    picture = draw(renderer, [descriptor])
-    assert picture[100, 100, :3].mean() > 40
-    assert renderer.ctx.error == "GL_NO_ERROR"
+    plan = descriptor["layers"]
+    assert plan["array"]
+    device_limit = renderer.material_samplers
+    renderer.material_samplers = SAMPLERS
+    fallback = draw(renderer, [descriptor])
+    assert set(renderer.textures.resident) == {plan["array"]}
+    fallback_bytes = renderer.textures.bytes
+    assert fallback[100, 100, :3].mean() > 40
     assert renderer.pick(100, 100, width=200, height=200, **CAMERA, show_textures=True) == "panel"
+    assert renderer.ctx.error == "GL_NO_ERROR"
+
+    renderer.material_samplers = device_limit
+    native = draw(renderer, [descriptor])
+    if len(plan["keys"]) <= device_limit:
+        assert set(renderer.textures.resident) == set(plan["keys"])
+        assert all(renderer.textures.allocations[key].size == size for key, size in plan["sizes"].items())
+        assert renderer.textures.bytes < fallback_bytes
+    np.testing.assert_allclose(native[100, 100], fallback[100, 100], atol=2)
+    assert renderer.pick(100, 100, width=200, height=200, **CAMERA, show_textures=True) == "panel"
+    assert renderer.ctx.error == "GL_NO_ERROR"
 
 
 def test_normal_encoding_comes_from_dds_format(tmp_path):
@@ -209,6 +225,82 @@ def test_state_change_reuses_base_map_and_only_uploads_emissive_map(textured_ren
     assert all(renderer.textures.resident[key] is entry for key, entry in residents.items())
     after = draw(renderer, [off, on])
     assert after[100, 100, 1] > before[100, 100, 1] + 100
+
+
+def test_lamp_presets_relight_the_forecourt_and_reflections_but_keep_emission(textured_renderer):
+    renderer, _ = textured_renderer
+    glow = np.zeros((16, 16, 4), "u1")
+    glow[:, 8:, 1] = 220
+    glow[..., 3] = 255
+    panel = material({"baseColorFactor": [.53, .53, .53, 1], "emissiveMap": "glow",
+                      "emissiveFactor": [1, 1, 1]}, {"glow": glow})
+    renderer.textures.state = "Sidelights"
+    overcast = draw(renderer, [panel])
+    yard = renderer.dealership
+    assert yard.shadows is None
+    sky = yard.sky_vao
+
+    def frame(state, camera=CAMERA, **options):
+        renderer.textures.state = state
+        return np.asarray(renderer.render(200, 200, **camera, show_stock=True, show_textures=True, **options)).astype(int)
+
+    daylight = frame("Ignition on")
+    moonlight = frame("Headlights")
+    np.testing.assert_allclose(moonlight, frame("High beam"), rtol=0, atol=1)
+    assert yard.sky_vao is sky
+    # 2026-12-08: Sample the matte side of the panel and the emissive side
+    # separately. A screen-wide exposure filter would dim both together.
+    assert daylight[100, 75].mean() > overcast[100, 75].mean() > moonlight[100, 75].mean() + 25
+    assert moonlight[100, 125, 1] > 200
+    sky_camera = dict(CAMERA, target=(0, 0, 15), pitch=-1.)
+    assert frame("Sidelights", sky_camera).mean() > frame("Headlights", sky_camera).mean() + 25
+    np.testing.assert_allclose(frame("Sidelights"), overcast, rtol=0, atol=1)
+    np.testing.assert_allclose(frame("Ignition off"), daylight, rtol=0, atol=1)
+    np.testing.assert_array_equal(frame("High beam", show_dealership=False),
+                                  frame("Ignition off", show_dealership=False))
+    assert renderer.ctx.error == "GL_NO_ERROR"
+
+
+def test_moon_stays_in_the_world_light_direction_as_camera_moves(textured_renderer):
+    from beamxp.preview_daylight import WORLD_SUN
+
+    renderer, _ = textured_renderer
+    renderer.textures.state = "Headlights"
+    azimuth = np.arctan2(-WORLD_SUN[0], WORLD_SUN[1])
+    pitch = -np.arcsin(WORLD_SUN[2])
+
+    def sky(yaw, target):
+        frame = renderer.render(240, 240, target=target, yaw=yaw, pitch=pitch,
+                                distance=2, show_textures=True)
+        return np.asarray(frame)[40:200, 40:200].astype(int)
+
+    centered = sky(azimuth, (0, 0, 75))
+    assert centered[79:81, 79:81].mean() > 180
+    assert centered[60, 60].mean() < 70
+    np.testing.assert_allclose(centered, sky(azimuth, (12, 5, 82)), rtol=0, atol=1)
+    assert sky(azimuth + .35, (0, 0, 75))[79:81, 79:81].mean() < 60
+
+
+def test_ignition_skies_share_world_aligned_clouds_and_sun(textured_renderer):
+    from beamxp.preview_daylight import WORLD_SUN
+
+    renderer, _ = textured_renderer
+    azimuth = np.arctan2(-WORLD_SUN[0], WORLD_SUN[1])
+    pitch = -np.arcsin(WORLD_SUN[2])
+
+    def frame(state, yaw=azimuth, target=(0, 0, 75)):
+        renderer.textures.state = state
+        return np.asarray(renderer.render(240, 160, target=target, yaw=yaw, pitch=pitch, distance=2, show_textures=True))
+
+    sun = frame("Ignition off")
+    panorama = renderer.dealership.daylight_sky
+    assert sun[80, 120].min() > 245
+    away = frame("Ignition on", azimuth + np.pi)
+    assert np.median(away[..., 2]) > np.median(away[..., 0]) + 15
+    assert np.ptp(away[..., 0]) > 35
+    np.testing.assert_allclose(frame("Ignition on", target=(18, -5, 80)), sun, atol=1, rtol=0)
+    assert renderer.dealership.daylight_sky is panorama
+    assert renderer.ctx.error == "GL_NO_ERROR"
 
 
 def test_normal_map_obeys_independent_uv_channel(textured_renderer):

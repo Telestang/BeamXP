@@ -127,12 +127,11 @@ class TextureRenderer:
                     self.batches[index] = (*batch[:5], centers, *batch[6:])
 
     def set_materials(self, materials):
-        self.materials = materials
+        self.materials = [upgrade_sampler_plan(material, self.owner.material_samplers) for material in materials]
         self._draw_plan_signatures = {}
         material_index = {}
         signatures, plans = {}, {}
-        for material in materials:
-            material = upgrade_sampler_plan(material)
+        for material in self.materials:
             # 2026-11-07: Recipes drive preparation, not GPU binding. Shared
             # layer plans are fingerprinted once per update; inspect their
             # contents so even an in-place descriptor edit invalidates reuse.

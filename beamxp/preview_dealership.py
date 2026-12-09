@@ -4,16 +4,32 @@ import io
 import json
 import time
 import weakref
-from functools import lru_cache
+from functools import cache, lru_cache
 from pathlib import Path
 
 import moderngl
 import numpy as np
 from PIL import Image
 
-from beamxp.preview_daylight import INWARD, SHADOW_SHADER, VehicleShadows
+from beamxp.preview_daylight import INWARD, SHADOW_SHADER, WORLD_SUN, VehicleShadows
+from beamxp.preview_projection_lighting import (
+    LENS_UV_MIN,
+    PROJECTOR_SHADER,
+    STREET_COLOUR,
+    STREET_LAMP_SURFACE,
+    VERTEX_LIGHT_OFFSET,
+    ForecourtProjectors,
+    diffuser_axes,
+)
+from beamxp.preview_weather import (
+    DAYLIGHT,
+    MOONLIGHT,
+    SKY_FRAGMENT,
+    SKY_VERTEX,
+    WEATHER_UNIFORMS,
+)
 
-SKY = (.68, .74, .80)
+SKY = DAYLIGHT.horizon
 GL_SAMPLE_ALPHA_TO_COVERAGE = 0x809E
 GL_SAMPLE_ALPHA_TO_ONE = 0x809F
 COURTYARD_SURFACE = 1
@@ -23,6 +39,7 @@ MARKING_RGB = (222, 220, 213)
 
 VERTEX_SHADER = """
 #version 330
+#define VERTEX_LIGHT_OFFSET """ + str(VERTEX_LIGHT_OFFSET) + """
 uniform mat4 mvp;
 uniform mat4 shadow_matrix;
 uniform vec3 origin;
@@ -38,24 +55,33 @@ out vec2 texcoord;
 out vec2 weather_coord;
 out vec2 relative_position;
 out vec2 yard_xy;
-out float light;
-out vec2 light_uv;
+centroid out vec4 light;
+centroid out vec2 light_uv;
 out vec3 shadow_coord;
+out vec3 world_position;
 void main() {
     vec2 right = vec2(inward.y, -inward.x);
     relative_position = right * position.x + inward * (position.y + setback);
     yard_xy = position.xy;
     vec4 world = vec4(origin + vec3(relative_position, position.z - parking_height), 1.0);
     gl_Position = mvp * world;
+    world_position = world.xyz;
     shadow_coord = (shadow_matrix * world).xyz * .5 + .5;
     texcoord = uv;
     weather_coord = weather_uv;
     // 2026-12-07: Small surfaces carry vertex light. Larger faces index
     // texel centres in a static lightmap using the same vertex attribute.
     ivec2 size = textureSize(lighting, 0);
-    int index = max(0, int(-daylight) - 1);
-    light_uv = (vec2(index % size.x, index / size.x) + .5) / vec2(size);
-    light = daylight < 0. ? 1. : daylight;
+    int index = daylight < 0. ? int(-daylight) - 1 : int(daylight) - VERTEX_LIGHT_OFFSET;
+    ivec2 pixel = ivec2(index % size.x, index / size.x);
+    light_uv = daylight < 0. ? (vec2(pixel) + .5) / vec2(size) : vec2(-1.);
+    if (daylight >= VERTEX_LIGHT_OFFSET) {
+        light = texelFetch(lighting, pixel, 0);
+    } else {
+        int packed_light = int(max(daylight, 0.));
+        vec2 rg = daylight >= 256. ? vec2((packed_light >> 8) - 1, packed_light & 255) / 255. : vec2(daylight);
+        light = vec4(rg, 0., 0.);
+    }
 }
 """
 
@@ -64,7 +90,10 @@ FRAGMENT_SHADER = f"""
 #define COURTYARD_SURFACE {COURTYARD_SURFACE}
 #define STREET_SURFACE {STREET_SURFACE}
 #define FOLIAGE_SURFACE {FOLIAGE_SURFACE}
-""" + SHADOW_SHADER + """
+#define STREET_LAMP_SURFACE {STREET_LAMP_SURFACE}
+#define LENS_UV_MIN {LENS_UV_MIN}
+#define STREET_COLOUR vec3{STREET_COLOUR}
+""" + SHADOW_SHADER + WEATHER_UNIFORMS + PROJECTOR_SHADER + """
 uniform sampler2D albedo;
 uniform sampler2D road_mask;
 uniform sampler2D grass;
@@ -84,15 +113,30 @@ in vec2 texcoord;
 in vec2 weather_coord;
 in vec2 relative_position;
 in vec2 yard_xy;
-in float light;
-in vec2 light_uv;
+centroid in vec4 light;
+centroid in vec2 light_uv;
 out vec4 frag;
-float vehicle_shadow() {
-    if (!forecourt_daylight) return 1.;
+float vehicle_sun_blocked() {
+    if (!forecourt_daylight || weather == 1) return 0.;
     vec2 gradient = receiver_gradient();
     float blocked = 1. - sun_visibility(0., gradient);
-    if (blocked == 0.) return 1.;
-    return pow(1. - .43 * blocked * sun_visibility(1., gradient), 1./2.2);
+    if (blocked == 0.) return 0.;
+    return blocked * sun_visibility(1., gradient);
+}
+vec3 yard_illumination(vec3 normal) {
+    vec4 baked = light_uv.x < 0. ? light : texture(lighting, light_uv);
+    if (weather == 0) {
+        float visibility = 1. - .43 * vehicle_sun_blocked();
+        if (lamp_count == 0) return vec3(baked.r * pow(visibility, 1./2.2));
+        return pow(vec3(pow(baked.r, 2.2) * visibility) + projected_diffuse(normal), vec3(1./2.2));
+    }
+    vec2 linear = pow(baked.rg, vec2(2.2));
+    vec3 irradiance = sky_power * linear.g;
+    if (weather != 1)
+        irradiance += direct_power * max(0., linear.r - linear.g) * (1. - vehicle_sun_blocked());
+    if (baked_lamp_count > 0) irradiance += STREET_COLOUR * baked_street_energy(baked.ba);
+    if (lamp_count > baked_lamp_count) irradiance += projected_diffuse(normal);
+    return pow(irradiance, vec3(1./2.2));
 }
 vec3 dirtyAsphalt(vec3 colour, vec3 aggregate, float paved) {
     if (weather_coord.x <= 0.) return colour;
@@ -106,6 +150,9 @@ vec3 dirtyAsphalt(vec3 colour, vec3 aggregate, float paved) {
 }
 
 void main() {
+    // 2026-12-09: Take the derivatives before coverage discards neighbouring fragments.
+    vec3 normal = vec3(0.);
+    if (!occlusion_only && lamp_count > baked_lamp_count) normal = projector_receiver_normal();
     vec2 margin = min(yard_xy - bounds_xy.xy, bounds_xy.zw - yard_xy);
     float edge = min(margin.x, margin.y);
     if (max(margin.x, margin.y) < corner_radius) {
@@ -135,7 +182,7 @@ void main() {
             alpha = clamp((coverage-noise)/transition + .5, 0., 1.);
             if (alpha <= 0.) discard;
         }
-        frag = vec4(occlusion_only ? vec3(0.) : mix(horizon, leaf.rgb / leaf.a * light * texture(lighting, light_uv).r * vehicle_shadow(), fade), alpha);
+        frag = vec4(occlusion_only ? vec3(0.) : mix(horizon, leaf.rgb / leaf.a * yard_illumination(normal), fade), alpha);
         return;
     }
     if (occlusion_only) {
@@ -177,17 +224,20 @@ void main() {
             rgb = mix(rgb, paint_colour * mix(vec3(1.0), aggregate, .23), paint);
         }
         if (coverage.r > 0.) rgb = dirtyAsphalt(rgb, aggregate, coverage.r);
-        rgb *= light;
         float radius = length(relative_position / half_size);
         rgb *= 1.0 - shadow_strength * (1.0 - smoothstep(0.45, 1.15, radius));
     } else if (surface_mode == STREET_SURFACE) {
         vec3 wearAndPaint = texture(albedo, texcoord).rgb;
         vec3 grain = 2.0 * texture(asphalt_grain, yard_xy / 2.0).rgb;
         float grainStrength = mix(.65, .18, smoothstep(.55, .80, wearAndPaint.r));
-        rgb = dirtyAsphalt(wearAndPaint * mix(vec3(1.0), grain, grainStrength), grain, 1.) * light;
+        rgb = dirtyAsphalt(wearAndPaint * mix(vec3(1.0), grain, grainStrength), grain, 1.);
     } else {
         vec4 surface = texture(albedo, texcoord);
         if (surface.a < 0.5) discard;
+        if (weather == 2 && surface_mode == STREET_LAMP_SURFACE && texcoord.y > LENS_UV_MIN) {
+            frag = vec4(mix(horizon, vec3(1., .92, .78) * (.62 + .52 * surface.rgb), fade), alpha);
+            return;
+        }
         if (weather_coord.x > 0.) {
             // 2026-12-07: Deposit, damp growth and chalking modify the dry
             // albedo before lighting. Their atlas stays fixed to the surface.
@@ -196,17 +246,28 @@ void main() {
             surface.rgb = mix(surface.rgb, vec3(.22, .235, .155), .57 * wear.g);
             surface.rgb = mix(surface.rgb, vec3(.74, .72, .67), .39 * wear.b);
         }
-        rgb = surface.rgb * light;
+        rgb = surface.rgb;
     }
-    frag = vec4(mix(horizon, rgb * texture(lighting, light_uv).r * vehicle_shadow(), fade), alpha);
+    frag = vec4(mix(horizon, rgb * yard_illumination(normal), fade), alpha);
 }
 """
 
 
+@cache
+def daylight_panorama():
+    path = Path(__file__).resolve().parents[1] / "assets" / "forecourt_materials" / "daylight_sky.jpg"
+    with Image.open(path) as image:
+        return np.asarray(image.convert("RGB"))
+
+
 @lru_cache(maxsize=1)
 def load_forecourt():
+    # 2026-12-08: Decode the panorama on the forecourt loader thread. GL uploads
+    # consume these same pixels when they reach the sky in the upload queue.
+    daylight_panorama()
     path = Path(__file__).resolve().parents[1] / "assets" / "perryngton_forecourt.npz"
     with np.load(path, allow_pickle=False) as data:
+        @cache
         def pixels(name):
             with Image.open(io.BytesIO(data[name].tobytes())) as image:
                 return np.asarray(image)
@@ -225,8 +286,22 @@ class DealershipRenderer:
         self.scene_ref = None
         self.stock_ref = None
         self.shadows = None
+        self.projections = ForecourtProjectors(ctx)
+        self.sky_vao = None
         self.parked_ranges = ()
         vertices, batches, grass, mask, weathering, lighting, self.parking_heights, bounds, corner_radius = asset
+        self.street_lamps = []
+        self.street_diffuser_axes = []
+        yard_to_world = np.array([[INWARD[1], -INWARD[0]], INWARD])
+        start = 0
+        for mode, count, _ in batches:
+            if mode == STREET_LAMP_SURFACE:
+                fixture = vertices[start:start+count]
+                lens = fixture[fixture[:, 4] > LENS_UV_MIN, :3]
+                if len(lens):
+                    self.street_lamps.append((lens.min(axis=0) + lens.max(axis=0)) * .5)
+                    self.street_diffuser_axes.append(diffuser_axes(lens[:, :2] @ yard_to_world))
+            start += count
         self.height_range = np.array([vertices[:, 2].min(), vertices[:, 2].max()])
         try:
             self.program = ctx.program(vertex_shader=VERTEX_SHADER, fragment_shader=FRAGMENT_SHADER)
@@ -240,6 +315,7 @@ class DealershipRenderer:
             self.program["asphalt_grain"].value = 3
             self.program["weathering"].value = 4
             self.program["lighting"].value = 5
+            self.program["lamp_cookies"].value = 7
             self.program["paint_colour"].value = tuple(c / 255. for c in MARKING_RGB)
             self.program["inward"].value = tuple(INWARD)
             self.program["horizon"].value = SKY
@@ -254,8 +330,11 @@ class DealershipRenderer:
 
     def _upload_textures(self, batches, grass, mask, weathering, lighting):
         first = 0
+        textures = {}
         for mode, count, pixels in batches:
-            texture = self._texture(pixels)
+            if id(pixels) not in textures:
+                textures[id(pixels)] = self._texture(pixels)
+            texture = textures[id(pixels)]
             if mode == COURTYARD_SURFACE:
                 self.asphalt_grain = texture
             elif mode == STREET_SURFACE:
@@ -278,8 +357,16 @@ class DealershipRenderer:
         self.weathering = self._texture(weathering)
         self.weathering.repeat_x = self.weathering.repeat_y = False
         yield
-        self.lighting = self.ctx.texture(lighting.shape[::-1], 1, lighting, alignment=1)
+        self.daylight_sky = self._texture(daylight_panorama())
+        self.daylight_sky.repeat_y = False
+        yield
+        channels = lighting.shape[2] if lighting.ndim == 3 else 1
+        self.lighting = self.ctx.texture(lighting.shape[:2][::-1], channels, lighting, alignment=1)
         self.resources.append(self.lighting)
+        if channels == 1:
+            self.lighting.swizzle = "RR00"
+        elif channels == 2:
+            self.lighting.swizzle = "RG00"
         # 2026-12-07: Charts end on texel centres. A mip chain would mix
         # unrelated surfaces at the edges of tightly packed charts.
         self.lighting.filter = (moderngl.LINEAR, moderngl.LINEAR)
@@ -300,6 +387,7 @@ class DealershipRenderer:
         return texture
 
     def release(self):
+        self.projections.release()
         if self.shadows is not None:
             self.shadows.release()
             self.shadows = None
@@ -342,6 +430,9 @@ class DealershipRenderer:
         self.program["parking_height"].value = self.parking_height
         self.program["origin"].value = tuple(self.origin)
         self.program["half_size"].value = tuple(half_size)
+        right = np.array([INWARD[1], -INWARD[0]])
+        self.street_positions = tuple((*tuple(self.origin[:2] + right*x + INWARD*(y+self.setback)),
+                                      self.origin[2] + z - self.parking_height) for x, y, z in self.street_lamps)
         self.stock_ref = weakref.ref(scene.verts_stock)
         self.parked_ranges = ranges
         self.scene_ref = weakref.ref(scene)
@@ -352,8 +443,39 @@ class DealershipRenderer:
         self.shadows.prepare(renderer, self, stock, target)
         return self.shadows
 
-    def draw(self, scene, mvp, visible_fraction=0., *, occlusion_only=False, shadows=None):
+    def draw_sky(self, lighting, view, projection):
+        if self.sky_vao is None:
+            self.sky_program = self.ctx.program(vertex_shader=SKY_VERTEX, fragment_shader=SKY_FRAGMENT)
+            self.resources.append(self.sky_program)
+            self.sky_vao = self.ctx.vertex_array(self.sky_program, [])
+            self.resources.append(self.sky_vao)
+            self.sky_program["moon_direction"].value = tuple(WORLD_SUN)
+            self.sky_program["daylight_panorama"].value = 0
+        # 2026-12-08: The sky follows camera rotation and perspective. Translating
+        # the orbit target must not drag the cloud ceiling or moon across the sky.
+        basis = view[:3, :3].T * (1./projection[0, 0], 1./projection[1, 1], -1.)
+        basis[:, 2] += basis[:, :2] @ projection[:2, 2]
+        self.sky_program["ray_basis"].write(basis.T.astype("f4").tobytes())
+        self.sky_program["weather"].value = lighting.mode
+        self.sky_program["horizon"].value = lighting.horizon
+        if lighting is DAYLIGHT:
+            self.daylight_sky.use(0)
+        target = self.ctx.fbo
+        target.depth_mask = False
+        try:
+            self.sky_vao.render(vertices=3)
+        finally:
+            target.depth_mask = True
+
+    def draw(self, scene, mvp, visible_fraction=0., *, occlusion_only=False, shadows=None, lighting=DAYLIGHT,
+             state="Ignition off", original=False, renderer=None):
         self.park(scene)
+        if not occlusion_only:
+            street = self.street_positions if lighting is MOONLIGHT else ()
+            payload = getattr(scene, 'texture_payload', {}) or {}
+            self.projections.prepare(payload.get('projectors'), original, state, street)
+            self.projections.prepare_shadows(self, scene, renderer, original)
+            self.projections.bind(self.program)
         if shadows is None:
             self.program["forecourt_daylight"].value = False
         else:
@@ -373,7 +495,9 @@ class DealershipRenderer:
         try:
             self.lighting.use(5)
             if not occlusion_only:
-                self.ctx.clear(*SKY, 1.)
+                lighting.bind(self.program)
+                self.program["horizon"].value = lighting.horizon
+                self.ctx.clear(*lighting.horizon, 1.)
                 self.grass.use(1)
                 self.mask.use(2)
                 self.asphalt_grain.use(3)

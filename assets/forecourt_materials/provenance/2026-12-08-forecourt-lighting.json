@@ -1,0 +1,22 @@
+{
+  "date": "2026-12-08",
+  "recipe": "scripts/forecourt_lighting.py",
+  "recipe_sha256": "8863b3e7fbb1c9daf5561003c271f8780769f1bc9ad2e839df6cf9b64ff7cd16",
+  "lighting_sha256": "5096c1a7270be0bfcfd6ec00747054a7729e8a38d49154c2b850adc1fce74bcb",
+  "previous_daylight_sha256": "c2d4f77957102186e8d0e2b2b75f50a85ef01e0a1e273592113c20b4a44377b4",
+  "channels": [
+    "combined daylight",
+    "diffuse skylight"
+  ],
+  "geometry_layout": "Little-endian float32 XYZ and UV0, in draw order",
+  "geometry_sha256": "9e4738c47f81df27292f9b5cb361971e038563255fe0baaf67ce1e8b0922305a",
+  "batch_layout_sha256": "0551f00cbf55e4d3ba24c5670d38c89f97ef0cab18462d1553aaf5fbb503357d",
+  "opacity_sources": {
+    "image_22": "0d5fa7dcfeab182a235713a96ff94ae3d7d356e95686e46150dbfd26fb9cec18",
+    "image_30": "8bc7f87453fb0d262bc418f2a26db6cf5fc0a9a8838c027fb26932824088f05b",
+    "image_32": "469f61a2044562fa57612721437c4f6353121e0b49ab639065bdcd6b243a3a92",
+    "image_34": "54df1ad9314e9ced77e023623c8c63a447cf0940e70926ee220979ff5d93c221",
+    "image_36": "422f1c3f3c7f8d0d1c567efcdc1388c5d4c0ed441fe65d977027132aa9a7bd3d",
+    "image_38": "f3f9d82d2fe7a93e81955ef3ff668ba9ca3ccba4ab25ced1f076c14f80f8f867"
+  }
+}
