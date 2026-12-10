@@ -50,7 +50,8 @@ from beamxp.core.models import VehicleContext
 # 2026-12-03: Cached selections and mesh positions now account for flexbody
 # section pose defaults carried over from earlier fitted parts.
 # 2026-12-07: Rebuild inventories that treated light prop types as editable meshes.
-CONTEXT_CACHE_VERSION = 29
+# 2026-12-10: Include direct meshes with explicit identity transform stacks.
+CONTEXT_CACHE_VERSION = 30
 HAND_DETECTION_CACHE_VERSION = 1
 # Bump when the mesh numbering or the flexbody/prop role split changes shape or
 # meaning, so an existing project stops reusing what the old rule produced.

@@ -142,6 +142,7 @@ class StructurePlan:
     carried_occupants: list = field(default_factory=list)
     visual_support: dict = field(default_factory=dict)
     visual_support_revision: int = 0
+    bench_slots_by_mesh: dict = field(default_factory=dict)
 
     @property
     def required_parts(self):
@@ -808,11 +809,12 @@ def _damage_group_updates(nodes, rows, physical, names, transform, *, retained_m
     # assembly, not a counterpart to find.
     moving_node_rows = [row for row in rows if row.section == "nodes" and row.effective.get("id") in names]
     moving_node_keys = {row.key for row in moving_node_rows}
+    carried_keys = physical_keys | moving_node_keys
     updates = defaultdict(dict)
     for key in SEMANTIC_GROUPS:
         fixed = defaultdict(list)
         for row in rows:
-            if row.key not in physical_keys | moving_node_keys and row.section not in VISUAL_SECTIONS:
+            if row.key not in carried_keys and row.section not in VISUAL_SECTIONS:
                 for group in set(_strings(row.effective.get(key))) - {""}:
                     fixed[group].append(row)
         groups = set().union(*(set(_strings(row.effective.get(key))) for row in physical)) - {""}
@@ -951,13 +953,13 @@ def _equivalent_owners(nodes, rows, source_part, target_part, transform):
 
 def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, excluded_parts, couplers,
                      companion_targets=None, controller_fields=None, *, equivalent_mounts=None, remap_rails=False,
-                     node_targets=None, seat_slots=(), retain_fixed_mounts=False, h_pattern_axes=None):
+                     node_targets=None, seat_slots=(), retain_fixed_mounts=False, h_pattern_axes=None, panels=None):
     checkpoint()
     result, reason = _candidate_edits_impl(
         core, nodes, rows, documents, repeated, names, transform, excluded_parts, couplers,
         companion_targets, controller_fields, equivalent_mounts=equivalent_mounts,
         remap_rails=remap_rails, node_targets=node_targets, seat_slots=seat_slots,
-        retain_fixed_mounts=retain_fixed_mounts, h_pattern_axes=h_pattern_axes)
+        retain_fixed_mounts=retain_fixed_mounts, h_pattern_axes=h_pattern_axes, panels=panels)
     if result is None and reason not in {"Structure already occupies the requested position.",
                                         "Existing structure already covers the transformed geometry."}:
         targets = {name: _apply(transform, nodes[name].position) for name in names}
@@ -968,7 +970,7 @@ def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, e
 
 def _candidate_edits_impl(core, nodes, rows, documents, repeated, names, transform, excluded_parts, couplers,
                           companion_targets=None, controller_fields=None, *, equivalent_mounts=None, remap_rails=False,
-                          node_targets=None, seat_slots=(), retain_fixed_mounts=False, h_pattern_axes=None):
+                          node_targets=None, seat_slots=(), retain_fixed_mounts=False, h_pattern_axes=None, panels=None):
     if any(not nodes[name].editable or nodes[name].part in excluded_parts for name in names):
         return None, reject("Node ownership, coordinates or inherited transforms are unresolved.",
                             nodes={n for n in names if not nodes[n].editable or nodes[n].part in excluded_parts})
@@ -1014,6 +1016,9 @@ def _candidate_edits_impl(core, nodes, rows, documents, repeated, names, transfo
     cameras = []
     reference_corners = {}
     unchanged_light_rows = set()
+    from beamxp.jbeam_structure_controllers import ControllerDependencies
+    dependencies = (controller_fields if isinstance(controller_fields, ControllerDependencies)
+                    else ControllerDependencies(custom_fields=controller_fields or {}))
     from beamxp.jbeam_structure_visuals import supported_global_light
     for row in touched:
         if (repeated[row.part] > 1 and row.part not in excluded_parts
@@ -1039,6 +1044,9 @@ def _candidate_edits_impl(core, nodes, rows, documents, repeated, names, transfo
             if updates is None:
                 return None, reject(reason, nodes=row.refs, rows=[row])
             reference_corners[row.key] = updates
+            continue
+        emitter = dependencies.emitter_rows.get(row.key)
+        if emitter is not None and not names.intersection(emitter):
             continue
         if row.section not in PHYSICAL_SECTIONS | FRAME_SECTIONS | {"soundscape"} and row.key not in supported_rails:
             return None, reject(f"Unsupported physical or positional dependency: {row.section}.", nodes=row.refs, rows=[row])
@@ -1072,7 +1080,8 @@ def _candidate_edits_impl(core, nodes, rows, documents, repeated, names, transfo
     known_sections = PHYSICAL_SECTIONS | VISUAL_SECTIONS | FRAME_SECTIONS | RAIL_SECTIONS | {"nodes", "soundscape"}
     if cameras:
         known_sections.add('camerasInternal')
-    sound_sections = _sound_controller_sections(rows, documents, names, controller_fields)
+    sound_sections = _sound_controller_sections(rows, documents, names, dependencies.custom_fields)
+    sound_sections.update(key for key, other in dependencies.emitter_sections.items() if not names.intersection(other))
     for part, document in documents.items():
         for section, value in document.items():
             if section in known_sections or (part, section) in supported_couplers | sound_sections:
@@ -1085,6 +1094,9 @@ def _candidate_edits_impl(core, nodes, rows, documents, repeated, names, transfo
         if row.key in reference_corners:
             continue
         if row.key not in seat_slots and row.section not in known_sections and names.intersection(_strings(row.effective)):
+            emitter = dependencies.emitter_rows.get(row.key)
+            if emitter is not None and not names.intersection(emitter):
+                continue
             if (row.section == 'slots2' and row.part not in excluded_parts and repeated[row.part] == 1
                     and getattr(row, 'selected_child_rows', ())
                     and all(child.part not in excluded_parts
@@ -1112,11 +1124,24 @@ def _candidate_edits_impl(core, nodes, rows, documents, repeated, names, transfo
                                 rows=getattr(reason, 'rows', ()))
         return None, reason
     retained_groups, matched_groups = [], []
+    panel_updates, panel_visuals = {}, {}
+    if panels:
+        from beamxp.jbeam_structure_panels import complete_panels
+        panel_index, opposite = panels
+        panel_updates = complete_panels(panel_index, rows, physical, nodes, targets, transform, mapping,
+                                       companion_targets or {}, opposite, excluded_parts, repeated)
+        if panel_updates is None:
+            return None, "The mirrored damage panels do not have complete opposite mounts."
+        panel_visuals = panel_index.visual_edits
     damage_updates, reason = _damage_group_updates(
         nodes, rows, physical, names, transform, retained_mapping=mapping if retain_fixed_mounts else None,
         retained_groups=retained_groups, excluded_parts=excluded_parts, matched_groups=matched_groups)
     if damage_updates is None:
         return None, reason
+    for key, updates in panel_updates.items():
+        if any(field in damage_updates[key] and damage_updates[key][field] != value for field, value in updates.items()):
+            return None, "The mirrored panels have conflicting damage groups."
+        damage_updates[key].update(updates)
     if retained_groups:
         evidence['retainedDamageGroups'] = retained_groups
     if matched_groups:
@@ -1132,6 +1157,12 @@ def _candidate_edits_impl(core, nodes, rows, documents, repeated, names, transfo
     changed_mounts = {tuple(key) for key in evidence.get("changedMountingRows", [])}
     row_mappings = {tuple(entry['key']): entry['mapping'] for entry in evidence.get('rowMappings', [])}
     edits = {key: updates for key, updates in reference_corners.items() if updates}
+    from beamxp.jbeam_structure_controllers import pressure_emitter_edits
+    sound_edits = pressure_emitter_edits(dependencies, physical, mapping, excluded_parts, repeated)
+    if sound_edits is None:
+        return None, "The remounted pneumatic sound emitter has no editable attachment."
+    edits.update(sound_edits)
+    edits.update(panel_visuals)
     for latch in split_couplers:
         # 2026-12-02: A latch's force direction and lock radius rely on the
         # whole frame retaining its geometry. An approximate spring remount
@@ -1314,10 +1345,6 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
     nodes, rows, documents, repeated, unreadable = source_graph_for_selection(
         core, context, selected, positions, inactive_source_rows=inactive_source_rows,
     )
-    from beamxp.jbeam_structure_controllers import verified_sound_fields
-    controller_fields = verified_sound_fields(context, rows)
-    from beamxp.h_pattern import axes_for_selection
-    h_pattern_axes = axes_for_selection(core, context, selected)
     if unreadable:
         active = {r.effective.get("mesh") for r in rows if r.section in VISUAL_SECTIONS}
         missing = sorted({str(r.effective["id"]) for r in rows if r.section == "nodes"
@@ -1328,6 +1355,10 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
             "meshes": sorted(mesh for mesh in active if mesh in modes and modes[mesh] != core.MODE_SKIP),
             "status": "visual-only", "reason": "Selected JBeam graph could not be fully read.", **error,
         }])
+    from beamxp.h_pattern import axes_for_selection
+    from beamxp.jbeam_structure_controllers import controller_dependencies
+    controller_fields = controller_dependencies(context, rows, documents)
+    h_pattern_axes = axes_for_selection(core, context, selected)
     from beamxp.core.models import ResolvedMeshPosition
     from beamxp.jbeam_structure_bindings import (
         SUPPORT_MAX_VERTICES,
@@ -1617,6 +1648,10 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
                                row_cloud, set(excluded_parts), couplers, controller_fields, blocked_meshes,
                                symmetry_tolerance, seat_candidates=seat_candidates, occupant_follower=occupant_follower,
                                h_pattern_axes=h_pattern_axes, row_correspondence=row_correspondence)
+            if controller_fields.pressure_emitters:
+                from beamxp.jbeam_structure_benches import recover
+                recover(core, context, selected, nodes, rows, documents, repeated, plan, seat_candidates, transform_for,
+                        row_cloud, excluded_parts, couplers, controller_fields, blocked_meshes, symmetry_tolerance)
     # 2026-11-17: Report-only proximity is deliberately separate from
     # decisions/visual_only_meshes: fallback choices and exported edits must
     # not change when an otherwise supported flexbody stops raising a warning.

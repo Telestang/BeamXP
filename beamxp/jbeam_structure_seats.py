@@ -22,9 +22,19 @@ def eligible_parts(core, context, selected, excluded, managed):
         if repeated[part] != 1:
             continue
         found = core.part_body_for_context(context, part)
-        if found is not None and occupant_slots(sjson.decode(found[0])[part]):
-            candidates.add(part)
+        if found is not None:
+            document = sjson.decode(found[0])[part]
+            if occupant_slots(document) or bench_slots(document):
+                candidates.add(part)
     return candidates
+
+
+def bench_slots(document):
+    from beamxp.jbeam_structures import _table_rows
+
+    slots = [item for item in _table_rows(document.get('slots2'))
+             if item[3].get('allowTypes') == ['seat_occupant']]
+    return slots if len(slots) > 1 and not document.get('slots') else []
 
 
 def managed_slot_parts(core, selected, plans):

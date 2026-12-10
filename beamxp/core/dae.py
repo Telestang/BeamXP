@@ -18,8 +18,8 @@ Three groups of entry points:
     :func:`load_common_dae_objects` resolve meshes that a vehicle references but
     does not ship, scanning ``vehicles/common/`` inside candidate zips.
 
-2026-11-18: Discovery and extraction are read-only; ``ensure_dae_node_matrix``
-materializes an implicit identity on private export copies. No helper takes a
+2026-12-10: Discovery and extraction are read-only; ``ensure_dae_node_matrix``
+materializes a mesh's identity transform on private export copies. No helper takes a
 ``VehicleContext``. The context-aware caching layer on top of these functions
 (``dae_source_index``, ``full_surface_triangles_for_ids``,
 ``full_vertex_clouds_for_ids`` and the ``*_for_resolved_placement`` rebuilders)
@@ -32,6 +32,7 @@ receive metres.  See :func:`dae_unit_scale`.
 """
 from __future__ import annotations
 
+import math
 import re
 import zipfile
 import zlib
@@ -118,27 +119,47 @@ def parse_dae(source_zip: Path, dae_path: str, *, portable_images: bool = False,
         return tree
 
 
+def _identity_mesh_transforms(node: ET.Element) -> bool:
+    # 2026-12-10: The Wentward cape DAE spells out zero translations (including
+    # pivots), zero-angle rotations and unit scale. Check each authored step.
+    for child in node:
+        tag = child.tag.rsplit("}", 1)[-1]
+        if tag in {"skew", "lookat"}:
+            return False
+        if tag not in {"translate", "rotate", "scale"}:
+            continue
+        try:
+            values = tuple(map(float, (child.text or "").split()))
+        except ValueError:
+            return False
+        if tag == "rotate":
+            if (len(values) != 4 or values[3] != 0 or not any(values[:3])
+                    or not all(map(math.isfinite, values[:3]))):
+                return False
+        elif values != ((1, 1, 1) if tag == "scale" else (0, 0, 0)):
+            return False
+    return True
+
+
 def dae_node_matrix(node: ET.Element) -> list[list[float]] | None:
-    """2026-11-18: Read an authored matrix or an implicit mesh identity."""
+    """2026-12-10: Read an authored matrix or a direct mesh's identity."""
     matrix = node.find("c:matrix", NS)
     if matrix is not None:
         return transform_helpers.parse_matrix(matrix.text) if matrix.text else None
-    # 2026-11-18: Common GPS geometry omits identity transforms. Do not invent
-    # geometry aliases for grouping nodes, or mistake unsupported TRS for identity.
-    if node.find("c:instance_geometry", NS) is None or any(
-        child.tag.rsplit("}", 1)[-1] in {"translate", "rotate", "scale", "skew", "lookat"}
-        for child in node
-    ):
+    if node.find("c:instance_geometry", NS) is None or not _identity_mesh_transforms(node):
         return None
     return np.eye(4).tolist()
 
 
 def ensure_dae_node_matrix(node: ET.Element) -> ET.Element | None:
-    """2026-11-18: Materialize implicit identity on a private export node."""
+    """2026-12-10: Materialize the identity on a private export node."""
     matrix = node.find("c:matrix", NS)
     if matrix is None:
         values = dae_node_matrix(node)
         if values is not None:
+            for child in list(node):
+                if child.tag.rsplit("}", 1)[-1] in {"translate", "rotate", "scale"}:
+                    node.remove(child)
             matrix = ET.Element(f"{{{NS['c']}}}matrix")
             matrix.text = transform_helpers.format_matrix(values)
             node.insert(0, matrix)

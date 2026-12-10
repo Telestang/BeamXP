@@ -23,6 +23,22 @@ from beamxp.source_structure_cache import source_graph_for_selection
 from scripts.check_jbeam_structures import compare, snapshot
 
 
+@pytest.mark.parametrize("move,shared,expected", [(-1.48, False, {"x", "y"}), (-1.4, False, set()),
+                                                (-1.48, True, set())])
+def test_translated_steering_wheel_requires_a_coincident_hub_and_private_basis(move, shared, expected):
+    from types import SimpleNamespace
+
+    from beamxp.jbeam_structure_assemblies import _carried_steering_frame
+
+    nodes = {n: SimpleNamespace(part="column", editable=True, position=(x, y, z), groups=()) for n, x, y, z in
+             [("hub", .74, 0, 0), ("x", .82, .02, 0), ("y", .74, .02, .1)]}
+    prop = SimpleNamespace(section="props", refs=("hub", "x", "y"),
+                           effective={"func": "steering", "idRef:": "hub", "mesh": "rim"})
+    consumers = {"x": {"rim", "other"} if shared else {"rim"}, "y": {"rim"}}
+    assert _carried_steering_frame([prop], nodes, {"hub"}, (-1, 0), lambda m: (1, move),
+                                   {"hub": {"x", "y"}}, consumers, set()) == expected
+
+
 def frame():
     source = np.array([[1.654, -3.292, 3.197], [1.464, -3.259, 3.2],
                        [1.464, -3.451, 2.921], [1.124, -3.396, 3.04]])

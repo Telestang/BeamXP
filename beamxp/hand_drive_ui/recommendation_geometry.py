@@ -9,6 +9,7 @@ import numpy as np
 from scipy.spatial import ConvexHull, QhullError, cKDTree
 
 from beamxp import transform_helpers
+from beamxp.core.dae import dae_node_matrix
 from beamxp.core.surfaces import surface_distance
 from beamxp.recommendation_progress import cancel_check
 
@@ -114,10 +115,10 @@ def _placed_item(node, center, unit, geoms, arrays, item, appearance):
     # through their parent's matrix and claiming false symmetry.
     if node is None or center is None or node.find(".//c:node/c:instance_geometry", NS) is not None:
         return None
-    matrix_elem = node.find("c:matrix", NS)
-    if matrix_elem is None or not matrix_elem.text:
+    values = dae_node_matrix(node)
+    if values is None:
         return None
-    matrix = np.asarray(transform_helpers.parse_matrix(matrix_elem.text), dtype=float)
+    matrix = np.asarray(values, dtype=float)
     geometry_ids = [instance.get("url", "").lstrip("#") for instance in node.findall(".//c:instance_geometry", NS)]
     geometry_ids = [gid for gid in geometry_ids if gid in geoms]
 

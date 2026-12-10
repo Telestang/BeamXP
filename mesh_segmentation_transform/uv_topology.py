@@ -33,7 +33,7 @@ def cache_triangle_groups(function):
         cache = _groups.get()
         if cache is None:
             return function(triangles, surfaces)
-        key = (_geometry_key(triangles), _geometry_key(surfaces))
+        key = (function, _geometry_key(triangles), _geometry_key(surfaces))
         if key not in cache:
             cache[key] = function(triangles, surfaces)
         return cache[key]

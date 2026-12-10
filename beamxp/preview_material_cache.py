@@ -7,8 +7,8 @@ from threading import Lock
 from beamxp.core.artifact_lock import preparation_lock
 from beamxp.preview_reuse import metadata_cache, metadata_key
 
-# 2026-12-08: Rebind duplicate declarations and regenerate scripted plate previews.
-MATERIAL_VERSION = 14
+# 2026-12-10: Resolve competing material object names against authored mapTo slots.
+MATERIAL_VERSION = 15
 _ARCHIVES = OrderedDict()
 _ARCHIVE_LOCK = Lock()
 

@@ -116,6 +116,28 @@ def test_slot_plan_already_owns_seat_beneath_a_moved_base():
     assert managed_slot_parts(core, selected, [None, {}]) == set()
 
 
+def test_bench_carries_empty_passenger_slots_and_requires_complete_attachments():
+    from beamxp.jbeam_structure_benches import _slot_updates
+    from beamxp.jbeam_structure_seats import bench_slots
+
+    fields = ["name", "allowTypes", "denyTypes", "default", "description"]
+    refs = {f"$occupant_attachnode{role}": role for role in ("FL", "FR", "RL", "RR", "TL", "TR")}
+    placement = {"variables": refs, "nodeMove": {"x": 1.2}, "nodeRotate1": {"z": -90}}
+    doc = {"slots2": [fields, ["skin", ["skin"], [], "", "Trim"],
+                      ["first", ["seat_occupant"], [], "", "A", placement],
+                      ["second", ["seat_occupant"], [], "person", "B", placement]]}
+    slots = bench_slots(doc)
+    edits = _slot_updates(core, slots, set(refs.values()))
+    assert set(edits) == {2, 3}
+    for updates in edits.values():
+        assert updates[5]["nodeMove"]["x"] == -1.2
+        assert updates[5]["nodeRotate1"]["z"] == 90
+        assert updates[5]["variables"]["$occupant_attachnodeFL"] == "FR"
+    assert _slot_updates(core, slots, {"FL", "FR"}) is None
+    refs["unknownControl"] = "FL"
+    assert _slot_updates(core, bench_slots(doc), set(refs.values())) is None
+
+
 def test_carried_driver_stays_with_its_seat_and_preserves_generated_defaults():
     header = ['name', 'allowTypes', 'denyTypes', 'default', 'description']
     doc = {'parent': {'slots2': [header,

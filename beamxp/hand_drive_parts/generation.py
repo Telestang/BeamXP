@@ -2408,6 +2408,12 @@ def write_generated_jbeam_and_configs(
                     and _generated_clone_excluded(str(source_part_id), part_body, node_mirror_map)):
                 continue
             part_modes = placed_modes if placed else object_modes
+            bench = (structure_plan.bench_slots_by_mesh.get(source_part_id)
+                     if structure_plan is not None and active_part and not placed else None)
+            if bench:
+                # 2026-12-10: A bench sharing the new doorway can be just
+                # one row of a passenger interior. Only clone its verified art.
+                part_modes = {mesh: part_modes[mesh] for mesh in bench if mesh in part_modes}
             part_exhaust = exhaust_plan if exhaust_plan and not placed and str(source_part_id) in exhaust_parts else None
             if part_exhaust:
                 from beamxp.exhaust.pipes import plans as pipe_plans
@@ -2690,11 +2696,12 @@ def write_generated_jbeam_and_configs(
                     from beamxp.jbeam_structure_seats import preserve_driver_roles
                     cloned_body = preserve_driver_roles(
                         core, cloned_body, part_body, str(source_part_id), selected,
-                        part_structure.carried_seats, target_hand)
-                if part_structure.carried_occupants:
+                        part_structure.carried_seats - part_structure.bench_slots_by_mesh.keys(), target_hand)
+                if part_structure.carried_occupants or bench:
                     from beamxp.jbeam_structure_occupants import finalize_slots
                     cloned_body = finalize_slots(
-                        cloned_body, str(source_part_id), part_structure.carried_occupants, mesh_map, part_body, target_hand)
+                        cloned_body, str(source_part_id), part_structure.carried_occupants, mesh_map, part_body, target_hand,
+                        bench_slots={slot for slots in (bench or {}).values() for slot in slots})
                 from beamxp.jbeam_structure_visuals import preserve_structure_visuals
                 cloned_body = preserve_structure_visuals(
                     core, cloned_body, prop_node_positions,

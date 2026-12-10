@@ -147,7 +147,7 @@ def group_key(tasks, context):
     if recipe is None:
         recipe = EvidenceRecipe({**context, "config": config})
         context["correction_recipe"] = recipe
-    return _digest((WORK_VERSION, "chart-preserving-flips-v1", recipe.key(tasks),
+    return _digest((WORK_VERSION, "sloped-surface-flips-v2", recipe.key(tasks),
                     [(t.part_group_index, t.prepared_evidence, t.masks.parts_analysed,
                       t.masks.mirrored_triangles, t.masks.rigid_triangles) for t in tasks]))
 

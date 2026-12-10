@@ -3,6 +3,7 @@
 import copy
 import math
 from collections import defaultdict
+from functools import cache
 
 from beamxp.jbeam_structure_attachments import _signature
 from beamxp.jbeam_structure_tolerance import (
@@ -11,6 +12,29 @@ from beamxp.jbeam_structure_tolerance import (
     support_measurement,
     support_severity,
 )
+
+
+def _carried_steering_frame(rows, nodes, moving, transform, transform_for, neighbours, consumers, occupied):
+    # 2026-12-10: meshs.lua/processProps sets the wheel's live reference triad
+    # separately from its mesh pose. Move and Mirror can put the hub on the
+    # same mount while requiring different handedness for the rim artwork.
+    extra = set()
+    for row in rows:
+        if row.section != "props" or row.effective.get("func") != "steering":
+            continue
+        mesh = row.effective.get("mesh")
+        move = transform_for(mesh)
+        if move is None or move[0] != 1 or len(set(row.refs)) != 3:
+            continue
+        ref = row.effective.get("idRef:", row.effective.get("idRef:nodes"))
+        if ref not in moving or abs(nodes[ref].position[0] * 2 + move[1] - transform[1]) > 1e-6:
+            continue
+        remaining = set(row.refs) - moving
+        if (remaining and remaining <= neighbours[ref] and not remaining.intersection(occupied)
+                and all(n in nodes and nodes[n].editable and not nodes[n].groups
+                        and nodes[n].part == nodes[ref].part and consumers[n] == {mesh} for n in remaining)):
+            extra.update(remaining)
+    return extra
 
 
 def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_for,
@@ -64,12 +88,16 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
                 pairs[source] = matches[0]
         return len(pairs) >= 3 and len(set(pairs.values())) == len(pairs)
 
-    def opposite(name, transform, occupied=()):
+    @cache
+    def opposite_candidates(name, transform):
         source = nodes[name]
-        matches = [other for other, node in nodes.items() if other not in occupied
-                   and node.part == source.part and node.part not in excluded
-                   and math.dist(point(name, transform), node.position) <= 1e-7
-                   and (_signature(source) == _signature(node) or mount_equivalent(name, other, transform))]
+        expected = point(name, transform)
+        return tuple(other for other, node in nodes.items() if node.part == source.part and node.part not in excluded
+                     and math.dist(expected, node.position) <= 1e-7
+                     and (_signature(source) == _signature(node) or mount_equivalent(name, other, transform)))
+
+    def opposite(name, transform, occupied=()):
+        matches = [n for n in opposite_candidates(name, transform) if n not in occupied]
         return matches[0] if len(matches) == 1 else None
 
     settled = {mesh for d in plan.decisions if d["status"] in {"fixed", "existing", "rebound", "separate"}
@@ -120,7 +148,13 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
                     break
             if changed:
                 break
-    for meshes, names, bound, transform in seeds:
+    # 2026-12-10: Two explicitly reflected sides of one carrier can share
+    # damage dependencies through their opposite stationary mounts. Try the
+    # pair atomically after both separate assemblies have had their turn.
+    from beamxp.jbeam_structure_panels import paired_seeds, prepare_panels
+    candidates = [(*seed, set()) for seed in seeds]
+    candidates.extend(paired_seeds(core, nodes, rows, seeds, groups, opposite))
+    for meshes, names, bound, transform, side_groups in candidates:
         names = set(names)
         admitted, seat_slots = set(), set()
         candidate_excluded = set(excluded)
@@ -208,6 +242,16 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
                 follower_error = f'Occupant following: {error}'
         if follower_error:
             result, reason = None, follower_error
+        elif side_groups:
+            panels = prepare_panels(core, nodes, candidate_rows, documents, repeated, candidate_excluded,
+                                    transform_for, side_groups, transform)
+            if panels is None:
+                continue
+            result, reason = structures._candidate_edits(
+                core, nodes, candidate_rows, documents, repeated, names, transform, candidate_excluded, couplers,
+                controller_fields=controller_fields, equivalent_mounts=mount_equivalent, remap_rails=True,
+                node_targets=control_targets, seat_slots=seat_slots, retain_fixed_mounts=True,
+                h_pattern_axes=h_pattern_axes, panels=(panels, opposite))
         else:
             result, reason = structures._candidate_edits(
                 core, nodes, candidate_rows, documents, repeated, names, transform, candidate_excluded, couplers,
@@ -228,6 +272,17 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
                         controller_fields=controller_fields, equivalent_mounts=mount_equivalent, remap_rails=True,
                         node_targets=control_targets, seat_slots=seat_slots, h_pattern_axes=h_pattern_axes)
             if result is None:
+                wheel_frame = _carried_steering_frame(candidate_rows, nodes, names, transform, transform_for,
+                                                      neighbours, consumers, plan.positions)
+                if wheel_frame:
+                    result, wheel_reason = structures._candidate_edits(
+                        core, nodes, candidate_rows, documents, repeated, names | wheel_frame, transform,
+                        candidate_excluded, couplers, controller_fields=controller_fields, equivalent_mounts=mount_equivalent,
+                        remap_rails=True, node_targets=control_targets, seat_slots=seat_slots, h_pattern_axes=h_pattern_axes)
+                    if result:
+                        names.update(wheel_frame)
+                        reason = wheel_reason
+            if result is None:
                 # 2026-11-14: Keep all existing successful plans. A final retry
                 # may retain missing fixed mounts, with ordinary beam limits
                 # and the complete assembly's other validators still enforced.
@@ -245,6 +300,8 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
                         for a in d.get("attachments", {}).get("anchors", [])
                         for n in (a["source"], a["target"])}
             if names & reserved or (set(mapping.values()) - names) & plan.positions.keys():
+                continue
+            if side_groups and (mapping.keys() - names) & plan.positions.keys():
                 continue
             # 2026-11-02: Include equally reflected consumers, even if their old binding
             # was already classified as supported.

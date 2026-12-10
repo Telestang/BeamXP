@@ -1292,10 +1292,25 @@ def material_names_for_part(loaded: LoadedDae, part: DaePart) -> tuple[str, ...]
 
 def _index_material_aliases(records):
     index = defaultdict(list)
+    mapped = {}
     for record in records:
+        if record.map_to:
+            slot = _normalise_material_alias(record.map_to)
+            mapped[slot] = min(record.archive_index, mapped.get(slot, record.archive_index))
         keys = {key for alias in record.aliases for key in _material_alias_lookup_keys(alias)}
         for key in keys:
             index[key].append(record)
+    # 2026-12-10: resourceChecker/resourceUtil.lua checkmissingMatswork matches
+    # a shape's slots against mapTo. A material object's name can coincide with
+    # another material's slot (DT40L citybus maps to citybus_old). Keep alias
+    # fallbacks when no mounted mapping wins, plus derived skin/switch variants.
+    for key, candidates in index.items():
+        if key in mapped and len(candidates) > 1:
+            index[key] = [record for record in candidates
+                          if record.archive_index < mapped[key]
+                          or key not in (_normalise_material_alias(record.name), _normalise_material_alias(record.key))
+                          or not record.map_to
+                          or key in _material_alias_lookup_keys(record.map_to)]
     return index
 
 

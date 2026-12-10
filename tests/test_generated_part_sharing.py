@@ -50,6 +50,44 @@ def test_only_equivalent_baked_geometry_can_share_a_part():
     assert share_equivalent_parts(bodies, identities, [first, changed]) == (bodies, {})
 
 
+@pytest.mark.parametrize("difference", [
+    None, "baked placement", "geometry frame", "source mesh", "row position", "highlight target", "external highlight",
+])
+def test_optional_flexbodies_compare_drawn_geometry_and_preserve_row_identity(difference):
+    # 2026-12-10: Percheron's XL cab raises the optional beacon slot by 0.37 m.
+    # Both cabs use the same local rows for a pair of independently bound lamps.
+    identity = ("beacons", "rhd")
+    specs = []
+    bodies = []
+    for cab, mount_z in (("cab_l", 0), ("cab_xl", 0.37)):
+        rows = [["mesh", "[group]:"]]
+        for side, x in (("left", 0.65), ("right", -0.65)):
+            mesh = f"{cab}_{side}"
+            mount = [[1, 0, 0, x], [0, 1, 0, 0], [0, 0, 1, mount_z], [0, 0, 0, 1]]
+            spec = BakedMeshSpec("lamp", "lamp", mesh, "rhd", "mirror", mount, difference == "baked placement")
+            if difference == "geometry frame":
+                spec = replace(spec, flexbody_geometry_frame=mount)
+            if difference == "source mesh" and cab == "cab_xl":
+                spec = replace(spec, source_mesh="other_lamp")
+            specs.append(spec)
+            rows.append([mesh, [side], {"pos": {"x": x, "z": mount_z if difference == "row position" else 0}}])
+        highlight = "right" if cab == "cab_xl" and difference == "highlight target" else "left"
+        bodies.append(body(cab, flexbodies=rows, triggers2=[["mesh"], [f"{cab}_{highlight}"]]))
+    ids = dict.fromkeys(("cab_l", "cab_xl"), identity)
+    variables = {}
+    options = {
+        "selected_ids": set(), "counterpart_names": {identity: "beacons_rhd"}, "selected_uses": {},
+        "configuration_variables": variables, "linked_bakes": {"cab_xl_left"} if difference == "external highlight" else (),
+    }
+    if difference:
+        with pytest.raises(ValueError, match="lacks selected-use provenance"):
+            share_equivalent_parts(bodies, ids, specs, **options)
+        return
+    retained, aliases = share_equivalent_parts(bodies, ids, specs, **options)
+    assert aliases == dict.fromkeys(ids, "beacons_rhd") and variables == {}
+    assert retained == [bodies[0].replace('"cab_l"', '"beacons_rhd"', 1)]
+
+
 def test_distinct_source_parts_and_hands_are_never_combined():
     bodies = [body("a"), body("b"), body("c")]
     identities = {"a": ("dash", "rhd"), "b": ("dash", "lhd"), "c": ("other", "rhd")}

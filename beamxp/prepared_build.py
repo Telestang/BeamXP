@@ -14,7 +14,7 @@ import numpy as np
 # 2026-11-15: Invalidate completed generation containing rejected reference corners.
 # 2026-11-16: Recompute plans/generation with section-level node transforms.
 # 2026-11-29: Refresh structural fallbacks after verifying retained Swap Mesh cages.
-VERSION = 19  # 2026-12-08: Exclude light emitter types from prepared mesh roles.
+VERSION = 20  # 2026-12-10: Refresh structural fallbacks after audio and prop mount planning.
 _REVISION_PREFIX = None
 
 

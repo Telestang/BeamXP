@@ -30,6 +30,24 @@ from mesh_segmentation_transform.beamxp_transform_sym_mesh_POC import (
 )
 
 
+def test_shape_slot_uses_mapped_material_with_colliding_object_name(tmp_path, monkeypatch):
+    from mesh_segmentation_transform import beamxp_transform_sym_mesh_POC as assets
+
+    legacy = ArchiveMaterialRecord("panel", "panel", "old_panel", "main.materials.json", "missing.dds")
+    fitted = ArchiveMaterialRecord("current", "current", "panel", "main.materials.json", "current.dds")
+    skin = replace(fitted, key="trim", name="trim", map_to="panel.skin.red", base_colour_reference="red.dds")
+    archive = VehicleArchive(path=tmp_path / "car.zip", members=("current.dds", "red.dds"),
+                             member_by_lower={name: name for name in ("current.dds", "red.dds")},
+                             member_sizes={}, dae_members=(), materials=(legacy, fitted, skin), workspace=tmp_path)
+    groups = [("panel", "panel-material")]
+    monkeypatch.setattr(assets, "_material_alias_groups_for_part", lambda *args: groups)
+    assert {choice.material_key for choice in archive_texture_choices_for_part(archive, None, None)} == {"current", "trim"}
+    assert not archive.unresolved_texture_references
+    groups[:] = [("old_panel",)]
+    assert not archive_texture_choices_for_part(archive, None, None)
+    assert archive.unresolved_texture_references == {"missing.dds"}
+
+
 def test_empty_material_declaration_keeps_the_same_objects_authored_fields():
     def glass(folder, file, fields, archive=0):
         return ArchiveMaterialRecord("glass", "glass", "glass", f"vehicles/{folder}/{file}.materials.json",

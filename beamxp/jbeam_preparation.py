@@ -17,7 +17,7 @@ from beamxp.jbeam_structure_tolerance import StructureTolerance
 
 # 2026-11-15: Validate static global lights per instance and scalar latch modifiers.
 # 2026-11-15: Re-evaluate assemblies blocked only by mirrored reference corners.
-VERSION = 22  # 2026-12-03: Recompute support using the assembled flexbody row poses.
+VERSION = 23  # 2026-12-10: Replan physical assemblies carrying controller sound emitters.
 _UNSET = object()
 
 

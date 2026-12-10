@@ -25,10 +25,10 @@ The correction happens in three passes, each narrower than the last:
     anyway and reported rather than left reliably backwards.
 
 Which way to flip is read off the surface, not guessed from the texture.  Text
-on side-facing surfaces is turned over about the image plane that best follows
-world Z.  Text on horizontal surfaces is turned over about the image plane most
-parallel to world YZ, because a Z-up test cannot distinguish the two candidates
-there.  The island's own outline only decides whether the whole island may be
+on sloping surfaces is turned over about the image plane that best follows
+world Z. Level faces inherit a consistent incline on the same UV chart. Without
+that evidence they use the plane nearest world YZ. The island's own outline
+only decides whether the whole island may be
 turned over on that axis, or whether its glyphs have to be done individually.
 Off-axis cases are resolved to the nearer axis and not otherwise corrected.
 
@@ -2271,15 +2271,15 @@ def surface_flip_axes(
     xyz: np.ndarray,
     width: int,
     height: int,
+    chart_groups=None,
 ) -> np.ndarray:
     """Per triangle, which image flip uses the surface-correct mirror plane.
 
     A horizontal image flip (left-right) reflects about an image-vertical plane.
     A vertical image flip (top-bottom) reflects about an image-horizontal plane.
-    On a side-facing surface, where the mesh normal is closer to the XY plane,
-    choose whichever candidate plane best contains world Z.  On a horizontal
-    surface, where the mesh normal is closer to the Z axis, choose whichever
-    candidate plane is most parallel to world YZ.
+    2026-12-10: Preserve the uphill direction of the printed surface. A shallow
+    slope carries the same reading frame as an upright panel. Within one degree
+    of level use the chart's consistent slope, then the vehicle's lateral axis.
 
     Over one triangle the surface is affine in UV, so both texture directions
     come straight from the Jacobian.  They are measured per texel -- a unit of u
@@ -2318,21 +2318,39 @@ def surface_flip_axes(
         where=vertical_plane_length[:, None] > 1e-12,
     )
 
-    horizontal_z_score = np.sqrt(
-        np.clip(1.0 - horizontal_plane_normal[:, 2] ** 2, 0.0, 1.0)
-    )
-    vertical_z_score = np.sqrt(
-        np.clip(1.0 - vertical_plane_normal[:, 2] ** 2, 0.0, 1.0)
-    )
     horizontal_yz_score = np.abs(horizontal_plane_normal[:, 0])
     vertical_yz_score = np.abs(vertical_plane_normal[:, 0])
 
-    normal_is_z_parallel = np.abs(unit_normal[:, 2]) >= math.sqrt(0.5)
+    level = np.abs(unit_normal[:, 2]) >= math.cos(math.radians(1.0))
     horizontal = np.where(
-        normal_is_z_parallel,
+        level,
         horizontal_yz_score >= vertical_yz_score,
-        horizontal_z_score >= vertical_z_score,
+        np.abs(horizontal_plane_normal[:, 2]) <= np.abs(vertical_plane_normal[:, 2]),
     )
+    # 2026-12-10: Level sections of a canted console share its reading frame.
+    # Use the area-weighted, unsigned slope direction of this physical UV
+    # chart. A flat chart, hard vertical wall, or conflicting slopes cannot
+    # supply an uphill direction for a level face.
+    sloping = usable & ~level & (np.abs(unit_normal[:, 2]) >= math.sqrt(0.5))
+    if level.any() and sloping.any():
+        chart_faces = chart_groups() if chart_groups is not None else _cached_uv_face_groups(uv, xyz)
+        areas = np.linalg.norm(np.cross(xyz[:, 1] - xyz[:, 0], xyz[:, 2] - xyz[:, 0]), axis=1)
+        for faces in chart_faces:
+            ids = np.asarray(faces)
+            flat = ids[level[ids]]
+            tilted = ids[sloping[ids]]
+            if not len(flat) or not len(tilted):
+                continue
+            azimuth = np.arctan2(unit_normal[tilted, 1], unit_normal[tilted, 0])
+            weights = areas[tilted]
+            axis_x = np.dot(weights, np.cos(2 * azimuth))
+            axis_y = np.dot(weights, np.sin(2 * azimuth))
+            if math.hypot(axis_x, axis_y) < 0.85 * weights.sum():
+                continue
+            angle = 0.5 * math.atan2(axis_y, axis_x)
+            uphill = (math.cos(angle), math.sin(angle))
+            horizontal[flat] = (np.abs(horizontal_plane_normal[flat, :2] @ uphill)
+                                <= np.abs(vertical_plane_normal[flat, :2] @ uphill))
     axes = np.where(horizontal, AXIS_HORIZONTAL, AXIS_VERTICAL).astype(np.uint8)
     axes[
         ~usable
@@ -2835,7 +2853,12 @@ def uv_island_triangle_groups(
     fallback; recovering them from a raster contour only reintroduces sampling
     error and repeats work the DAE loader already did.
     """
-    if not triangles:
+    return tuple(tuple(triangles[i] for i in indices)
+                 for indices in _uv_island_face_groups(triangles, surfaces))
+
+
+def _uv_island_face_groups(triangles, surfaces):
+    if not len(triangles):
         return ()
 
     parents = list(range(len(triangles)))
@@ -2857,7 +2880,7 @@ def uv_island_triangle_groups(
         points = np.asarray(triangle, dtype=float).reshape(-1, 2)
         corners = (
             np.asarray(surface_corners[index], dtype=float).reshape(-1, 3)
-            if surface_corners
+            if len(surface_corners)
             else ()
         )
         matched = len(corners) == len(points)
@@ -2877,10 +2900,13 @@ def uv_island_triangle_groups(
             else:
                 union(index, previous)
 
-    groups: dict[int, list[np.ndarray]] = {}
-    for index, triangle in enumerate(triangles):
-        groups.setdefault(find(index), []).append(triangle)
+    groups: dict[int, list[int]] = {}
+    for index in range(len(triangles)):
+        groups.setdefault(find(index), []).append(index)
     return tuple(tuple(group) for group in groups.values())
+
+
+_cached_uv_face_groups = cache_triangle_groups(_uv_island_face_groups)
 
 
 def mirrored_uv_island_crops(
@@ -3060,6 +3086,7 @@ def _build_domain_masks_uninstrumented(
     # 2026-11-13: Mirror coverage and axes draw the same pixel polygons.
     # Retain only this build's coordinates; each canvas keeps its paint order.
     polygons = None
+    chart_faces = None
     if mirrored_surfaces:
         polygons = prepare_pixel_polygons(mirrored_triangles, width, height, _uv_pixel_polygons)
     mirror = rasterise_uv_triangles(mirrored_triangles, width, height, polygons=polygons)
@@ -3071,11 +3098,17 @@ def _build_domain_masks_uninstrumented(
 
     axis_map = None
     if mirrored_surfaces:
+        def chart_groups():
+            nonlocal chart_faces
+            chart_faces = _cached_uv_face_groups(mirrored_triangles, mirrored_surfaces)
+            return chart_faces
+
         axes = surface_flip_axes(
             np.asarray(mirrored_triangles, dtype=float),
             np.asarray(mirrored_surfaces, dtype=float),
             width,
             height,
+            chart_groups,
         )
         axis_map = rasterise_axis_map(mirrored_triangles, axes, width, height, polygons=polygons)
         painted = axis_map[mirror]
@@ -3096,6 +3129,8 @@ def _build_domain_masks_uninstrumented(
         axis_map=axis_map,
         mirrored_uv=tuple(mirrored_triangles),
         mirrored_xyz=tuple(mirrored_surfaces),
+        island_triangle_groups=(tuple(tuple(mirrored_triangles[i] for i in group) for group in chart_faces)
+                                if chart_faces is not None else None),
     )
 
 
@@ -3865,9 +3900,9 @@ def plan_island_flips(
     """Choose which whole islands to turn over, and on which axis.
 
     Direction and permission are two separate questions.  The surface decides
-    the direction: on side-facing triangles this is whichever image flip plane
-    best aligns with world Z; on horizontal triangles it is whichever plane is
-    most parallel to world YZ. ``axis_map`` carries that decision per texel.
+    the direction: on sloping triangles this is whichever image flip plane
+    best aligns with world Z. Level triangles inherit their chart's consistent
+    slope or fall back to world YZ. ``axis_map`` carries that decision per texel.
     The island's own outline decides permission: flipping along that axis is
     only safe if the island matches its reflection in it, or the content lands
     outside the silhouette and bleeds onto neighbouring geometry.
@@ -9380,6 +9415,13 @@ def build_rhd_texture(
         mirrored_regions = kept_regions
         mirrored_rotations = kept_rotations
         mirrored_masks = kept_masks
+
+    if (prepared_evidence is None and layer_kind == "colour" and masks.axis_map is not None
+            and not authoritative_mask_regions and mirrored_regions):
+        from mesh_segmentation_transform.printed_legends import separate_printed_legends
+
+        mirrored_regions, mirrored_rotations, mirrored_masks = separate_printed_legends(
+            rgba, masks, mirrored_regions, mirrored_rotations, mirrored_masks, config.detection_crop_padding_px)
 
     # 2026-11-22: Hidden atlas paint can look like a glyph when neighbouring UV
     # charts coalesce (Percheron's CB). Reject it before sharing evidence or

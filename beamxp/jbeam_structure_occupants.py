@@ -116,7 +116,7 @@ class Followers:
         return [row for row in rows if row.part not in parts or _signature(row) not in self.signatures]
 
 
-def prepare(core, context, selected, nodes, rows, documents, seats, names, transform):
+def prepare(core, context, selected, nodes, rows, documents, seats, names, transform, *, selected_slots=None):
     from beamxp.jbeam_structure_seats import occupant_slots
     from beamxp.jbeam_structures import _node_links, _read_part_rows, _strings
 
@@ -128,7 +128,12 @@ def prepare(core, context, selected, nodes, rows, documents, seats, names, trans
         seat = parent.get('part_id')
         if seat not in seats:
             continue
-        slot = next((r for r in occupant_slots(documents[seat]) if r[3].get('name') == child.get('slot_id')), None)
+        if selected_slots is not None:
+            slot = selected_slots.get((seat, child.get('slot_id')))
+            if slot is None:
+                continue
+        else:
+            slot = next((r for r in occupant_slots(documents[seat]) if r[3].get('name') == child.get('slot_id')), None)
         if slot is None:
             raise ValueError('Carried seat has an unsupported selected child.')
         if transform != (-1, 0):
@@ -278,12 +283,12 @@ def prepare(core, context, selected, nodes, rows, documents, seats, names, trans
     return result
 
 
-def finalize_slots(body, part, followers, mesh_map, source, hand):
+def finalize_slots(body, part, followers, mesh_map, source, hand, *, bench_slots=()):
     from beamxp import transform_helpers
     from beamxp.core import sjson
     from beamxp.jbeam_structures import _table_rows
 
-    slots = {entry['slot'] for entry in followers if entry['seat'] == part}
+    slots = {entry['slot'] for entry in followers if entry['seat'] == part} | set(bench_slots)
     if not slots:
         return body
     original = {row.get('name'): row for _, _, _, row in _table_rows(sjson.decode(source)[part].get('slots2'))}

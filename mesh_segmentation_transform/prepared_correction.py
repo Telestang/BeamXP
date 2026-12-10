@@ -19,7 +19,7 @@ from beamxp.core.xml_cache import xml_cache_digest
 from mesh_segmentation_transform.glyph_evidence_cache import _digest
 
 # 2026-11-18: Separate-mesh adoption changes geometry, prop placement and pixels.
-PREPARATION_VERSION = 10  # 2026-11-29: Qualify corrected pixels with their DAE material slots.
+PREPARATION_VERSION = 11  # 2026-12-10: Rebuild glyph corrections in the surface's reading frame.
 
 
 class _PreparationCache(WorkCache):
