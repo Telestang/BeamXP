@@ -2467,43 +2467,17 @@ def _plate_slots_by_side_for_config(context, config_name: str) -> dict[str, list
         cache[config_name] = result
         return result
 
-    pc = core.load_context_pc(context, variant.pc_path)
-    explicit = {
-        str(slot_type): str(part_id or "")
-        for slot_type, part_id in dict(pc.get("parts", {})).items()
-    }
-    explicit_plate_slots = {
-        slot: part
-        for slot, part in explicit.items()
-        if "licenseplate" in slot.lower() and "design" not in slot.lower()
-    }
-    if explicit_plate_slots:
-        # Vanilla .pc files normally spell out both physical plate slots,
-        # including an empty string for no plate.  This path avoids resolving
-        # the trim's complete slot graph merely to rediscover those two keys.
-        current_by_slot = explicit_plate_slots
-    else:
-        selected = core.selected_parts_for_config(context, config_name)
-        selected_by_slot = selected.get("selected_by_slot", {})
-        selected_by_slot = selected_by_slot if isinstance(selected_by_slot, dict) else {}
+    # 2026-12-11: slotSystem.lua/fillSlots_rec visits slots declared by fitted
+    # parents. A Wentward PC names the rear plate and omits its empty bumper slot.
+    def physical_plate_slot(slot_type: str) -> bool:
+        name = slot_type.lower()
+        return "licenseplate" in name and "design" not in name
 
-        current_by_slot: dict[str, str] = {}
-        # Capture empty defaults declared by the active body/bumper as well as
-        # non-empty defaults already resolved by selected_parts_for_config().
-        for selected_part in sorted(str(part) for part in selected.get("parts", set())):
-            found = core.part_body_for_context(context, selected_part)
-            if found is None:
-                continue
-            for slot_def in core.extract_slot_defs(found[0]):
-                current_by_slot.setdefault(slot_def.slot_type, slot_def.default_part)
-        current_by_slot.update({str(slot): str(part or "") for slot, part in selected_by_slot.items()})
-
+    usage = core.slot_usage_for_configs(context, [config_name], slot_filter=physical_plate_slot)
     catalog = _model_plate_part_catalog(context)
     result: dict[str, list[_ConfigPlateSlot]] = {"front": [], "rear": []}
-    for slot_type, current_part in sorted(current_by_slot.items()):
-        slot_lower = slot_type.lower()
-        if "licenseplate" not in slot_lower or "design" in slot_lower:
-            continue
+    for slot_type, slot in usage.items():
+        current_part = slot.part_by_config[config_name]
         found = core.part_body_for_context(context, current_part) if current_part else None
         current_body = found[0] if found is not None else ""
         rear = _looks_rear(slot_type, current_part, current_body)

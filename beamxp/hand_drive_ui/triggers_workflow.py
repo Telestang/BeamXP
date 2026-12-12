@@ -538,6 +538,7 @@ class TriggersWorkflowMixin:
         row clicked just before the user moved to the Triggers table stayed a
         live target, and the next trigger transform landed on it too.
         """
+        self._pending_island_pick = None
         if getattr(self, "_selection_accumulating", False):
             return
         own = getattr(self, "part_tree" if owner == "parts" else "trigger_tree", None)
@@ -774,6 +775,9 @@ class TriggersWorkflowMixin:
         # needs a partner picked for the one row it is set on, so they stay
         # single-target and never reach a trigger box.
         if mode in {core.MODE_MIRROR_STRUCTURAL, core.MODE_REPLACE_SOURCE}:
+            if any(target in getattr(self, "_island_rows", {}) for target in targets):
+                self.status_var.set("Islands support Skip, Move and Mirror")
+                return "break"
             noun = "mesh" if mode == core.MODE_MIRROR_STRUCTURAL else "part"
             if len(targets) != 1 or trigger_rows:
                 self.status_var.set(
@@ -787,6 +791,12 @@ class TriggersWorkflowMixin:
             return "break"
 
         takeable = [row for row in trigger_rows if mode in TRIGGER_MODE_LABELS]
+        if mode == core.MODE_EDIT_ISLANDS:
+            targets = [target for target, row in zip(targets, target_rows)
+                       if mode in self._mode_values_for_part_row(row)]
+            if not targets:
+                self.status_var.set("Select a mesh with geometry to edit its islands")
+                return "break"
         # 2026-11-18: A mixed selection's meshes cannot acquire a trigger mode.
         if mode == core.MODE_FOLLOW:
             targets = []

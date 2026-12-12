@@ -10,7 +10,7 @@ be expressed, previewed and built.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 from beamxp import transform_helpers
 from beamxp.core.models import (
@@ -23,6 +23,8 @@ from beamxp.core.models import (
 def slot_usage_for_configs(
     context: VehicleContext,
     config_names: Iterable[str],
+    *,
+    slot_filter: Callable[[str], bool] | None = None,
 ) -> dict[str, SlotUsage]:
     """Every slot reachable from the given trims, keyed by slot type.
 
@@ -38,7 +40,9 @@ def slot_usage_for_configs(
 
     configs = [name for name in config_names if name in context.variants]
     for config_name in configs:
-        selected = selected_parts_for_config(context, config_name)
+        # 2026-12-11: Plate metadata visits every trim at load time. For a
+        # filtered inventory reuse a warm tree or skip variable/mesh preparation.
+        selected = selected_parts_for_config(context, config_name, slot_tree_only=slot_filter is not None)
         selected_by_path = selected.get("selected_by_path", {})
         if not isinstance(selected_by_path, dict):
             selected_by_path = {}
@@ -52,6 +56,8 @@ def slot_usage_for_configs(
             inherited = part_instance_options(instance)
             for slot_def in extract_slot_defs(found[0]):
                 slot_type = slot_def.slot_type
+                if slot_filter is not None and not slot_filter(slot_type):
+                    continue
                 child_path = f"{slot_path}{slot_type}/"
                 chosen = str(selected_by_path.get(child_path) or "")
 

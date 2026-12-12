@@ -26,17 +26,28 @@ from beamxp.preview_projection_lighting import (
     STREET_LAMP_SURFACE,
     STREET_RANGE,
 )
+from mesh_segmentation_transform.mirror_texture_for_rhd import write_dds
 
 LEVEL = "levels/beamxp_forecourt"
 ART = f"{LEVEL}/art/forecourt"
 TITLE = "BeamXP Automotive Forecourt"
-FLOOR = -1.0
+# 2026-12-11: The road dips to -0.487 m. Leave roughly 11 cm of rise there.
+FLOOR = -0.60
+APRON_WIDTH = 6.0
 
 
-def encoded(image, fmt="JPEG"):
-    stream = io.BytesIO()
-    image.save(stream, format=fmt, **({"quality": 95, "subsampling": 0} if fmt == "JPEG" else {}))
-    return stream.getvalue()
+def write_texture(out, name, image, *, opacity=False):
+    # 2026-12-11: BeamNG's Texture Cooker uses BC7 sRGB for base/detail colour
+    # and linear BC4 for opacity. Materials reference .png even when shipping DDS.
+    stem = f"{ART}/{name}.{'data' if opacity else 'color'}"
+    size = tuple(max(16, 2 ** round(math.log2(dim))) for dim in image.size)
+    if image.size != size:
+        image = image.resize(size, Image.Resampling.BILINEAR if opacity else Image.Resampling.LANCZOS)
+    with tempfile.TemporaryDirectory() as temporary:
+        cooked = Path(temporary) / "texture.dds"
+        write_dds(cooked, np.asarray(image.convert("RGBA")), codec="bc4" if opacity else "bc7_srgb")
+        out.write(cooked, stem + ".dds")
+    return f"/{stem}.png"
 
 
 def bake_ground(ctx, asset):
@@ -226,7 +237,7 @@ def apron(ground, bounds):
         half = (bounds[1] - bounds[0]) / 2 - CORNER_RADIUS
         delta = points[:, :2] - centre
         outward = delta - np.clip(delta, -half, half)
-        xy = points[:, :2] + 3 * outward / np.maximum(np.linalg.norm(outward, axis=1)[:, None], 1e-8)
+        xy = points[:, :2] + APRON_WIDTH * outward / np.maximum(np.linalg.norm(outward, axis=1)[:, None], 1e-8)
         return np.column_stack((xy, np.full(len(xy), FLOOR)))
 
     ao, bo = shoulder(a), shoulder(b)
@@ -248,19 +259,16 @@ def write_level(out):
     def put(path, payload):
         out.writestr(f"{LEVEL}/{path}", payload)
 
-    def texture(name, image, fmt="JPEG", kind="color"):
-        ext = "jpg" if fmt == "JPEG" else "png"
-        path = f"art/forecourt/{name}.{kind}.{ext}"
-        put(path, encoded(image, fmt))
-        return f"/{LEVEL}/{path}"
-
+    put("mainLevel.lua", (ROOT / "assets/forecourt_map/mainLevel.lua").read_bytes())
     ctx = moderngl.create_standalone_context()
     try:
-        paving = texture("ground", bake_ground(ctx, asset))
+        paving = write_texture(out, "ground", bake_ground(ctx, asset))
     finally:
         ctx.release()
-    put("preview.jpg", encoded(overview(asset)))
-    turf = texture("verge", Image.fromarray(grass[::-1]))
+    preview = io.BytesIO()
+    overview(asset).save(preview, format="JPEG", quality=95, subsampling=0)
+    put("preview.jpg", preview.getvalue())
+    turf = write_texture(out, "verge", Image.fromarray(grass[::-1]))
 
     # 2026-12-09: defaultMat.hlsl/processLayers reads baseColorDetailMap on
     # the selected UV set. Encode the low-frequency grime in its neutral-.5 space.
@@ -268,7 +276,7 @@ def write_level(out):
         weights = np.array([[-0.10, -0.10, -0.10], [-0.07, -0.052, -0.10], [0.09, 0.08, 0.065]], dtype="f4") / 255
         linear = np.clip(0.5 + weather @ weights, 0, 1)
         srgb = (255 * (1.055 * linear ** (1 / 2.4) - 0.055)).round().astype("u1")
-        return texture("surface_wear", Image.fromarray(srgb[::-1]))
+        return write_texture(out, "surface_wear", Image.fromarray(srgb[::-1]))
 
     detail = encode_wear()
     materials, shapes, lamps = {}, defaultdict(lambda: defaultdict(list)), []
@@ -317,14 +325,10 @@ def write_level(out):
                 ).astype("u1")
             stage = {}
             if alpha is not None:
-                # 2026-12-09: BeamNG's TextureCooker requires power-of-two dimensions for .data.png.
-                size = tuple(max(16, 1 << (dim - 1).bit_length()) for dim in alpha.size)
-                if size != alpha.size:
-                    alpha = alpha.resize(size, Image.Resampling.BILINEAR)
-                stage["opacityMap"] = texture(slot + "_alpha", alpha, "PNG", "data")
+                stage["opacityMap"] = write_texture(out, slot + "_alpha", alpha, opacity=True)
             if (v[:, 5] > 0).any():
                 stage.update(baseColorDetailMap=detail, detailMapUseUV=1, detailScale=[1, 1])
-            colour = texture(slot, Image.fromarray(rgb))
+            colour = write_texture(out, slot, Image.fromarray(rgb))
             material(slot, colour, "CONCRETE", **stage)
             if alpha is not None:
                 materials[key].update(alphaTest=True, alphaRef=90, doubleSided=True)

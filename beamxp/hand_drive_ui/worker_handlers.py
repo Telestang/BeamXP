@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
+
 from beamxp.build_progress import progress_detail, stage_label, work_counts
 
 from .shared import *
@@ -328,7 +330,7 @@ class WorkerHandlersMixin:
         try:
             snapshot = future.result()
         except Exception as exc:
-            if should_apply:
+            if should_apply and not isinstance(exc, CancelledError):
                 self.status_var.set(f"Part table refresh failed: {exc}")
             else:
                 self.part_table_pending = True

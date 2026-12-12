@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
+
 from beamxp.instance_transforms import row_settings, transform_key
 
+from . import island_rows
 from .config_persistence import configuration_locked
 from .managed_occupants import CHARACTER_MESHES
 from .shared import *
@@ -28,10 +31,12 @@ class PartsWorkflowMixin:
     MESH_INSTANCE_CACHE_LIMIT = 128
 
     def _part_row_mesh_id(self, row_id: object) -> str:
-        text = str(row_id)
+        text = str(row_id).partition("|island|")[0]
         return getattr(self, "part_row_mesh_ids", {}).get(text, text.split("@@", 1)[0])
 
     def _part_row_side_ref(self, row_id: object) -> str:
+        if child := getattr(self, "_island_rows", {}).get(row_id):
+            return child[3]
         text = str(row_id)
         return getattr(self, "part_row_side_refs", {}).get(text, text)
 
@@ -57,7 +62,7 @@ class PartsWorkflowMixin:
         selected_meshes = {
             self._part_row_mesh_id(row_id)
             for row_id in self.part_tree.selection()
-            if self.part_tree.exists(row_id)
+            if self.part_tree.exists(row_id) and row_id not in getattr(self, "_island_rows", {})
         }
         selected_refs = {
             self._part_row_side_ref(row_id)
@@ -67,6 +72,9 @@ class PartsWorkflowMixin:
         selected.update(ref for ref in selected_refs if ref)
         scene = getattr(self.viewer, "scene", None) if getattr(self, "viewer", None) is not None else None
         groups = getattr(scene, "groups", {}) if scene is not None else {}
+        for iid, (parent, _key, name, ref) in getattr(self, "_island_rows", {}).items():
+            if iid in selected or parent in selected:
+                selected.add(ref if ref in groups else name)
         if isinstance(groups, dict):
             for mesh_id in selected_meshes:
                 if (
@@ -588,6 +596,7 @@ class PartsWorkflowMixin:
             tuple(self.resolved_part_ids),
             tuple(self._selected_variant_names()),
             self._mesh_numbering_cache_key()[1],
+            island_rows.active_parents(getattr(self, "conversion", {})),
             inactive_preview_selected(self),
         )
 
@@ -600,7 +609,7 @@ class PartsWorkflowMixin:
         ids: tuple[str, ...],
         selected_variants: tuple[str, ...],
         inactive: bool = False,
-        *, publish=None,
+        *, publish=None, check=lambda: None,
     ) -> dict[str, object]:
         with timed_worker("part table snapshot"):
             from beamxp import prop_origin_repair
@@ -608,13 +617,15 @@ class PartsWorkflowMixin:
             from .part_table_preparation import replacement_options
 
             automatic_repairs = prop_origin_repair.automatic_repairs(core, context)
+            islands, errors = island_rows.inventories(context, conversion, check)
             if inactive:
                 from beamxp.inactive_parts import inventory
                 data = inventory(core, context)
                 rows = cls._part_table_rows_data(context, conversion, None, list(data["meshes"]), {})
                 for row in rows:
                     row["part_id"] = data["owners"][row["mesh_id"]][0]
-                return {"rows": rows, "label_universe": list(data["meshes"]), "inactive": True,
+                return {"rows": rows, "islands": islands, "island_errors": errors,
+                        "label_universe": list(data["meshes"]), "inactive": True,
                         "automatic_repairs": automatic_repairs, "config_meshes": frozenset(),
                         "replacement_slots": {}, "replacement_candidates": {}}
             if publish is not None:
@@ -622,6 +633,8 @@ class PartsWorkflowMixin:
                 # visits every trim. The existing instance cache reuses this
                 # resolution in the full pass; only display ordinals may change.
                 publish({
+                    "islands": islands,
+                    "island_errors": errors,
                     "rows": cls._part_table_rows_data(context, conversion, config, list(ids), {}),
                     "label_universe": [mesh for mesh in ids if mesh in context.objects],
                     "automatic_repairs": automatic_repairs,
@@ -653,6 +666,8 @@ class PartsWorkflowMixin:
             }
             return {
                 "rows": table_rows,
+                "islands": islands,
+                "island_errors": errors,
                 "label_universe": [object_id for object_id in ids if object_id in context.objects],
                 "vehicle_numbering": vehicle_numbering,
                 "vehicle_instance_keys": instance_keys,
@@ -762,6 +777,11 @@ class PartsWorkflowMixin:
             def publish(snapshot):
                 self.worker_queue.put(("part_table_progress", (seq, context, key, snapshot)))
 
+        def check():
+            if (self.part_table_seq != seq or self.context is not context or self.part_table_requested_key != key
+                    or getattr(self, "_closing", False) is True):
+                raise CancelledError()
+
         future = self.part_table_builder.submit(
             self._build_part_table_snapshot_worker,
             context,
@@ -770,7 +790,7 @@ class PartsWorkflowMixin:
             ids,
             selected,
             inactive_preview_selected(self),
-            publish=publish,
+            publish=publish, check=check,
         )
         track_cache_task(self, future)
         future.add_done_callback(
@@ -798,6 +818,7 @@ class PartsWorkflowMixin:
                         self.part_tree.delete(item)
                 self.current_part_ids = []
                 self.part_row_mesh_ids = {}
+                self._island_rows = {}
                 self.part_row_side_refs = {}
                 self.part_row_positions = {}
                 self.part_instance_rows = {}
@@ -837,6 +858,7 @@ class PartsWorkflowMixin:
         if not isinstance(parts, dict):
             parts = {}
         if snapshot is not getattr(self, "_part_table_source_snapshot", None):
+            self._island_rows = {}
             table_rows = [row for row in (snapshot.get("rows") or ())
                           if row.get("mesh_id") not in CHARACTER_MESHES]
             label_universe = list(snapshot.get("label_universe") or [])
@@ -922,6 +944,12 @@ class PartsWorkflowMixin:
                 source_display = (display_labels.get(source) or self._part_display_label(source)) if source else "Choose..."
             else:
                 source_display = "N/A"
+            children = []
+            if mode == core.MODE_EDIT_ISLANDS and not child_override:
+                if error := snapshot.get("island_errors", {}).get(object_id):
+                    source_display = error
+                island_rows.append_children(self, children, row, settings,
+                    snapshot.get("islands", {}).get(object_id, ()), object_id in active_ids, manual_delta)
             if (
                 query
                 and query not in object_id.lower()
@@ -937,6 +965,8 @@ class PartsWorkflowMixin:
                 and query not in str(row.get("slot_path") or "").lower()
                 and query not in str(row.get("part_id") or "").lower()
                 and query not in mode
+                and not any(query in label.lower() or query in values[3].lower()
+                            or (values[4] == "Y" and query in "texture fix") for _, label, values in children)
             ):
                 continue
             presentation.append((row_id, display_label, (
@@ -959,6 +989,7 @@ class PartsWorkflowMixin:
                     offset_display(core.MODE_SKIP if child_override else mode, settings.get("translateOffsetZ"),
                                    manual_delta=False, axis="Z"),
                 )))
+            presentation.extend(children)
         from .table_updates import TreeRowsWriter
 
         writer = getattr(self, "_part_rows_writer", None)
@@ -967,6 +998,11 @@ class PartsWorkflowMixin:
 
         def completed():
             self._fit_part_columns_once()
+            if pending := getattr(self, "_pending_island_pick", None):
+                self._pending_island_pick = None
+                source_context, iid, accumulate = pending
+                if source_context is self.context and self.part_tree.exists(iid):
+                    self._on_preview_pick(iid, accumulate=accumulate)
             if refresh_related:
                 self._refresh_viewer(reset=reset_view)
 
@@ -978,7 +1014,9 @@ class PartsWorkflowMixin:
         if object_ids is None:
             if preliminary_rows is not None:
                 self._remap_part_table_selection(preliminary_rows, presentation)
-            self.current_part_ids = writer.submit(presentation, valid=valid, completed=completed)
+            parents = {iid: self._island_rows[iid][0] for iid, _, _ in presentation
+                       if iid in getattr(self, "_island_rows", {})}
+            self.current_part_ids = writer.submit(presentation, valid=valid, completed=completed, parents=parents)
         else:
             writer.patch(presentation, valid=valid, completed=completed)
         if refresh_related:
@@ -1001,6 +1039,11 @@ class PartsWorkflowMixin:
         by_instance = {identity(row): iid for iid, row in self.part_instance_rows.items() if iid in visible}
 
         def target(iid):
+            if "|island|" in iid:
+                parent, separator, key = iid.partition("|island|")
+                mapped = target(parent)
+                child = (mapped or "") + separator + key
+                return child if child in visible else None
             return by_instance.get(identity(previous[iid])) if iid in previous else None
 
         selected = tuple(self.part_tree.selection())
@@ -1009,7 +1052,12 @@ class PartsWorkflowMixin:
         for iid in dict.fromkeys([*wanted, *([focus] if focus else [])]):
             if not self.part_tree.exists(iid):
                 index, text, values = visible[iid]
-                self.part_tree.insert("", "end", iid=iid, text=text, values=values, tags=self._row_tags(index))
+                parent = self._island_rows[iid][0] if iid in getattr(self, "_island_rows", {}) else ""
+                if parent and not self.part_tree.exists(parent):
+                    p_index, p_text, p_values = visible[parent]
+                    self.part_tree.insert("", "end", iid=parent, text=p_text, values=p_values,
+                                          tags=self._row_tags(p_index), open=True)
+                self.part_tree.insert(parent, "end", iid=iid, text=text, values=values, tags=self._row_tags(index))
         if set(wanted) != set(selected):
             self.part_tree.selection_set(wanted)
         if focus:
@@ -1161,6 +1209,10 @@ class PartsWorkflowMixin:
             if object_id in self.context.objects and object_id not in seen and object_id not in CHARACTER_MESHES:
                 seen.add(object_id)
                 out.append(object_id)
+        # 2026-12-11: A physical plate choice can fit geometry absent from every
+        # stock trim. Include it before applying the normal Visible/Solo settings.
+        scene = getattr(getattr(self, "viewer", None), "scene", None)
+        out.extend(sorted(set(getattr(scene, "fitted_plate_meshes", ())) - seen))
         return out
 
     def _resolved_visible_ids(self) -> set[str]:
@@ -1206,9 +1258,30 @@ class PartsWorkflowMixin:
                 for preview_mesh, row_mesh in pick_to_row.items():
                     if str(row_mesh) in visible_ids:
                         visible_ids.add(str(preview_mesh))
-            visible_ids |= set(getattr(scene, "extra", ()) or ()) & selected_meshes
+            extras = set(getattr(scene, "extra", ()) or ())
+            visible_ids |= extras & selected_meshes
             visible_ids.difference_update(CHARACTER_MESHES)
             current_mesh_ids = {self._part_row_mesh_id(row_id) for row_id in self.current_part_ids}
+            if not getattr(self, "_part_table_query", ""):
+                current_mesh_ids.update(getattr(scene, "fitted_plate_meshes", ()))
+            children = vars(self).get("_island_rows", {})
+            groups = getattr(scene, "groups", {})
+            island_solos = set()
+            for iid, (parent, _key, name, ref) in children.items():
+                mesh = self._part_row_mesh_id(parent)
+                address = ref if ref in groups else name
+                child = island_rows.child_settings(self, iid)
+                if mesh in current_mesh_ids:
+                    current_mesh_ids.add(address)
+                if (mesh in visible_ids or (address in extras and mesh in selected_meshes)) and child.get("viewerVisible", True):
+                    visible_ids.add(address)
+                if child.get("viewerSolo") and address in groups:
+                    island_solos.add(address)
+            if island_solos:
+                if any(self._get_part_setting(mesh, "viewerSolo", False) for mesh in visible_ids):
+                    visible_ids.update(island_solos)
+                else:
+                    visible_ids = island_solos
             # 2026-10-25: mapped preview instances belong to their table row
             # for dimming as well as visibility and picking. A converted-only
             # wide mirror otherwise dims despite its controlling row being shown.
@@ -1250,7 +1323,10 @@ class PartsWorkflowMixin:
         if groups:
             # Temporarily-shown inactive parts (scene.extra) are in the scene
             # but not part of the previewed trim; they are never Active.
-            return set(groups.keys()) - set(getattr(scene, "extra", ()) or ())
+            active = set(groups.keys()) - set(getattr(scene, "extra", ()) or ())
+            active.update(row["island_parent"] for row in getattr(scene, "texture_payload", {}).get("instances", ())
+                          if "island_parent" in row and row["mesh"] in active)
+            return active
         # 2026-11-07: Without a GPU scene, use roles prepared by the table or
         # source worker. A cold lookup schedules work instead of blocking Tk.
         if self.context is None:
@@ -1288,6 +1364,9 @@ class PartsWorkflowMixin:
             and isinstance(parts.get(object_id), dict)
             and parts[object_id].get("viewerSolo")
         }
+        solo_ids.update(self._part_row_mesh_id(parent)
+                        for iid, (parent, _, _, _) in vars(self).get("_island_rows", {}).items()
+                        if island_rows.child_settings(self, iid).get("viewerSolo"))
         return sorted(
             object_id
             for object_id in self._selected_part_mesh_ids() | solo_ids
@@ -1329,6 +1408,11 @@ class PartsWorkflowMixin:
             selected_parts = self.part_tree.selection()
             if selected_parts:
                 row_id = selected_parts[0]
+                if child := getattr(self, "_island_rows", {}).get(row_id):
+                    mode = island_rows.child_settings(self, row_id).get("mode", core.MODE_SKIP)
+                    self.detail_var.set(f"{self.part_tree.item(child[0], 'text')} / "
+                                        f"{self.part_tree.item(row_id, 'text')} · {mode_label(mode)}")
+                    return
                 object_id = self._part_row_mesh_id(row_id)
                 obj = self.context.objects.get(object_id)
                 settings = self.conversion.get("parts", {}).get(object_id, {})

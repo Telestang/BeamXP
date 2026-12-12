@@ -568,6 +568,11 @@ class BuildAndPreviewMixin:
             if config is None:
                 return None
             conversion = json.loads(json.dumps(self.conversion, default=str))
+            from beamxp.island_transforms import without_island_view_flags
+            for group in ("parts", "instanceTransforms"):
+                for mesh, settings in conversion.get(group, {}).items():
+                    if isinstance(settings, dict) and "islands" in settings:
+                        conversion[group][mesh] = without_island_view_flags(settings)
             parts = conversion.get("parts")
             if isinstance(parts, dict):
                 for mesh, settings in tuple(parts.items()):
@@ -847,33 +852,16 @@ class BuildAndPreviewMixin:
         from beamxp.preview_reuse import build_preview_scene
         from beamxp.texture_preparation import sources_from_payload
 
-        modes = {str(instance["mesh"]): str(instance.get("mode") or "skip")
-                 for instance in payload.get("instances", []) if instance.get("view") != "stock"}
-        corrections = core.active_texture_correction_mesh_ids(conversion, object_modes=modes)
-        if conversion.get("instanceTransforms"):
-            from beamxp.instance_transforms import preview_key
-            corrections = set()
-            by_instance = {}
-            for row in payload.get("instances", ()):
-                if row.get("view") == "stock":
-                    continue
-                mesh = row["mesh"]
-                choice = conversion["instanceTransforms"].get(preview_key(row), {})
-                enabled = choice.get("textureCorrection", conversion.get("parts", {}).get(mesh, {}).get("textureCorrection"))
-                enabled = bool(enabled and core.texture_correction_applies(row.get("mode")))
-                by_instance[row.get("instance_ref") or mesh] = enabled
-                if enabled:
-                    corrections.add(mesh)
-            payload["instance_texture_fixes"] = by_instance
+        from beamxp.preview_texture_inputs import fitted_texture_fixes, has_texture_fixes
+        corrections = fitted_texture_fixes(core, conversion, payload)
         # 2026-11-15: Shared-atlas pixel jobs may contain unchecked neighbours;
         # the renderer must retain each configured mesh's Texture Fix choice.
         payload['texture_correction_meshes'] = sorted(corrections)
         # 2026-11-24: A reflected atlas neighbour can acquire stitched UVs
         # even when its own Texture Fix is off. Keep those meshes pending.
-        has_fixes = any(part.get(core.PART_TEXTURE_CORRECTION_KEY)
-                        for part in conversion.get('parts', {}).values() if isinstance(part, dict))
+        has_fixes = bool(corrections) or has_texture_fixes(conversion)
         source_pending = frozenset(row['mesh'] for row in payload.get('instances', ())
-                                   if (has_fixes or corrections) and row.get('view') != 'stock'
+                                   if has_fixes and row.get('view') != 'stock'
                                    and row.get('mode') in core.TEXTURE_CORRECTION_MODES)
         if source_only:
             # 2026-11-19: Publish source meshes before correction-job planning,

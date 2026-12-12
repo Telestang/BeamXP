@@ -17,7 +17,7 @@ ARRAY_FIELDS = (
 )
 ADDRESS_FIELDS = (
     "groups", "base_groups", "alias_to_mesh", "pick_to_row", "pick_to_parent",
-    "pick_names", "trigger_names", "detached",
+    "pick_names", "trigger_names", "detached", "fitted_plate_meshes",
 )
 
 
@@ -171,6 +171,7 @@ class SceneAssemblyCache:
         groups, modes, aliases, picks, parents = {}, {}, {}, {}, {}
         skipped, names, triggers, surfaces = [], [], [], []
         plate_winding = {}
+        fitted_plate_meshes = set()
         base_groups, extra, detached = set(), set(), set()
         vertices = triangles = 0
         ranges = {name: [] for name in ARRAY_FIELDS}
@@ -214,6 +215,7 @@ class SceneAssemblyCache:
             surfaces.extend(replace(surface, first=surface.first + triangles, end=surface.end + triangles)
                             for surface in part.surfaces)
             plate_winding.update((first + triangles, winding) for first, winding in part.plate_winding.items())
+            fitted_plate_meshes.update(part.fitted_plate_meshes)
             base_groups.update(part.base_groups)
             extra.update(part.extra)
             detached.update(part.detached)
@@ -236,6 +238,7 @@ class SceneAssemblyCache:
             skipped=skipped, extra=extra, base_groups=base_groups, alias_to_mesh=aliases,
             pick_to_row=picks, pick_to_parent=parents, pick_names=names, trigger_names=triggers,
             detached=detached, surfaces=tuple(surfaces), plate_winding=plate_winding,
+            fitted_plate_meshes=fitted_plate_meshes,
         )
         if compatible and all(getattr(previous, name) == getattr(scene, name) for name in ADDRESS_FIELDS):
             scene.incremental_base = weakref.ref(previous)

@@ -65,6 +65,15 @@ def component_mesh_names(context, part):
     return _context_index(context)[0].get(part, set())
 
 
+def component_mesh_choices(context, meshes):
+    choices = defaultdict(set)
+    for definitions in _context_index(context)[1].values():
+        for path, mesh in definitions.items():
+            if mesh in meshes:
+                choices["$components." + path].add(mesh)
+    return choices
+
+
 def rewrite_component_meshes(context, part, body, mesh_map):
     owners = _context_index(context)[1].get(part, {})
     changes = {path: mesh_map[value] for path, value in owners.items()

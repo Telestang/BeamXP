@@ -119,6 +119,7 @@ def mode_label(mode: str) -> str:
     return {
         core.MODE_SKIP: "Skip",
         core.MODE_TRANSLATE: "Move",
+        core.MODE_EDIT_ISLANDS: "Edit Islands",
         core.MODE_FOLLOW: "Follow",
         core.MODE_MIRROR_POSITION: "Mirror Move",
         core.MODE_MIRROR: "Mirror",
@@ -155,6 +156,7 @@ MODE_CYCLE_VALUES = [
     core.MODE_REPLACE_SOURCE,
 ]
 MODE_VALUES_BY_LABEL = {mode_label(mode): mode for mode in MODE_CYCLE_VALUES}
+MODE_VALUES_BY_LABEL["Edit Islands"] = core.MODE_EDIT_ISLANDS
 MODE_HOTKEYS = dict(zip("qwery", MODE_CYCLE_VALUES))
 # 2026-11-18: F uses the shared guarded handler, but applies only to triggers.
 MODE_HOTKEYS["f"] = core.MODE_FOLLOW

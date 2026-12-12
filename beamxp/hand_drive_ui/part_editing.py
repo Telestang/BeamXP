@@ -1,8 +1,15 @@
 from __future__ import annotations
 
-from .config_persistence import configuration_locked
-from beamxp.instance_transforms import edit_settings, edit_target, is_target, row_settings
+from beamxp.instance_transforms import (
+    edit_settings,
+    edit_target,
+    is_target,
+    row_settings,
+)
+from beamxp.island_transforms import CHILD_MODES, reset_island_transforms
 
+from . import island_rows
+from .config_persistence import configuration_locked
 from .shared import *
 
 
@@ -37,6 +44,9 @@ class PartEditingMixin:
             return "break"
         object_id = self._part_row_mesh_id(item)
         name = self._tree_column_name(self.part_tree, column)
+        island = item in getattr(self, "_island_rows", {})
+        if island and name in {"children", "source"}:
+            return "break"
         if name in {"visible", "solo", "mode", "textureCorrection", "source", "children", "offset", "offsetY", "offsetZ"}:
             self._select_row_for_edit("parts", item)
         child_override = self._part_child_override(item)
@@ -44,17 +54,17 @@ class PartEditingMixin:
             self.status_var.set(self._part_override_status_label(child_override))
             return "break"
         if name == "visible":
-            self._toggle_part_bool(object_id, "viewerVisible", default=True)
+            self._toggle_part_bool(item, "viewerVisible", default=True)
             return "break"
         if name == "solo":
-            self._toggle_part_bool(object_id, "viewerSolo")
+            self._toggle_part_bool(item, "viewerSolo")
             return "break"
         if name == "mode":
             current = mode_label(str(self._get_part_setting(edit_target(self, item), "mode", core.MODE_SKIP)))
             replace_label = mode_label(core.MODE_REPLACE_SOURCE)
             disabled = set()
             disabled_message = "Replace Source needs another part that fits this slot"
-            if not self._replace_source_candidate_ids(object_id, item):
+            if not island and not self._replace_source_candidate_ids(object_id, item):
                 disabled.add(replace_label)
             if (object_id in self._automatic_repairs_for_ui()
                     or self._get_part_setting(object_id, "propOriginRepair", False)):
@@ -462,6 +472,8 @@ class PartEditingMixin:
         self._update_detail()
 
     def _get_part_setting(self, object_id: str, key: str, default: object) -> object:
+        if object_id in getattr(self, "_island_rows", {}):
+            return island_rows.child_settings(self, object_id).get(key, default)
         if is_target(object_id):
             overrides = self.conversion.get("instanceTransforms", {}).get(object_id, {})
             if key in overrides:
@@ -475,18 +487,14 @@ class PartEditingMixin:
         return settings.get(key, default)
 
     def _refresh_part_viewer_cells(self, object_ids: list[str] | tuple[str, ...] | set[str]) -> None:
-        parts = self.conversion.get("parts", {})
-        if not isinstance(parts, dict):
-            return
-        rows = self._part_cell_rows(object_ids)
+        children = getattr(self, "_island_rows", {})
+        rows = self._part_cell_rows([iid for iid in object_ids if iid not in children])
+        rows.extend((iid, iid) for iid in object_ids if iid in children and self.part_tree.exists(iid))
         if self._defer_part_cell_rows(rows):
             return
-        for row_id, mesh_id in rows:
-            settings = parts.get(mesh_id)
-            if not isinstance(settings, dict):
-                settings = {}
-            self.part_tree.set(row_id, "visible", yn_label(settings.get("viewerVisible", True)))
-            self.part_tree.set(row_id, "solo", yn_label(settings.get("viewerSolo")))
+        for row_id, target in rows:
+            self.part_tree.set(row_id, "visible", yn_label(self._get_part_setting(target, "viewerVisible", True)))
+            self.part_tree.set(row_id, "solo", yn_label(self._get_part_setting(target, "viewerSolo", False)))
 
     def _part_cell_rows(self, object_ids):
         mesh_ids = {self._part_row_mesh_id(object_id) for object_id in object_ids}
@@ -529,6 +537,8 @@ class PartEditingMixin:
         return yn_label(enabled)
 
     def _texture_correction_editable(self, object_id: str, row_id: object = None) -> bool:
+        if row_id in getattr(self, "_island_rows", {}):
+            return core.texture_correction_applies(self._get_part_setting(row_id, "mode", core.MODE_SKIP))
         settings = self.conversion.get("parts", {}).get(self._part_row_mesh_id(object_id), {})
         settings = row_settings(self.conversion, getattr(self, "part_instance_rows", {}).get(row_id, {}), settings or {})
         mode = str(settings.get("mode", core.MODE_SKIP))
@@ -539,6 +549,9 @@ class PartEditingMixin:
         self,
         object_ids: list[str] | tuple[str, ...] | set[str],
     ) -> None:
+        if any(target in getattr(self, "_island_rows", {}) for target in object_ids):
+            self._refresh_part_transform_cells(object_ids)
+            return
         parts = self.conversion.get("parts", {})
         if not isinstance(parts, dict):
             return
@@ -555,11 +568,9 @@ class PartEditingMixin:
             )
 
     def _toggle_part_bool(self, object_id: str, key: str, *, default: bool = False) -> None:
-        object_id = self._part_row_mesh_id(object_id)
-        parts = self.conversion.setdefault("parts", {})
-        settings = parts.setdefault(object_id, {})
-        if isinstance(settings, dict):
-            settings[key] = not bool(settings.get(key, default))
+        object_id = self._part_view_target(object_id)
+        settings = self._part_settings(object_id)
+        settings[key] = not bool(settings.get(key, default))
         if key in {"viewerVisible", "viewerSolo"}:
             self._refresh_part_viewer_cells([object_id])
             self._refresh_viewer()
@@ -579,13 +590,16 @@ class PartEditingMixin:
             )
             return
         object_id = self._part_row_mesh_id(object_id)
-        settings = self._part_settings(edit_target(self, row_id) if row_id else object_id)
-        enabled = not bool(settings.get(core.PART_TEXTURE_CORRECTION_KEY))
-        settings[core.PART_TEXTURE_CORRECTION_KEY] = enabled
-        self._refresh_part_texture_correction_cells([object_id])
+        target = edit_target(self, row_id) if row_id else object_id
+        enabled = not self._get_part_setting(target, core.PART_TEXTURE_CORRECTION_KEY, False)
+        self._part_settings(target)[core.PART_TEXTURE_CORRECTION_KEY] = enabled
+        self._refresh_part_texture_correction_cells([target])
         self._update_detail()
+        label = self._part_display_name(object_id)
+        if row_id in getattr(self, "_island_rows", {}):
+            label += " / " + self.part_tree.item(row_id, "text")
         self.status_var.set(
-            f"{self._part_display_name(object_id)} texture correction {'enabled' if enabled else 'disabled'}"
+            f"{label} texture correction {'enabled' if enabled else 'disabled'}"
         )
 
     def _prop_origin_repair_blocks_pair(self, *object_ids: str) -> bool:
@@ -665,11 +679,14 @@ class PartEditingMixin:
         self._update_detail()
         self.status_var.set(f"Steering reference set: {self._part_display_name(object_id)}")
 
+    def _part_view_target(self, row_id):
+        return row_id if row_id in getattr(self, "_island_rows", {}) else self._part_row_mesh_id(row_id)
+
     def _set_all_parts_visible(self, visible: bool) -> None:
         if self.context is None:
             return
         object_ids = [
-            self._part_row_mesh_id(row_id)
+            self._part_view_target(row_id)
             for row_id in self.current_part_ids
             if self._part_row_mesh_id(row_id) in self.context.objects
         ]
@@ -707,6 +724,10 @@ class PartEditingMixin:
             settings = self._part_settings(object_id)
             settings["viewerVisible"] = object_id in active_ids
             settings["viewerSolo"] = False
+        for iid in getattr(self, "_island_rows", {}):
+            if not self._get_part_setting(iid, "viewerVisible", True) or self._get_part_setting(iid, "viewerSolo", False):
+                self._part_settings(iid).update(viewerVisible=True, viewerSolo=False)
+                object_ids.append(iid)
         # 2026-11-08: Visibility changes only the mesh cells and preview.
         self._refresh_part_viewer_cells(object_ids)
         self._refresh_viewer()
@@ -722,6 +743,10 @@ class PartEditingMixin:
             if settings.get("viewerSolo"):
                 settings["viewerSolo"] = False
                 cleared.append(object_id)
+        for iid in getattr(self, "_island_rows", {}):
+            if self._get_part_setting(iid, "viewerSolo", False):
+                self._part_settings(iid)["viewerSolo"] = False
+                cleared.append(iid)
         if cleared:
             self._refresh_part_viewer_cells(cleared)
         self._refresh_viewer()
@@ -737,7 +762,7 @@ class PartEditingMixin:
         if self.context is None:
             return None
         selected = [
-            self._part_row_mesh_id(row_id)
+            self._part_view_target(row_id)
             for row_id in self.part_tree.selection()
             if self.part_tree.exists(row_id) and self._part_row_mesh_id(row_id) in self.context.objects
         ]
@@ -784,16 +809,16 @@ class PartEditingMixin:
         if not targets:
             self.status_var.set("Texture Fix applies only to editable meshes set to Mirror or Swap Mesh")
             return "break"
-        for mesh in targets:
-            settings = self._part_settings(mesh)
-            settings[core.PART_TEXTURE_CORRECTION_KEY] = not bool(settings.get(core.PART_TEXTURE_CORRECTION_KEY))
-        self._refresh_part_texture_correction_cells({self._part_row_mesh_id(target) for target in targets})
+        for target in targets:
+            enabled = self._get_part_setting(target, core.PART_TEXTURE_CORRECTION_KEY, False)
+            self._part_settings(target)[core.PART_TEXTURE_CORRECTION_KEY] = not enabled
+        self._refresh_part_texture_correction_cells(targets)
         self._update_detail()
         self.status_var.set(f"Toggled texture correction for {len(targets)} selected mesh(es)")
         return "break"
 
     def _toggle_selected_parts_solo_shortcut(self, event) -> str | None:
-        targets = sorted({mesh for _row, mesh in self._selected_part_shortcut_rows(event)})
+        targets = sorted({self._part_view_target(row) for row, _mesh in self._selected_part_shortcut_rows(event)})
         if not targets:
             return None
         for mesh in targets:
@@ -846,15 +871,46 @@ class PartEditingMixin:
 
     def _apply_part_modes(self, targets: list[str], mode: str) -> None:
         """Write one transform onto every listed mesh. No status, no refresh."""
+        if mode == core.MODE_EDIT_ISLANDS:
+            self._enter_island_mode(targets)
+            return
         for object_id in targets:
+            if object_id in getattr(self, "_island_rows", {}):
+                if mode in CHILD_MODES:
+                    self._part_settings(object_id)["mode"] = mode
+                continue
             self._cancel_structural_prompt(object_id)
             if is_target(object_id):
                 self._part_settings(object_id).update(mode=mode, mirrorSource=None, includeChildren=False)
             else:
                 self._apply_single_part_mode(object_id, mode)
 
+    def _enter_island_mode(self, targets: list[str]) -> None:
+        # 2026-12-11: Capture every fitment before editing its base mesh or
+        # clearing a reciprocal whole-mesh pair in the same selection.
+        resets = {}
+        for target in targets:
+            if target in getattr(self, "_island_rows", {}):
+                continue
+            if self._prop_origin_repair_blocks_mode(self._part_row_mesh_id(target), core.MODE_EDIT_ISLANDS):
+                continue
+            settings = self._part_settings(target)
+            previous = settings.get("mode", core.MODE_SKIP)
+            if previous != core.MODE_EDIT_ISLANDS:
+                resets[target] = previous, reset_island_transforms(settings)
+        for target, (previous, reset) in resets.items():
+            self._cancel_structural_prompt(target)
+            if not is_target(target):
+                if previous == core.MODE_MIRROR_STRUCTURAL:
+                    self._clear_structural_pair(target)
+                elif previous == core.MODE_REPLACE_SOURCE:
+                    self._clear_replace_source_pair(target)
+            self._part_settings(target).update(
+                reset, mode=core.MODE_EDIT_ISLANDS, mirrorSource=None, includeChildren=False)
 
     def _part_settings(self, object_id: str) -> dict[str, object]:
+        if object_id in getattr(self, "_island_rows", {}):
+            return island_rows.child_settings(self, object_id, edit=True)
         if is_target(object_id):
             mesh = self._part_row_mesh_id(object_id)
             return edit_settings(self.conversion, object_id, self.conversion.get("parts", {}).get(mesh, {}))
@@ -870,7 +926,10 @@ class PartEditingMixin:
         return settings
 
     def _mode_values_for_part_row(self, row_id: str) -> list[str]:
-        return list(MODE_CYCLE_VALUES)
+        if row_id in getattr(self, "_island_rows", {}):
+            return list(CHILD_MODES)
+        obj = self.context.objects.get(self._part_row_mesh_id(row_id))
+        return [*MODE_CYCLE_VALUES, core.MODE_EDIT_ISLANDS] if obj and obj.dae_path else list(MODE_CYCLE_VALUES)
 
     def _slot_def_for_part_row(self, row_id: str) -> core.SlotDef | None:
         if self.context is None:
@@ -1118,6 +1177,11 @@ class PartEditingMixin:
         )
 
     def _set_part_mode(self, object_id: str, mode: str, *, row_id: str | None = None) -> None:
+        if mode == core.MODE_EDIT_ISLANDS:
+            self._enter_island_mode([object_id])
+            self._refresh_part_transform_cells([object_id])
+            self._update_detail()
+            return
         if is_target(object_id):
             mesh = self._part_row_mesh_id(object_id)
             if self._prop_origin_repair_blocks_mode(mesh, mode):
@@ -1210,6 +1274,7 @@ class PartEditingMixin:
             self._pick_exhaust_mesh(self._part_row_mesh_id(mapped))
             return
         self._selection_accumulating = bool(accumulate)
+        self._pending_island_pick = None
         # A viewer click means the user is working with parts: pull keyboard
         # focus onto the table so the mode/visibility hotkeys apply directly.
         self.part_tree.focus_set()
@@ -1223,6 +1288,12 @@ class PartEditingMixin:
             self._clear_all_selection()  # empty click -> deselect everything
             return
         object_id = str(object_id)
+        if children := getattr(self, "_island_rows", {}):
+            picked = next((iid for iid, (_p, _k, _n, ref) in children.items() if ref == object_id), None)
+            if picked is None:
+                picked = next((iid for iid, (_p, _k, name, _) in children.items() if name == object_id), None)
+            if picked:
+                object_id = picked
         # A trigger box is scene geometry with no part row behind it, so it
         # answers to the Triggers table instead.
         if mesh_preview is not None and object_id.startswith(
@@ -1243,10 +1314,12 @@ class PartEditingMixin:
                 )
             return
         # The clicked part is rendered but may be filtered out of the table;
-        # clear the filter so its row exists and can be selected. The filter_var
-        # write-trace rebuilds the table synchronously.
+        # clear the filter so its row exists and can be selected.
         if not self.part_tree.exists(object_id) and self.filter_var.get().strip():
             self.filter_var.set("")
+            if object_id in getattr(self, "_island_rows", {}) and not self.part_tree.exists(object_id):
+                self._pending_island_pick = self.context, object_id, accumulate
+                return
         if not self.part_tree.exists(object_id):
             for row_id in self.part_tree.get_children():
                 if self._part_row_side_ref(row_id) == object_id or self._part_row_mesh_id(row_id) == object_id:

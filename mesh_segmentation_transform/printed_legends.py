@@ -4,6 +4,11 @@ from __future__ import annotations
 import numpy as np
 from scipy import ndimage
 
+from mesh_segmentation_transform.rotary_legends import (
+    dial_fragment,
+    rotary_replacements,
+)
+
 
 def _detach_position_marks(runs, components, strokes, em):
     # 2026-12-10: A selector dot beside or above a word marks a physical
@@ -40,18 +45,17 @@ def _detach_position_marks(runs, components, strokes, em):
                 next_run += 1
 
 
-def printed_legends(rgb, mask, vertical):
-    """Return local boxes and their ink for independently positioned text runs."""
+def _ink_components(rgb, mask, vertical):
     if vertical:
         rgb = rgb.transpose(1, 0, 2)
         mask = mask.T if mask is not None else None
     height, width = rgb.shape[:2]
     if width < 32 or height < 12:
-        return []
+        return None
     grey = np.rint(rgb[..., :3] @ np.array([0.299, 0.587, 0.114], dtype=np.float32)).astype(np.int16)
     sample = grey[mask] if mask is not None else grey.ravel()
     if not sample.size:
-        return []
+        return None
     background = np.median(sample)
     difference = np.abs(grey - background)
     noise = np.median(np.abs(sample - background))
@@ -60,14 +64,27 @@ def printed_legends(rgb, mask, vertical):
         ink &= mask
     count = ink.sum()
     if not 0 < count < sample.size * 0.32:
+        return None
+
+    components, _ = ndimage.label(ink, structure=np.ones((3, 3), bool))
+    return ink, components, ndimage.find_objects(components)
+
+
+def printed_legends(rgb, mask, vertical, *, labelled=None):
+    """Return local boxes and their ink for independently positioned text runs."""
+    if labelled is None:
+        labelled = _ink_components(rgb, mask, vertical)
+    if labelled is None:
         return []
+    ink, components, strokes = labelled
+    height, width = ink.shape
+    if vertical and mask is not None:
+        mask = mask.T
 
     # 2026-12-10: Measure character height perpendicular to the reading line.
     # A gutter between controls is wide relative to their lettering, whereas a
     # fixed atlas-pixel distance also joins the small print on the DT40L.
     connected = np.ones((3, 3), bool)
-    components, _ = ndimage.label(ink, structure=connected)
-    strokes = ndimage.find_objects(components)
     chars = [(i, ys, xs) for i, (ys, xs) in enumerate(strokes, 1)
              if ys.stop - ys.start >= 3 and xs.stop - xs.start >= 2]
     if len(chars) < 6:
@@ -134,6 +151,7 @@ def separate_printed_legends(rgba, masks, regions, rotations, stencils, padding)
 
     seeds = {}
     seed_marks = {}
+    dials = {}
     labels = None
     for index, (box, rotation, ink) in enumerate(zip(regions, rotations, stencils)):
         x, y, w, h = box
@@ -143,21 +161,32 @@ def separate_printed_legends(rgba, masks, regions, rotations, stencils, padding)
         crop = np.s_[y:y + h, x:x + w]
         axis, _ = rhd.region_flip_axis(masks.axis_map, masks.mirror, box)
         vertical = axis == "vertical"
-        marks = printed_legends(rgba[crop], ink, vertical)
-        if not marks:
+        labelled = _ink_components(rgba[crop], ink, vertical)
+        if labelled is None:
+            continue
+        marks = printed_legends(rgba[crop], ink, vertical, labelled=labelled)
+        fragment = dial_fragment(labelled[1], labelled[2], (y, x) if vertical else (x, y),
+                                 ink.T if vertical else ink)
+        if not marks and fragment is None:
             continue
         if labels is None:
             _, labels, _ = rhd.domain_island_labels(masks, padding)
         owners = np.unique(labels[crop][ink & masks.mirror[crop]])
         if len(owners) == 1 and owners[0] > 0 and owners[0] not in (masks.overlapping_charts or {}):
-            seeds.setdefault((int(owners[0]), vertical), []).append(index)
-            seed_marks[index] = marks
-    if not seeds:
+            key = (int(owners[0]), vertical)
+            if marks:
+                seeds.setdefault(key, []).append(index)
+                seed_marks[index] = marks
+            if fragment is not None:
+                dials.setdefault(key, []).append((index, fragment))
+    replacements = {}
+    for (_, vertical), fragments in dials.items():
+        replacements.update(rotary_replacements(fragments, vertical))
+    if not seeds and not replacements:
         return regions, rotations, stencils
 
-    replacements = {}
     for (owner, vertical), indices in seeds.items():
-        pending = list(indices)
+        pending = [index for index in indices if index not in replacements]
         while pending:
             group = [pending.pop()]
             for member in group:
@@ -185,4 +214,4 @@ def separate_printed_legends(rgba, masks, regions, rotations, stencils, padding)
                 ]
     rows = [piece for i, row in enumerate(zip(regions, rotations, stencils))
             for piece in replacements.get(i, [row])]
-    return tuple(map(list, zip(*rows)))
+    return tuple(map(list, zip(*rows))) if rows else ([], [], [])

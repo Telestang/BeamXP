@@ -117,6 +117,8 @@ from beamxp.core.models import (
 )
 
 def is_shared_dae_object(context: VehicleContext, object_id: str) -> bool:
+    if object_id in getattr(context, "_island_membership", {}):
+        return object_id in context._island_shared_meshes
     obj = context.objects.get(object_id)
     if obj is None or not obj.dae_path:
         return False

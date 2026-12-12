@@ -316,6 +316,7 @@ def from_plan(core, nodes, rows, plan, attempts, *, notes=(), modes=None, exhaus
 
 
 def prepare(core, context, conversion, config, check=lambda: None, *, scene=None):
+    from beamxp.instance_transforms import project
     from beamxp.jbeam_preparation import (
         _key,
         prepare_config_structure,
@@ -326,6 +327,7 @@ def prepare(core, context, conversion, config, check=lambda: None, *, scene=None
     from beamxp.source_structure_cache import source_graph_for_selection
 
     check()
+    context, conversion = project(core, context, conversion, check)
     inputs, _ = prepare_inputs(core, context, conversion, check)
     output = None
     exhaust_plan = None

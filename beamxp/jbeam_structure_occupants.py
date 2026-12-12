@@ -47,6 +47,36 @@ def mirrored_options(core, effective):
     return result
 
 
+def mirrored_slot_edits(core, rows, names):
+    from beamxp.jbeam_structures import _strings
+
+    result = {}
+    for index, header, values, row in rows:
+        variables = row.get("variables", {})
+        if not names.intersection(_strings(variables)):
+            continue
+        # 2026-12-10: Empty slots can be populated in the parts selector.
+        # Carry their authored placement and paired attachment IDs too.
+        allowed = {"$occupant_attachnode" + role for role in (*ATTACHMENTS, "Rigifier")}
+        if (any(k in variables for k in (*CAMERA, "$isDriver"))
+                or names.intersection(_strings({k: v for k, v in variables.items() if k not in allowed}))
+                or names.intersection(_strings({k: v for k, v in row.items() if k != "variables"}))):
+            return None
+        updated = dict(variables)
+        for role in ATTACHMENTS:
+            key = "$occupant_attachnode" + role
+            other = variables.get("$occupant_attachnode" + OPPOSITE[role])
+            if not isinstance(other, str) or other not in names:
+                return None
+            updated[key] = other
+        rigifier = variables.get("$occupant_attachnodeRigifier")
+        if rigifier is not None and (not isinstance(rigifier, str) or rigifier not in names):
+            return None
+        options = {**mirrored_options(core, row), "variables": updated}
+        result[index] = option_replacements(header, values, options)
+    return result
+
+
 def _signature(row):
     return row.part, row.section, row.index, json.dumps(row.effective, sort_keys=True)
 
@@ -283,15 +313,22 @@ def prepare(core, context, selected, nodes, rows, documents, seats, names, trans
     return result
 
 
-def finalize_slots(body, part, followers, mesh_map, source, hand, *, bench_slots=()):
+def finalize_slots(body, part, followers, mesh_map, source, hand, *, bench_slots=(), seat_edits=()):
     from beamxp import transform_helpers
     from beamxp.core import sjson
     from beamxp.jbeam_structures import _table_rows
 
     slots = {entry['slot'] for entry in followers if entry['seat'] == part} | set(bench_slots)
+    if not slots and not seat_edits:
+        return body
+    original = {}
+    for index, _, _, row in _table_rows(sjson.decode(source)[part].get('slots2')):
+        name = row.get('name')
+        original[name] = row
+        if (part, 'slots2', index) in seat_edits and 'seat_occupant' in row.get('allowTypes', ()):
+            slots.add(name)
     if not slots:
         return body
-    original = {row.get('name'): row for _, _, _, row in _table_rows(sjson.decode(source)[part].get('slots2'))}
     def rewrite(text):
         table = sjson.decode(text)
         for _, header, values, row in _table_rows(table):

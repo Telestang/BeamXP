@@ -391,6 +391,36 @@ class PlateXpTests(unittest.TestCase):
         custom_parts = [part for part in generated_parts.values() if isinstance(part, dict)]
         self.assertEqual(custom_parts[0]["information"]["name"], "BeamXP Custom")
 
+    def test_empty_front_plate_slot_belongs_to_the_fitted_bumper(self) -> None:
+        context = self._context(with_plate_parts=True)
+        main = json.loads(context.part_body_index["test"][0])
+        front_slot = main["slots"][1][0]
+        main["slots"][1] = ["bumper", "stock_bumper", "Bumper"]
+        context.part_body_index.update({
+            "test": (json.dumps(main), "test.jbeam"),
+            "stock_bumper": (json.dumps({"slotType": "bumper", "slots2": [
+                ["name", "allowTypes", "denyTypes", "default", "description"],
+                [front_slot, [front_slot], [], "", "Front License Plate"],
+            ]}), "bumper.jbeam"),
+            "plow": (json.dumps({"slotType": "bumper"}), "bumper.jbeam"),
+        })
+        rear = {"test_licenseplate_R": "plate_r_wide"}
+        context.pc_cache[context.variants["base"].pc_path] = {"parts": rear}
+        context.variants["plow"] = core.VariantInfo("plow", "plow.pc", None, "Plow")
+        context.pc_cache["plow.pc"] = {"parts": {**rear, "bumper": "plow", front_slot: "plate_f_2"}}
+
+        front = plate_generator.plate_part_choices_for_config(context, "base", "front")
+        self.assertEqual(front[0].label, "None (default)")
+        self.assertIn("mesh:licenseplate-52-11", [option.value for option in front])
+        self.assertNotIn("base", context.selected_parts_cache)
+        fitted = core.selected_parts_for_config(context, "base")
+        self.assertIn("plate_r_wide", fitted["part_variables"])
+        conversion = {"variants": {"base": {"frontPlate": "mesh:licenseplate-52-11"}}}
+        pc, _ = plate_generator.preview_pc_with_plate_parts(context, conversion, "base")
+        self.assertEqual(pc["parts"], {**rear, front_slot: "plate_f_wide"})
+        plow = plate_generator.plate_part_choices_for_config(context, "plow", "front")
+        self.assertEqual([option.label for option in plow], ["No plate slot (default)"])
+
     def test_plate_part_from_another_model_slot_is_cloned_into_the_trim_slot(self) -> None:
         context = self._context(with_plate_parts=True)
         conversion = core.base_conversion_config(context)

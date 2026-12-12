@@ -55,6 +55,7 @@ MODE_MIRROR_STRUCTURAL = "mirrorStructural"
 MODE_REPLACE_SOURCE = "replaceSource"
 MODE_MIRROR_POSITION = "mirrorPosition"
 MODE_TRANSLATE = "translate"
+MODE_EDIT_ISLANDS = "editIslands"
 MODE_FOLLOW = "follow"  # 2026-11-18: Trigger attachment, never a mesh mode.
 MODE_CHOICES = (
     MODE_SKIP,
@@ -63,6 +64,7 @@ MODE_CHOICES = (
     MODE_MIRROR,
     MODE_MIRROR_STRUCTURAL,
     MODE_REPLACE_SOURCE,
+    MODE_EDIT_ISLANDS,
 )
 PART_TEXTURE_CORRECTION_KEY = "textureCorrection"
 BUILD_OFF = "off"

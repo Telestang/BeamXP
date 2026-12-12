@@ -63,6 +63,7 @@ class TreeRowsWriter:
         self.generation = 0
         self.after = None
         self.rows = {}
+        self.branches = set()
         self.pending = False
 
     def cancel(self):
@@ -76,13 +77,20 @@ class TreeRowsWriter:
         for iid in ids:
             self.rows.pop(iid, None)
 
-    def submit(self, rows, *, valid=lambda: True, completed=lambda: None):
+    def submit(self, rows, *, valid=lambda: True, completed=lambda: None, parents=None):
         self.cancel()
         generation = self.generation
         desired = {iid: (str(text), tuple(str(value) for value in values)) for iid, text, values in rows}
         self.desired = desired
         self.pending_kind = "table"
+        self.parents = parents or {}
         previous = tuple(self.tree.get_children(""))
+        desired_branches = set(self.parents.values())
+        candidates = (self.branches | desired_branches).intersection(previous)
+        live = {parent: items for parent in candidates if (items := self.tree.get_children(parent))}
+        self.branches = set(live)
+        if live:
+            previous += tuple(child for parent in previous for child in live.get(parent, ()))
         existing = set(previous)
         if previous != getattr(self, "order", previous):
             self.rows.clear()
@@ -90,7 +98,8 @@ class TreeRowsWriter:
         seen = set(order)
         order.extend(iid for iid in desired if iid not in seen)
         self.order = tuple(order)
-        delete = iter(iid for iid in previous if iid not in desired)
+        delete = iter(iid for iid in reversed(previous) if iid not in desired)
+        new_branches = desired_branches - self.branches
         update = iter(enumerate(order))
         self.pending = True
         phase = "delete"
@@ -126,7 +135,12 @@ class TreeRowsWriter:
                 tags = tuple(self.row_tags(index))
                 target = text, values, tags
                 if iid not in existing:
-                    self.tree.insert("", "end", iid=iid, text=text, values=values, tags=tags)
+                    parent = self.parents.get(iid, "")
+                    self.tree.insert(parent, "end", iid=iid, text=text, values=values, tags=tags)
+                    if parent in new_branches:
+                        self.branches.add(parent)
+                        self.tree.item(parent, open=True)
+                        new_branches.remove(parent)
                 else:
                     cached = self.rows.get(iid)
                     if cached is None:
@@ -152,7 +166,7 @@ class TreeRowsWriter:
         if self.pending and self.pending_kind == "table":
             # 2026-11-08: Keep not-yet-inserted rows and supersede old values.
             self.submit([(iid, text, values) for iid, (text, values) in desired.items()],
-                        valid=valid, completed=completed)
+                        valid=valid, completed=completed, parents=self.parents)
             return
         pending_ids = getattr(self, "pending_ids", set()) if self.pending else set()
         self.cancel()

@@ -22,7 +22,7 @@ from beamxp.core.xml_cache import xml_cache_digest
 # changing detection/domain rules, so their version remains valid.
 # 2026-11-18: Preserve per-mesh opacity fallback alongside ordinary evidence;
 # invalidate prepared pixels and preview bundles that used atlas-wide suppression.
-CACHE_VERSION = 7  # 2026-12-10: Preserve individual printed control labels across material layers.
+CACHE_VERSION = 9  # 2026-12-11: Include the stock Wentward door caption in shared glyph evidence.
 DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 
 

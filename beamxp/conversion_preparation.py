@@ -32,15 +32,18 @@ def _unchecked_pose_edit(before, after):
     return True
 
 def snapshot_key(context, conversion):
+    from beamxp.island_transforms import without_island_view_flags
     # 2026-11-08: Hash a read-only projection, not a deep copy of every setting.
     # The worker takes its private copy only when a new revision is dispatched.
     snapshot = without_plate_artwork(conversion)
     if "parts" in snapshot:
         snapshot["parts"] = {
-            mesh: {key: value for key, value in settings.items() if key not in {"viewerVisible", "viewerSolo"}}
+            mesh: without_island_view_flags({key: value for key, value in settings.items() if key not in {"viewerVisible", "viewerSolo"}})
             if isinstance(settings, dict) else settings
             for mesh, settings in snapshot["parts"].items()
         }
+    if "instanceTransforms" in snapshot:
+        snapshot["instanceTransforms"] = {k: without_island_view_flags(v) for k, v in snapshot["instanceTransforms"].items()}
     return id(context), json.dumps(snapshot, sort_keys=True, default=str)
 
 

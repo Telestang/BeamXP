@@ -513,7 +513,7 @@ def _seed_candidates(core, context, config_name, nodes, rows, modes, magnitudes,
             for binding in bindings:
                 if binding:
                     seeds.append((mesh, set(binding), transform, row.part))
-        elif mesh in modes:
+        elif modes.get(mesh, core.MODE_SKIP) != core.MODE_SKIP:
             decisions.append({"meshes": [mesh], "status": "visual-only", "reason": "Mesh replacement has no unambiguous physical ownership transform."})
     safe_seeds = []
     for mesh, names, transform, owner in seeds:
@@ -1652,6 +1652,10 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
                 from beamxp.jbeam_structure_benches import recover
                 recover(core, context, selected, nodes, rows, documents, repeated, plan, seat_candidates, transform_for,
                         row_cloud, excluded_parts, couplers, controller_fields, blocked_meshes, symmetry_tolerance)
+            from beamxp.jbeam_structure_seats import recover_independent
+            recover_independent(core, context, selected, nodes, rows, documents, repeated, plan, seat_candidates,
+                                modes, transform_for, row_cloud, excluded_parts, couplers, controller_fields,
+                                blocked_meshes, symmetry_tolerance)
     # 2026-11-17: Report-only proximity is deliberately separate from
     # decisions/visual_only_meshes: fallback choices and exported edits must
     # not change when an otherwise supported flexbody stops raising a warning.

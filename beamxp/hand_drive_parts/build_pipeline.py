@@ -806,12 +806,18 @@ def export_texture_correction_artifacts(
         wanted_meshes = sorted(set(wanted_meshes))
         # ``texture_parts`` is what the correction actually scopes jobs to, so
         # that is where a whole-mesh mirror has to be named to reach the sweep.
-        scoped_part_keys = {part.key for part in texture_parts}
-        forced_part_keys = (
-            set(wanted_meshes).intersection(forced_dependency_ids)
-            | (scoped_part_keys & whole_mesh_mirror_ids)
-            | forced_texture_part_keys
-        )
+        # 2026-12-11: The UV sweep keys parts by DAE ID. JBeam also binds by
+        # node name, including the fitted name of each editable island.
+        forced_meshes = forced_dependency_ids | whole_mesh_mirror_ids
+        forced_part_keys = forced_texture_part_keys | set(wanted_meshes).intersection(forced_dependency_ids)
+        adoptable = whole_mesh_mirror_ids - forced_dependency_ids
+        adoptable_keys = adoptable.copy()
+        for part in texture_parts:
+            aliases = {part.key, part.node_id, part.node_name}
+            if aliases & forced_meshes:
+                forced_part_keys.add(part.key)
+            if aliases & adoptable:
+                adoptable_keys.add(part.key)
         matched_meshes = [mesh for mesh in wanted_meshes if mesh not in set(missing)]
         if progress is not None:
             progress(
@@ -843,7 +849,7 @@ def export_texture_correction_artifacts(
                 job_dir,
                 replace(texture_config, mesh_part_owners=tuple(owners_by_key),
                         mesh_owner_slots=tuple(slots_by_key),
-                        adoptable_prop_meshes=tuple(sorted(whole_mesh_mirror_ids - forced_dependency_ids))),
+                        adoptable_prop_meshes=tuple(sorted(adoptable_keys))),
                 DEFAULT_MSER_CONFIG,
                 bake=False,
                 relief_mser_config=DEFAULT_RELIEF_DETECTION_CONFIG,

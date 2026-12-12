@@ -102,6 +102,8 @@ CONVERSION_FORMAT = 2
 # build's "textureFlip", say -- is dropped on load and never written back.
 PART_SETTING_KEYS = (
     "mode",
+    "islands",
+    "islandDefault",
     "mirrorSource",
     "translateOffset",
     "translateOffsetY",
@@ -862,6 +864,7 @@ def _migrated_trigger_modes(context: VehicleContext, value: object, cancel_check
 
 
 def merge_with_current_inventory(context: VehicleContext, data: dict[str, object], *, cancel_check=None) -> dict[str, object]:
+    from beamxp.island_transforms import normalized_settings
     merged = base_conversion_config(context)
     old_variants = data.get("variants", {})
     if isinstance(old_variants, dict):
@@ -901,9 +904,8 @@ def merge_with_current_inventory(context: VehicleContext, data: dict[str, object
                 settings["steeringRef"] = False
         for object_id, settings in old_parts.items():
             if object_id in merged["parts"] and isinstance(settings, dict):
-                merged["parts"][object_id].update(
-                    {key: settings[key] for key in PART_SETTING_KEYS if key in settings}
-                )
+                merged["parts"][object_id].update(normalized_settings(
+                    {key: settings[key] for key in PART_SETTING_KEYS if key in settings}))
         # Old saves written before single-ref enforcement may carry several.
         keep_single_steering_ref(context, merged["parts"])
     # A save without any ref (older tool, different detection rules) must not
@@ -950,6 +952,7 @@ def import_matching_conversion(
     current: dict[str, object],
     imported: dict[str, object],
 ) -> tuple[dict[str, object], dict[str, int]]:
+    from beamxp.island_transforms import normalized_settings
     out = merge_with_current_inventory(context, current)
     imported_variants = imported.get("variants", {})
     imported_parts = imported.get("parts", {})
@@ -994,9 +997,8 @@ def import_matching_conversion(
                 settings["steeringRef"] = False
         for object_id, settings in imported_parts.items():
             if object_id in out["parts"] and isinstance(settings, dict):
-                out["parts"][object_id].update(
-                    {key: settings[key] for key in PART_SETTING_KEYS if key in settings}
-                )
+                out["parts"][object_id].update(normalized_settings(
+                    {key: settings[key] for key in PART_SETTING_KEYS if key in settings}))
                 counts["partImported"] += 1
             else:
                 counts["partSkipped"] += 1

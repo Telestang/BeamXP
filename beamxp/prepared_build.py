@@ -14,7 +14,7 @@ import numpy as np
 # 2026-11-15: Invalidate completed generation containing rejected reference corners.
 # 2026-11-16: Recompute plans/generation with section-level node transforms.
 # 2026-11-29: Refresh structural fallbacks after verifying retained Swap Mesh cages.
-VERSION = 20  # 2026-12-10: Refresh structural fallbacks after audio and prop mount planning.
+VERSION = 21  # 2026-12-11: Refresh physical fallback choices for independently mirrored seats.
 _REVISION_PREFIX = None
 
 
@@ -109,6 +109,12 @@ def _build_keys(context, conversion):
         for setting in topology.get(group, {}).values():
             if isinstance(setting, dict):
                 setting.pop("textureCorrection", None)
+                if "islandDefault" in setting:
+                    setting["islandDefault"].pop("textureCorrection", None)
+                if "islands" in setting:
+                    for child in setting["islands"].values():
+                        child.pop("textureCorrection", None)
+                    setting["islands"] = {k: v for k, v in setting["islands"].items() if v}
     prefix = _revision_prefix(context)
     return _recipe_digest(prefix, recipe), _recipe_digest(prefix, json.dumps(topology, sort_keys=True))
 

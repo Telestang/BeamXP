@@ -437,6 +437,7 @@ class SceneData:
     # 2026-11-25: First triangle of each fitted plate surface -> whether its
     # converted and stock transforms reverse the COLLADA winding, respectively.
     plate_winding: dict[int, tuple[bool, bool]] = field(default_factory=dict)
+    fitted_plate_meshes: set[str] = field(default_factory=set)
 
     def set_plate_winding_from_stock(self, name, mirrored):
         winding = self.plate_winding.copy()
@@ -523,6 +524,7 @@ def build_scene(payload: dict, cache_dir: Path | None = None, *, _mesh_counts=No
     color_ids: list[np.ndarray] = []
     uv_chunks, uv1_chunks, surfaces = [], [], []
     plate_winding = {}
+    fitted_plate_meshes = set()
     normals_conv, normals_stock = [], []
     groups: dict[str, list[tuple[int, int, int, int]]] = {}
     modes: dict[str, str] = {}
@@ -703,6 +705,8 @@ def build_scene(payload: dict, cache_dir: Path | None = None, *, _mesh_counts=No
             skipped.append(mesh_name)
             continue
         span = (inst_tri_start, tri_base, inst_vert_start, vert_base)
+        if inst.get("plate_side") and not inst.get("extra"):
+            fitted_plate_meshes.add(row_mesh or mesh_name)
         if not relocated:
             groups.setdefault(mesh_name, []).append(span)
         elif row_mesh:
@@ -797,6 +801,7 @@ def build_scene(payload: dict, cache_dir: Path | None = None, *, _mesh_counts=No
         uvs1=np.vstack(uv1_chunks),
         surfaces=tuple(surfaces),
         plate_winding=plate_winding,
+        fitted_plate_meshes=fitted_plate_meshes,
         normals_converted=np.vstack(normals_conv),
         normals_stock=np.vstack(normals_stock),
     )

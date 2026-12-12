@@ -213,10 +213,10 @@ def preview_payload(core, context, conversion, config, run_dir, check=lambda: No
         source_only=source_only, **({'provisional': provisional} if provisional is not None else {}),
     )
     wanted = set(data["meshes"])
-    payload["instances"] = [item for item in payload["instances"] if item["mesh"] in wanted]
+    payload["instances"] = [item for item in payload["instances"] if item.get("island_parent", item["mesh"]) in wanted]
     payload["trigger_boxes"] = []
     payload["inactive_meshes"] = data["meshes"]
-    positioned = {item["mesh"] for item in payload["instances"]}
+    positioned = {item.get("island_parent", item["mesh"]) for item in payload["instances"]}
     payload["inactive_unpositioned"] = {
         mesh: fitments.unresolved.get(mesh, payload["skipped_meshes"].get(mesh, "No equipped placement was resolved."))
         for mesh in sorted(wanted - positioned)

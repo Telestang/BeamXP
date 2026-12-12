@@ -2053,8 +2053,8 @@ def _generated_clone_plan(
         if found is None:
             continue
         part_body, _filename = found
-        # 2026-11-14: Validated swaps and carried-seat structures need generated
-        # parts. Ordinary seats retain the existing slot-occupancy path.
+        # 2026-12-11: A seat handled by a slot move keeps its source body.
+        # A verified seat mechanism or independent visual mirror needs a clone.
         if (source_part_id not in swapped_seat_parts and source_part_id not in carried_seat_parts
                 and _generated_clone_excluded(source_part_id, part_body, node_mirror_map)):
             continue
@@ -2229,6 +2229,7 @@ def write_generated_jbeam_and_configs(
     relocation_context = (
         _relocation_rewrite_context(context) if slot_pair_plans else None
     )
+    from beamxp.jbeam_structure_seats import managed_slot_parts, mirrored_seat_parts
     from beamxp.optional_build import candidates, converted_parts, equipped_part
 
     handled_parts = converted_parts(core, context, conversion, slot_pair_plans)
@@ -2323,6 +2324,10 @@ def write_generated_jbeam_and_configs(
         swap_cache = {}
         control_features = {}
         control_clones = []
+        mesh_edited_seats = set(structure_plan.carried_seats) if structure_plan is not None else set()
+        if mirrored:
+            managed = authored_parts | exhaust_parts | seat_bodies.keys() | managed_slot_parts(core, selected, (slot_plan,))
+            mesh_edited_seats.update(mirrored_seat_parts(core, context, selected, mirrored, managed))
         dipped_beams = direct_dipped_beam_plan(
             core, context, selected, selected_node_positions, authored_parts, direct_lamp_tables)
         generated_parts_for_source = _generated_clone_plan(
@@ -2339,7 +2344,7 @@ def write_generated_jbeam_and_configs(
             (structure_plan.required_parts if structure_plan is not None else set())
             | exhaust_parts | seat_bodies.keys() | dipped_beams.keys(),
             swapped_seat_parts=seat_bodies,
-            carried_seat_parts=structure_plan.carried_seats if structure_plan is not None else (),
+            carried_seat_parts=mesh_edited_seats,
             optional_parts=optional_parts, swap_cache=swap_cache,
             display_layout_meshes=layout.keys(), optional_display_meshes=optional_display_meshes or (),
         )
@@ -2404,7 +2409,7 @@ def write_generated_jbeam_and_configs(
                 continue
             part_body, _filename = found
             if (str(source_part_id) not in seat_bodies
-                    and (structure_plan is None or str(source_part_id) not in structure_plan.carried_seats)
+                    and str(source_part_id) not in mesh_edited_seats
                     and _generated_clone_excluded(str(source_part_id), part_body, node_mirror_map)):
                 continue
             part_modes = placed_modes if placed else object_modes
@@ -2697,11 +2702,12 @@ def write_generated_jbeam_and_configs(
                     cloned_body = preserve_driver_roles(
                         core, cloned_body, part_body, str(source_part_id), selected,
                         part_structure.carried_seats - part_structure.bench_slots_by_mesh.keys(), target_hand)
-                if part_structure.carried_occupants or bench:
+                if part_structure.carried_occupants or source_part_id in part_structure.carried_seats:
                     from beamxp.jbeam_structure_occupants import finalize_slots
                     cloned_body = finalize_slots(
                         cloned_body, str(source_part_id), part_structure.carried_occupants, mesh_map, part_body, target_hand,
-                        bench_slots={slot for slots in (bench or {}).values() for slot in slots})
+                        bench_slots={slot for slots in (bench or {}).values() for slot in slots},
+                        seat_edits=part_structure.edits if source_part_id in part_structure.carried_seats else ())
                 from beamxp.jbeam_structure_visuals import preserve_structure_visuals
                 cloned_body = preserve_structure_visuals(
                     core, cloned_body, prop_node_positions,
@@ -3248,6 +3254,8 @@ def full_vehicle_preview_payload(
     from beamxp import hand_drive_core as core
     from beamxp.instance_transforms import display_instances, project
     context, conversion = project(core, context, conversion, cancel_check or (lambda: None))
+    from beamxp.island_transforms import extra_names
+    extra_meshes = extra_names(context, extra_meshes)
     from beamxp.structural_fallback import preview_recipe
     # 2026-11-19: First paint uses authored placement and the requested modes;
     # physical fallbacks, pipe reroutes and texture surgery refine it afterward.
@@ -3886,7 +3894,7 @@ def full_vehicle_preview_payload(
         # normal previews (meshs.lua/processProps and processFlexbodies).
         # Pick one deterministic fitted row per mesh; retain both layout views.
         for fitment in witnesses:
-            targets = wanted & fitment.targets
+            targets = wanted & extra_names(context, fitment.targets)
             if not targets:
                 continue
             if cancel_check is not None:

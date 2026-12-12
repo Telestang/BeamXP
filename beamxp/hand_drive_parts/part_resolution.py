@@ -387,6 +387,7 @@ def resolve_selected_parts(
     vehicle_id: str,
     part_body_index: dict[str, tuple[str, str]] | None = None,
     slot_type_cache=None,
+    slot_tree_only: bool = False,
 ) -> dict[str, object]:
     explicit_parts = {
         str(slot_type): ("" if str(part_id) == "none" else str(part_id))
@@ -506,15 +507,17 @@ def resolve_selected_parts(
                 )
             )
 
-    user_vars = pc.get("vars")
-    user_variable_map = user_vars if isinstance(user_vars, dict) else {}
-    part_variables = build_part_variable_scopes(
-        parts_order, part_slot_options, jbeam_texts, part_body_index, user_variable_map
-    )
-    part_instance_variables = build_part_instance_variable_scopes(
-        part_instances, jbeam_texts, part_body_index, user_variable_map
-    )
-    _set_fitted_flexbody_options(part_instances, lookup, part_instance_variables)
+    part_variables, part_instance_variables = {}, {}
+    if not slot_tree_only:
+        user_vars = pc.get("vars")
+        user_variable_map = user_vars if isinstance(user_vars, dict) else {}
+        part_variables = build_part_variable_scopes(
+            parts_order, part_slot_options, jbeam_texts, part_body_index, user_variable_map
+        )
+        part_instance_variables = build_part_instance_variable_scopes(
+            part_instances, jbeam_texts, part_body_index, user_variable_map
+        )
+        _set_fitted_flexbody_options(part_instances, lookup, part_instance_variables)
 
     return {
         "main_part": main_part,
@@ -533,7 +536,7 @@ def resolve_selected_parts(
 
 
 
-def selected_parts_for_config(context: VehicleContext, config_name: str) -> dict[str, object]:
+def selected_parts_for_config(context: VehicleContext, config_name: str, *, slot_tree_only=False) -> dict[str, object]:
     cached = context.selected_parts_cache.get(config_name)
     if cached is not None:
         return cached
@@ -547,8 +550,10 @@ def selected_parts_for_config(context: VehicleContext, config_name: str) -> dict
         vehicle_id=context.source_vehicle_id,
         part_body_index=context.part_body_index,
         slot_type_cache=context._selection_slot_types,
+        slot_tree_only=slot_tree_only,
     )
-    context.selected_parts_cache[config_name] = selected
+    if not slot_tree_only:
+        context.selected_parts_cache[config_name] = selected
     return selected
 
 

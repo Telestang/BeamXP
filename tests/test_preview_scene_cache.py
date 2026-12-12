@@ -2,11 +2,14 @@
 
 import copy
 from dataclasses import fields
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 from beamxp import mesh_preview
+from beamxp.hand_drive_ui.parts_workflow import PartsWorkflowMixin
 from beamxp.preview_scene_cache import SceneAssemblyCache
 
 
@@ -35,6 +38,41 @@ def assert_scene(actual, expected):
             np.testing.assert_array_equal(left, right, err_msg=field.name)
         else:
             assert left == right, field.name
+
+
+def test_fitted_replacement_plate_follows_visibility_across_edits():
+    source, cache = payload(), SceneAssemblyCache()
+    source["instances"][0].update(mesh="replacement", plate_side="rear")
+    source["instances"].append({**source["instances"][0], "mesh": "optional", "extra": True})
+    app = PartsWorkflowMixin()
+    app.context = SimpleNamespace(objects={"other", "stock_plate"})
+    app.conversion = {"parts": {}}
+    app.resolved_part_ids = app.current_part_ids = ["other", "stock_plate"]
+    app.viewer = Mock()
+    app.viewer_supports_scene = False
+    app.part_table_snapshot = {}
+    app.part_table_snapshot_key = "ready"
+    app._part_table_snapshot_key = lambda: "ready"
+    app._selected_trigger_scene_ids = set
+
+    def visible():
+        app._refresh_viewer()
+        return set(app.viewer.set_visible_ids.call_args.args[0])
+
+    app.viewer.scene = cache.build(source)
+    assert_scene(app.viewer.scene, mesh_preview.build_scene(source))
+    assert app.viewer.scene.fitted_plate_meshes == {"replacement"}
+    assert visible() == {"replacement", "other", "stock_plate"}
+    app.viewer.set_dimmed_ids.assert_called_with(set())
+    app.conversion["parts"] = {"replacement": {"viewerVisible": False}}
+    assert "replacement" not in visible()
+    app.conversion["parts"] = {"other": {"viewerSolo": True}}
+    assert visible() == {"other"}
+    app.conversion["parts"] = {}
+    source["instances"].pop(0)
+    app.viewer.scene = cache.build(source)
+    assert_scene(app.viewer.scene, mesh_preview.build_scene(source))
+    assert visible() == {"other", "stock_plate"}
 
 
 def test_mode_and_position_edits_reuse_other_instances_and_preserve_published_arrays():

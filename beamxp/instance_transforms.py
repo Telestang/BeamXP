@@ -26,6 +26,7 @@ def unpack(key):
 
 
 def valid_settings(values, objects):
+    from beamxp.island_transforms import normalized_settings
     result = {}
     for key, settings in (values.items() if isinstance(values, dict) else ()):
         try:
@@ -37,9 +38,9 @@ def valid_settings(values, objects):
         if mesh in objects and isinstance(settings, dict):
             item = {k: v for k, v in settings.items() if k in (
                 "mode", "translateOffset", "translateOffsetY", "translateOffsetZ",
-                "textureCorrection", "mirrorSource", "includeChildren")}
+                "textureCorrection", "mirrorSource", "includeChildren", "islands", "islandDefault")}
             if item:
-                result[key] = item
+                result[key] = normalized_settings(item)
     return result
 
 
@@ -51,6 +52,8 @@ def row_settings(conversion, row, base):
 
 
 def edit_target(app, row_id):
+    if row_id in getattr(app, "_island_rows", {}):
+        return row_id
     row = getattr(app, "part_instance_rows", {}).get(row_id, {})
     key = row.get("transform_key")
     if key and (row.get("numbered_mesh") or row.get("count_for_mesh", 1) > 1
@@ -80,6 +83,10 @@ def pose_recipe(conversion, keys):
 def _token(value):
     from hashlib import sha256
     return sha256(value.encode()).hexdigest()[:16]
+
+
+def instance_alias(key):
+    return f"{key.split('@@', 1)[0]}__bx_{_token(key)}"
 
 
 def _rename_rows(core, array, section, changes):
@@ -125,7 +132,7 @@ def _projection(core, source, keys, check):
         if section == "props" and mesh in LIGHT_PROP_TYPES:
             continue
         if mesh in source.objects and part in source.part_body_index:
-            alias = f"{mesh}__bx_{_token(key)}"
+            alias = instance_alias(key)
             routes[part][path].append((section, index, mesh, alias))
             aliases[key] = alias
 
@@ -183,14 +190,16 @@ def _projection(core, source, keys, check):
                         pc_cache=pc_cache, node_groups_cache={}, selected_node_positions_cache={})
     projected._instance_mesh_sources = meshes
     projected._instance_part_sources = owner_names
+    projected._instance_setting_keys = {alias: key for key, alias in aliases.items()}
     return projected, aliases
 
 
 def project(core, context, conversion, check=lambda: None):
     """Compile fitted rows to logical mesh IDs while sharing their source DAE."""
+    from beamxp.island_transforms import project as project_islands
     overrides = conversion.get("instanceTransforms")
     if not overrides or hasattr(context, "_instance_mesh_sources"):
-        return context, conversion
+        return project_islands(core, context, conversion, check)
     keys = tuple(sorted(overrides))
     cached = getattr(context, "_instance_transform_projection", None)
     if cached is None or cached[0] != keys:
@@ -201,10 +210,24 @@ def project(core, context, conversion, check=lambda: None):
     for key, alias in aliases.items():
         base = parts.get(projected._instance_mesh_sources[alias], {})
         parts[alias] = {**base, **overrides[key], "steeringRef": False}
-    return projected, {**conversion, "parts": parts}
+    return project_islands(core, projected, {**conversion, "parts": parts}, check)
 
 
 def display_instances(context, payload):
+    membership = getattr(context, "_island_membership", {})
+    if membership:
+        targets = {}
+        for row in payload["instances"]:
+            section = "props" if row["kind"] == "prop" else "flexbodies"
+            index = row.get("row_index")
+            indices = context._island_source_indices.get((row.get("part"), section), {})
+            if index in indices:
+                row["row_index"] = indices[index]
+            if row["mesh"] in membership:
+                parent, key = membership[row["mesh"]]
+                row["island_parent"] = context._instance_mesh_sources.get(parent, parent)
+                targets[row["mesh"]] = getattr(context, "_instance_setting_keys", {}).get(parent, parent), key
+        payload["island_targets"] = targets
     sources = getattr(context, "_instance_mesh_sources", {})
     if sources:
         owners = context._instance_part_sources

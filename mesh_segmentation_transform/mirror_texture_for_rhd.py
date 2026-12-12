@@ -8271,6 +8271,29 @@ def write_corrected_texture(texture_path, rgba, changed_texels, output_directory
     return png_path, dds_path, preview_path, info
 
 
+def _wentward_door_caption(texture_member, rgba, candidates, masks, regions):
+    # 2026-12-11: The stock DT40L's distressed DOOR CONTROL caption is rejected
+    # as a long material seam. Its lettering runs along atlas V. Include its
+    # two-texel fringe, and match the actual artwork in case a skin repacks it.
+    if (texture_member.casefold() != "vehicles/citybus/citybus_intdetail_b.color.dds"
+            or rgba.shape != (4096, 4096, 4)
+            or not any(part.key == "citybus_sideconsole" and binding.material_key == "citybus_intdetail"
+                       and binding.stage_key == "baseColorMap" for part, binding in candidates)):
+        return None
+    bounds = (236, 3238, 15, 107)
+    x, y, w, h = bounds
+    crop = np.s_[y:y + h, x:x + w]
+    if (not masks.mirror[crop].all() or masks.rigid[crop].any()
+            or masks.axis_map is None or not (masks.axis_map[crop] == AXIS_VERTICAL).all()
+            or any(_rectangles_overlap(bounds, region) for region in regions)):
+        return None
+    from hashlib import sha256
+
+    if sha256(rgba[crop].tobytes()).hexdigest() == "a9368e881ea5b15c8b12bd96b78cb781678f71ffe1ceb0ae0e4652d89c22c013":
+        return bounds
+    return None
+
+
 def build_rhd_texture(
     archive: VehicleArchive,
     loaded: LoadedDae,
@@ -9422,6 +9445,14 @@ def build_rhd_texture(
 
         mirrored_regions, mirrored_rotations, mirrored_masks = separate_printed_legends(
             rgba, masks, mirrored_regions, mirrored_rotations, mirrored_masks, config.detection_crop_padding_px)
+
+    if detect and prepared_evidence is None and not authoritative_mask_regions:
+        caption = _wentward_door_caption(texture_member, rgba, candidates, masks, mirrored_regions)
+        if caption is not None:
+            mirrored_regions = [*mirrored_regions, caption]
+            mirrored_rotations = [*mirrored_rotations, None]
+            mirrored_masks = [*mirrored_masks, np.ones((caption[3], caption[2]), dtype=bool)]
+            log("  included the stock Wentward DOOR CONTROL caption")
 
     # 2026-11-22: Hidden atlas paint can look like a glyph when neighbouring UV
     # charts coalesce (Percheron's CB). Reject it before sharing evidence or

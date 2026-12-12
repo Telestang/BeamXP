@@ -16,6 +16,7 @@ def needs_preparation(core, conversion, scene):
     # planning, Follow/automatic triggers and shared corrections may affect
     # companions, so keep their existing completion checks when present.
     from beamxp.exhaust.settings import normalized
+    from beamxp.preview_texture_inputs import has_texture_fixes
 
     if getattr(scene, 'pose_raw_meshes', ()):
         return True
@@ -27,8 +28,7 @@ def needs_preparation(core, conversion, scene):
                 or payload.get('trigger_boxes') or payload.get('texture_correction_jobs')
                 or payload.get('texture_correction_pending') or payload.get('texture_correction_error')
                 or getattr(scene, 'corrected_geometry_meshes', ())
-                or any(part.get(core.PART_TEXTURE_CORRECTION_KEY)
-                       for part in conversion.get('parts', {}).values()))
+                or has_texture_fixes(conversion))
 
 
 def shared_delta(core, conversion, payload):
@@ -80,6 +80,9 @@ def transform_scene(core, context, scene, snapshot):
     from beamxp.instance_transforms import pose_recipe, preview_key
     scoped = old.get("instanceTransforms", {}).keys() | new.get("instanceTransforms", {}).keys()
     old, new = pose_recipe(old, scoped), pose_recipe(new, scoped)
+    if targets := getattr(scene, "texture_payload", {}).get("island_targets"):
+        from beamxp.island_transforms import pose_recipe as island_pose
+        old, new = island_pose(old, targets), island_pose(new, targets)
     controls = {'parts', 'triggers', 'delta'}
     if {k: v for k, v in old.items() if k not in controls} != {k: v for k, v in new.items() if k not in controls}:
         return None

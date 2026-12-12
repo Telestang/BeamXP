@@ -111,6 +111,68 @@ def test_same_shared_occupant_part_in_another_seat_is_untouched(monkeypatch):
     assert not any(name.startswith('person_B') for name in plan.positions)
 
 
+def attach_seat_to_chassis(docs):
+    seat = docs['seat_mechanism']
+    del docs['net'], seat['rails'], seat['slidenodes']
+    for beam, anchor in zip(seat['beams'][1:4], ('a', 'b', 'c')):
+        beam[1] = anchor
+
+
+@pytest.mark.parametrize('broken_mount', [False, True])
+def test_mirrored_seat_on_stationary_chassis_honours_mesh_edit(monkeypatch, broken_mount):
+    from beamxp.jbeam_structure_assessment import visual_only_meshes
+    from beamxp.jbeam_structure_seats import mirrored_seat_parts
+
+    def standalone(docs):
+        attach_seat_to_chassis(docs)
+        if broken_mount:
+            docs['frame']['nodes'][3][1] = -8
+
+    context, selected, *_ = fixture(second=True, change=standalone)
+    mock_surface_cloud(monkeypatch, lambda *_a, **_kw: [(1.1, .1, .5), (.9, .1, .5), (1, .3, .6)])
+    modes = {'seat_art': core.MODE_MIRROR}
+    seat = 'seat_mechanism'
+    assert mirrored_seat_parts(core, context, selected, set(modes), set()) == {seat}
+    assert not mirrored_seat_parts(core, context, selected, set(modes), {seat})
+    plan = plan_jbeam_structures(core, context, 'config', selected, modes, {}, core.HAND_RHD,
+                                 {seat, 'person'}, seat_candidates={seat})
+    outcomes = [d['status'] for d in plan.decisions if 'seat_art' in d['meshes']]
+    if broken_mount:
+        assert 'seat_art' in visual_only_meshes(plan)
+        assert 'separate' not in outcomes and not plan.carried_seats and not plan.carried_occupants
+    else:
+        assert 'fixed' in outcomes and plan.carried_seats == {seat}
+        assert plan.positions['s1'] == pytest.approx((-1.1, .1, .5))
+        assert plan.positions['person_Al'] == pytest.approx((-.9, .1, .7))
+        assert not any(n.startswith('person_B') for n in plan.positions)
+        body = plan.rewrite(seat, context.part_body_index[seat][0])
+        fitted = sjson.decode(body)[seat]
+        assert fitted['slots2'][1][-1]['nodeMove']['x'] == -1
+        assert [row[1] for row in fitted['beams'][1:4]] == ['a_target', 'b_target', 'c_target']
+
+
+def test_unoccupied_standalone_seat_preserves_future_occupant_placement(monkeypatch):
+    docs = assembly()
+    attach_seat_to_chassis(docs)
+    slot_options = docs['seat_mechanism']['slots2'][1][-1]
+    slot_options['nodeMove'] = {'x': 1}
+    for role, node in zip(('FL', 'FR', 'RL', 'RR', 'TL', 'TR'), ('s1', 's2', 's1', 's2', 's1', 's2')):
+        slot_options['variables']['$occupant_attachnode' + role] = node
+    slot_options['variables']['$TriggerHighlightMesh'] = 'seat_art'
+    context, selected = context_for(docs)
+    mock_surface_cloud(monkeypatch, lambda *_a, **_kw: [(1.1, .1, .5), (.9, .1, .5)])
+    plan = plan_jbeam_structures(core, context, 'config', selected, {'seat_art': core.MODE_MIRROR}, {}, core.HAND_RHD,
+                                 {'seat_mechanism'}, seat_candidates={'seat_mechanism'})
+    assert plan.carried_seats == {'seat_mechanism'} and not plan.carried_occupants
+    source = context.part_body_index['seat_mechanism'][0]
+    body = finalize_slots(plan.rewrite('seat_mechanism', source), 'seat_mechanism', [], {'seat_art': 'seat_rhd'},
+                          source, core.HAND_RHD, seat_edits=plan.edits)
+    mount = sjson.decode(body)['seat_mechanism']['slots2'][1][-1]
+    assert mount['nodeMove'] == {'x': -1}
+    assert mount['variables']['$TriggerHighlightMesh'] == 'seat_rhd'
+    assert mount['variables']['$occupant_attachnodeFL'] == 's2'
+
+
 @pytest.mark.parametrize('problem', ['unknown_controller', 'external_consumer', 'preload', 'unmatched_mount',
                                      'bad_carrier', 'asymmetric_trigger'])
 def test_unsupported_occupants_and_failed_carriers_never_emit_partial_slot_changes(monkeypatch, problem):

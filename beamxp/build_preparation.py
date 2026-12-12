@@ -66,6 +66,8 @@ def prepare_build_inputs(core, context, conversion, *, variant_targets=None,
         sources = getattr(context, "_instance_mesh_sources", {})
         for alias in sources:
             object_modes.setdefault(alias, core.MODE_SKIP)
+        for child in getattr(context, "_island_membership", ()):
+            object_modes.setdefault(child, core.MODE_SKIP)
         from beamxp.prop_origin_repair import preview_shifts, repairs
         origin_repairs = repairs(core, context, conversion)
         # 2026-11-04: Origin repair is independent of movement. A skipped prop

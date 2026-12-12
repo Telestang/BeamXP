@@ -79,8 +79,7 @@ def attach_jobs(core, context, conversion, payload, check, *, provisional=None, 
         # 2026-11-24: These jobs describe the displayed pre-physics meshes. Only
         # the full resolver can populate the context's authoritative recipe cache.
         owner = SimpleNamespace()
-        if any(part.get(core.PART_TEXTURE_CORRECTION_KEY) for part in conversion.get('parts', {}).values()
-               if isinstance(part, dict)):
+        if visual_inputs.texture_correction_ids:
             payload['texture_correction_jobs'] = jobs_for_conversion(
                 core, context, conversion, check, inputs=visual_inputs, cache_owner=owner)
         payload['texture_recipe'] = recipe(conversion)

@@ -117,7 +117,7 @@ def test_slot_plan_already_owns_seat_beneath_a_moved_base():
 
 
 def test_bench_carries_empty_passenger_slots_and_requires_complete_attachments():
-    from beamxp.jbeam_structure_benches import _slot_updates
+    from beamxp.jbeam_structure_occupants import mirrored_slot_edits
     from beamxp.jbeam_structure_seats import bench_slots
 
     fields = ["name", "allowTypes", "denyTypes", "default", "description"]
@@ -127,15 +127,15 @@ def test_bench_carries_empty_passenger_slots_and_requires_complete_attachments()
                       ["first", ["seat_occupant"], [], "", "A", placement],
                       ["second", ["seat_occupant"], [], "person", "B", placement]]}
     slots = bench_slots(doc)
-    edits = _slot_updates(core, slots, set(refs.values()))
+    edits = mirrored_slot_edits(core, slots, set(refs.values()))
     assert set(edits) == {2, 3}
     for updates in edits.values():
         assert updates[5]["nodeMove"]["x"] == -1.2
         assert updates[5]["nodeRotate1"]["z"] == 90
         assert updates[5]["variables"]["$occupant_attachnodeFL"] == "FR"
-    assert _slot_updates(core, slots, {"FL", "FR"}) is None
+    assert mirrored_slot_edits(core, slots, {"FL", "FR"}) is None
     refs["unknownControl"] = "FL"
-    assert _slot_updates(core, bench_slots(doc), set(refs.values())) is None
+    assert mirrored_slot_edits(core, bench_slots(doc), set(refs.values())) is None
 
 
 def test_carried_driver_stays_with_its_seat_and_preserves_generated_defaults():

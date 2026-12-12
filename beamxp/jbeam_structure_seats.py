@@ -47,6 +47,122 @@ def managed_slot_parts(core, selected, plans):
             if roots and str(i.get('slot_path', '')).startswith(roots)}
 
 
+def mirrored_seat_parts(core, context, selected, mirrored, managed):
+    from beamxp.core import sjson
+
+    # 2026-12-11: slotSystem.lua/fillSlots_rec leaves a dedicated seat in its
+    # fitted slot unless an actual slot selection moves it. Export its mesh edit.
+    result = set()
+    instances = Counter(i.get('part_id') for i in core.selected_part_instances(selected))
+    for part, count in instances.items():
+        if count != 1 or part in managed:
+            continue
+        found = core.part_body_for_context(context, part)
+        if (found and 'seat_occupant' in found[0]
+                and mirrored.intersection(core.part_mesh_names_for_context(context, part))
+                and len(occupant_slots(sjson.decode(found[0])[part])) == 1):
+            result.add(part)
+    return result
+
+
+def apply_seat_reflection(core, nodes, rows, documents, repeated, plan, part, names, meshes, followers, slot_edits,
+                          slot_names, transform_for, row_cloud, excluded, couplers, controllers, blocked,
+                          tolerance, *, independent=False):
+    from beamxp.jbeam_structure_assemblies import (
+        _merge_edits,
+        _support,
+        _supported_proposal,
+    )
+    from beamxp.jbeam_structures import _candidate_edits
+
+    remaining = followers.remaining_rows(rows)
+    others = set(excluded) - {part}
+    result, reason = _candidate_edits(core, nodes, remaining, documents, repeated, names, (-1, 0),
+                                     others, couplers, plan.positions, controllers, seat_slots=slot_edits)
+    if result is None:
+        return reason
+    targets, edits, _, evidence = result
+    if any(targets.get(n) != point for n, point in followers.anchors.items()):
+        return 'The occupant attachments do not follow the final seat position.'
+    edits.update(slot_edits)
+    merged = _merge_edits(plan.edits, edits)
+    if merged is None:
+        return 'Seat attachments conflict with other accepted structure edits.'
+    support, reason = _support(core, nodes, remaining, plan, targets, merged, transform_for, row_cloud,
+                               others, blocked, meshes, tolerance)
+    if not support or any(entry.get('visualOnly') for entry in support):
+        return reason or 'The seat could not retain its visual bindings within the configured tolerance.'
+    if independent and {entry['mesh'] for entry in support} != meshes:
+        return 'The fitted seat does not have an independent visual binding.'
+    evidence['occupantSlots'] = sorted(slot_names)
+    proposal = _supported_proposal(plan, meshes, names, targets, merged, evidence, support, tolerance)
+    plan.positions, plan.edits, plan.decisions = proposal.positions, proposal.edits, proposal.decisions
+    plan.visual_parts.update(proposal.visual_parts)
+    plan.positions.update(followers.targets)
+    plan.carried_seats.add(part)
+    plan.carried_occupants.extend(followers.details)
+    return None
+
+
+def recover_independent(core, context, selected, nodes, rows, documents, repeated, plan, candidates,
+                        modes, transform_for, row_cloud, excluded, couplers, controllers, blocked, tolerance):
+    from beamxp.core import sjson
+    from beamxp.jbeam_structure_occupants import mirrored_slot_edits, prepare
+    from beamxp.jbeam_structures import VISUAL_SECTIONS, _strings
+
+    for part in sorted(set(candidates) - plan.carried_seats):
+        slots = occupant_slots(documents[part])
+        if len(slots) != 1:
+            continue
+        meshes = {r.effective['mesh'] for r in rows if r.part == part and r.section in VISUAL_SECTIONS
+                  and isinstance(r.effective.get('mesh'), str)}
+        mirrored = {m for m in meshes if modes.get(m) == core.MODE_MIRROR}
+        if not mirrored:
+            continue
+        # 2026-12-11: A free-standing seat can have equivalent chassis mounts
+        # even when no other moving assembly needs to carry it. Keep its mesh
+        # edit and report any failed physical proof against that mesh.
+        for decision in plan.decisions:
+            if decision['status'] == 'separate':
+                decision['meshes'] = [m for m in decision['meshes'] if m not in mirrored]
+        plan.decisions = [d for d in plan.decisions if d['meshes'] or d.get('attachments')]
+        failure = {'meshes': sorted(mirrored), 'status': 'visual-only',
+                   'reason': 'The complete fitted seat does not share one centreline reflection.'}
+        plan.decisions.append(failure)
+        transform = (-1, 0)
+        if mirrored != meshes or any(transform_for(mesh) != transform for mesh in meshes):
+            continue
+        names = {n for n, node in nodes.items() if node.part == part}
+        reserved = {n for d in plan.decisions for a in d.get('attachments', {}).get('anchors', ())
+                    for n in (a['source'], a['target'])}
+        if not names or names.intersection(plan.positions.keys() | reserved):
+            failure['reason'] = 'Seat nodes are missing or already committed to another structure.'
+            continue
+        if (set(_strings(slots[0][3])) & nodes.keys()) - names:
+            failure['reason'] = 'The occupant slot also references nodes outside the seat.'
+            continue
+        try:
+            followers = prepare(core, context, selected, nodes, rows, documents, {part}, names, transform)
+            slot_edits = followers.edits
+            if not followers.details:
+                instance = next(i for i in core.selected_part_instances(selected) if i['part_id'] == part)
+                posed = any(core.node_transform_kind(k) for scope in core.part_instance_options(instance)
+                            for k in sjson.decode(scope))
+                options = None if posed else mirrored_slot_edits(core, slots, names)
+                if not options:
+                    failure['reason'] = 'The empty occupant slot has no verified mirrored placement and attachments.'
+                    continue
+                slot_edits = {(part, 'slots2', index): edit for index, edit in options.items()}
+        except (ValueError, TypeError, KeyError) as error:
+            failure['reason'] = str(error)
+            continue
+        reason = apply_seat_reflection(core, nodes, rows, documents, repeated, plan, part, names, meshes,
+                                      followers, slot_edits, [slots[0][3]['name']], transform_for, row_cloud,
+                                      excluded, couplers, controllers, blocked, tolerance, independent=True)
+        if reason:
+            failure['reason'] = reason
+
+
 def expand(nodes, rows, documents, names, transform, transform_for, candidates, settled):
     from beamxp.jbeam_structures import PHYSICAL_SECTIONS, _strings
 

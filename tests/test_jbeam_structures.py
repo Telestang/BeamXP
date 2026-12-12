@@ -159,6 +159,7 @@ def test_shared_binding_requires_every_mesh_to_agree(other_mode):
     assert not plan.positions
     assert not plan.edits
     assert "shared" in reasons(plan)
+    assert all("other_mesh" not in d["meshes"] for d in plan.decisions)
     assert rewritten(plan, context) == documents["net"]
 
 

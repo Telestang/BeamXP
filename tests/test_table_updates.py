@@ -196,6 +196,44 @@ def test_patch_during_initial_paint_preserves_pending_rows_and_latest_values():
     assert tree.rows["4"]["values"] == ("last",)
 
 
+def test_island_children_keep_selection_and_collapse_across_superseded_table_writes():
+    import tkinter as tk
+    from tkinter import ttk
+
+    import pytest
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(str(exc))
+    try:
+        root.withdraw()
+        owner, tree = Owner(), ttk.Treeview(root)
+        writer = TreeRowsWriter(owner, tree, lambda index: (), batch=1)
+        parent = [("gauges", "Gauges", ())]
+        rows = parent + [(iid, iid, ()) for iid in ("cluster", "centre")]
+        branches = {iid: "gauges" for iid in ("cluster", "centre")}
+        writer.submit(rows, parents=branches)
+        owner.drain()
+        assert tree.get_children("gauges") == ("cluster", "centre") and tree.item("gauges", "open")
+        tree.selection_set("cluster")
+        tree.item("gauges", open=False)
+        writer.submit(parent)
+        owner.tick()
+        writer.submit(rows, parents=branches)
+        owner.drain()
+        assert tree.selection() == ("cluster",) and not tree.item("gauges", "open")
+        assert tree.get_children("gauges") == ("cluster", "centre")
+        writer.submit(parent)
+        owner.drain()
+        assert not tree.get_children("gauges")
+        writer.submit(rows, parents=branches)
+        owner.drain()
+        assert tree.item("gauges", "open")
+    finally:
+        root.destroy()
+
+
 def test_targeted_patch_rejects_stale_context():
     owner, tree, writer = setup_writer()
     writer.submit([("a", "row", ("old",))])

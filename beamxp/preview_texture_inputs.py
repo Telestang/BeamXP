@@ -8,6 +8,43 @@ OFFSETS = {'translateOffset', 'translateOffsetY', 'translateOffsetZ'}
 VIEW_FLAGS = {'viewerVisible', 'viewerSolo'}
 
 
+def has_texture_fixes(conversion):
+    for group in ("parts", "instanceTransforms"):
+        for setting in conversion.get(group, {}).values():
+            if not isinstance(setting, dict):
+                continue
+            if (setting.get("textureCorrection") or setting.get("islandDefault", {}).get("textureCorrection")
+                    or any(child.get("textureCorrection") for child in setting.get("islands", {}).values())):
+                return True
+    return False
+
+
+def fitted_texture_fixes(core, conversion, payload):
+    from beamxp.instance_transforms import pose_recipe, preview_key
+    from beamxp.island_transforms import pose_recipe as island_recipe
+
+    overrides = conversion.get("instanceTransforms", {})
+    parts = conversion.get("parts", {})
+    if targets := payload.get("island_targets"):
+        parts = island_recipe(pose_recipe(conversion, overrides), targets)["parts"]
+    marked, by_instance = set(), {}
+    for row in payload.get("instances", ()):
+        if row.get("view") == "stock":
+            continue
+        mesh = row["mesh"]
+        enabled = parts.get(mesh, {}).get("textureCorrection")
+        if overrides:
+            enabled = overrides.get(preview_key(row), {}).get("textureCorrection", enabled)
+        enabled = bool(enabled and core.texture_correction_applies(row.get("mode")))
+        if overrides:
+            by_instance[row.get("instance_ref") or mesh] = enabled
+        if enabled:
+            marked.add(mesh)
+    if overrides:
+        payload["instance_texture_fixes"] = by_instance
+    return marked
+
+
 def texture_mode(mode):
     # 2026-11-18: Skip, Move and Mirror Move retain source geometry/UV handedness.
     # Their distinct poses still participate in column/fallback validation.
