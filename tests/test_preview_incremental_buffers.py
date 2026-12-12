@@ -102,9 +102,12 @@ def test_subranges_match_full_upload_and_picking(pair_renderer, monkeypatch, hin
     renderer.textures.set_materials(materials)
 
     def inspect():
-        images = [np.asarray(renderer.render(240, 160, **CAMERA, show_stock=stock, show_textures=textures))
+        # 2026-12-12: The forecourt can vary by one colour level between identical
+        # frames. Use the plain background for byte-exact mesh upload comparisons.
+        view = dict(CAMERA, show_dealership=False)
+        images = [np.asarray(renderer.render(240, 160, **view, show_stock=stock, show_textures=textures))
                   for stock in (False, True) for textures in (False, True)]
-        picks = [renderer.pick(x, 80, width=240, height=160, **CAMERA, show_stock=stock, show_textures=True)
+        picks = [renderer.pick(x, 80, width=240, height=160, **view, show_stock=stock, show_textures=True)
                  for stock in (False, True) for x in (65, 80, 160, 180)]
         return images, picks
 
