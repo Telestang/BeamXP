@@ -11,6 +11,7 @@ from beamxp import transform_helpers
 from beamxp.conversion_config_edits import SlotEdit, patch_config
 from beamxp.core import sjson
 from beamxp.jbeam_copy_edit import edit_part
+from beamxp.jbeam_slot_schema import with_legacy_slot_header
 from beamxp.jbeam_structures import _table_rows
 from beamxp.mirror_controls import label_for_side
 from beamxp.optional_fitments import normalize_source_pc
@@ -57,8 +58,8 @@ def _slots(document):
     # its options, and ignores slots2 when both sections exist.
     legacy = 'slots' in document
     table = document.get('slots' if legacy else 'slots2', [])
-    if legacy and table and isinstance(table[0], list) and table[0][0] != 'type':
-        table = [['type', 'default', 'description'], *table]
+    if legacy:
+        table = with_legacy_slot_header(table)
     rows = []
     for _index, _header, _values, effective in _table_rows(table):
         if not _enabled(effective):
@@ -82,8 +83,7 @@ def _edit_slots(document, changes):
     if legacy:
         # 2026-11-21: Scoped slot names and multiple allowed dependency types
         # require slots2. Upgrade the schema without flattening row options.
-        if table and isinstance(table[0], list) and table[0][0] != 'type':
-            table.insert(0, ['type', 'default', 'description'])
+        table = with_legacy_slot_header(table)
         old_header = table[0]
         header = ['name', 'allowTypes', 'denyTypes',
                   *(key for key in old_header if key not in {'type', 'name', 'allowTypes', 'denyTypes'})]

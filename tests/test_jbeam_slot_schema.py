@@ -28,6 +28,16 @@ def test_dictionary_header_cell_is_not_an_extra_options_column():
     ]}}))
 
 
+@pytest.mark.parametrize('prefix', [[], [{'variables': {'$shared': 1}}]])
+def test_headerless_legacy_slots_validate_every_row_with_the_native_header(prefix):
+    screen = ['digidash_screen_logic', 'digidash_screen_logic_bng', 'Screen', {'coreSlot': True}]
+    validate_slot_tables(json.dumps({'gauge': {'slots': [*prefix, screen]}}))
+    with pytest.raises(ValueError, match=r'gauge\.slots row .*\(digidash_screen_logic\).*at most 4'):
+        validate_slot_tables(json.dumps({'gauge': {'slots': [*prefix, [*screen, {}]]}}))
+    with pytest.raises(ValueError, match='invalid table header'):
+        validate_slot_tables(json.dumps({'gauge': {'slots2': [*prefix, screen]}}))
+
+
 def test_native_replay_rejects_the_slots_that_the_old_reader_accepted(tmp_path):
     from scripts.check_jbeam_structures import reload_generated
 

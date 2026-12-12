@@ -736,9 +736,7 @@ class TriggersWorkflowMixin:
         return [row for item in self.trigger_tree.selection() if (row := by_iid.get(item))]
 
     def _set_selected_mode_shortcut(self, _event: tk.Event, mode: str) -> str | None:
-        """The Q/W/E/R/T/Y entry point. Stands down for whatever is being typed
-        into; the dropdowns reach ``_apply_mode_to_selection`` directly, since
-        the combobox committing the edit is itself a typing widget."""
+        """Apply a transform shortcut when focus is outside a typing widget."""
         focus = self.focus_get()
         # Only typing targets swallow the hotkeys; buttons and other focusable
         # widgets don't react to letter keys, so mode setting stays live.
@@ -747,14 +745,7 @@ class TriggersWorkflowMixin:
         return self._apply_mode_to_selection(mode)
 
     def _apply_mode_to_selection(self, mode: str) -> str | None:
-        """Set one transform on everything selected, in both tables at once.
-
-        Q/W/E/R/T/Y run along the parts dropdown. The two tables no longer take
-        turns: a Ctrl-click can gather a shifter's meshes and the trigger boxes
-        that label them, and one keystroke moves the lot. Where the two
-        disagree about a mode -- a box takes only Skip, Move or Mirror -- the
-        rows that can take it still do, and the message says what stood out.
-        """
+        """Apply the chosen mode to eligible rows across both tables."""
         if configuration_locked(self):
             return None
         if self.context is None or getattr(self, "model_load_busy", False) is True:

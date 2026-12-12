@@ -3,6 +3,8 @@
 import copy
 from pathlib import Path
 
+import pytest
+
 from beamxp import hand_drive_core as core
 from beamxp.conversion_family import dependency_type, publish
 from beamxp.core import sjson
@@ -157,13 +159,16 @@ def test_explicit_empty_and_alternative_choices_survive_scoping():
     assert pc['parts']['gps'] == 'gps'
 
 
-def test_slot_options_and_legacy_schema_keep_their_engine_meaning():
+@pytest.mark.parametrize('with_header', [True, False])
+def test_slot_options_and_legacy_schema_keep_their_engine_meaning(with_header):
     context, stock, generated = _fixture(outside=True)
     frame = stock['frame']
     frame.pop('slots2')
     frame['slots'] = [['type', 'default', 'description'], {'nodeMove': {'y': 1.94}},
         ['cab', 'cab', 'Cab', {'variables': {'$height': 2}, 'coreSlot': True}],
         {'nodeMove': {'y': 0}}, ['exhaust', 'exhaust', 'Exhaust']]
+    if not with_header:
+        frame['slots'].pop(0)
     context.part_body_index['frame'] = (_body('frame', frame), 'car.jbeam')
     output, _configs, _manifest, _selected, _index = _publish(context, generated)
     rows = output['frame_xp_rhd']['slots2']

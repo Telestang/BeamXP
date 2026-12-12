@@ -1,18 +1,7 @@
-"""Q/W/E/R/T/Y set a transform on whichever table holds the selection.
+"""Test transform shortcuts across the mesh and trigger tables.
 
-The keys run along the top row in the order the parts dropdown offers, and
-the triggers table answers the first three of them, since a trigger box only
-takes Skip, Move or Mirror. One key press must reach exactly one table: the
-trigger table keeps a focused row after the parts table has taken the
-selection off it, so reading the focus instead of the selection would let a
-long-dead trigger row swallow keys meant for a mesh.
-
-The parts table had the same hole in the other direction, and it shipped:
-``_selected_part_mode_targets`` falls back to the focused row, and nothing
-cleared that row when the Triggers table claimed the selection, so a transform
-set on a trigger box was written to the last-clicked mesh as well.
-``StaleFocusTests`` runs the real method rather than the stub the harness
-above uses, because the stub is exactly where the bug hid. 2026-09-07.
+2026-09-07: StaleFocusTests exercises the real selection handler. A focused
+row left behind in either table once received edits meant for the other.
 """
 
 from __future__ import annotations
@@ -265,25 +254,19 @@ ROW_ID = "trig|hood_int|0.3|1.2|0.6"
 AT = (0.3, 1.2, 0.6)
 
 
-class HotkeyOrderTests(unittest.TestCase):
-    def test_the_keys_run_along_the_dropdown_in_order(self) -> None:
+class TransformBindingTests(unittest.TestCase):
+    def test_mesh_dropdown_order_and_transform_shortcuts(self) -> None:
         self.assertEqual(
             [mode_label(mode) for mode in MODE_CYCLE_VALUES],
             ["Skip", "Move", "Mirror", "Swap Mesh", "Replace Source"],
         )
-        self.assertEqual(list(MODE_HOTKEYS), list("qweryf"))
-        self.assertEqual(MODE_HOTKEYS['f'], core.MODE_FOLLOW)
+        self.assertEqual({key: mode_label(mode) for key, mode in MODE_HOTKEYS.items()}, {
+            "q": "Skip", "w": "Move", "e": "Mirror", "r": "Swap Mesh", "y": "Edit Islands", "f": "Follow",
+        })
         self.assertNotIn(core.MODE_FOLLOW, MODE_CYCLE_VALUES)
-        self.assertEqual(list(MODE_HOTKEYS.values()), [*MODE_CYCLE_VALUES, core.MODE_FOLLOW])
 
     def test_mirror_move_cannot_be_chosen_from_the_ui(self) -> None:
-        """It did not work as intended and is withdrawn, not fixed.
-
-        MODE_CYCLE_VALUES is the single list behind the dropdown, the hotkeys
-        and the label->mode map, so being absent from it is what makes the mode
-        unreachable. The pipeline still understands it, because a project saved
-        while it was offered has to keep building the way it always did.
-        """
+        """Keep legacy Mirror Move readable in saved projects."""
         self.assertNotIn(core.MODE_MIRROR_POSITION, MODE_CYCLE_VALUES)
         self.assertNotIn(core.MODE_MIRROR_POSITION, MODE_HOTKEYS.values())
         self.assertNotIn(core.MODE_MIRROR_POSITION, MODE_VALUES_BY_LABEL.values())

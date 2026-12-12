@@ -1213,7 +1213,8 @@ def _lifted_side_pair_target(
     context: VehicleContext,
     config_name: str,
     usage: dict[str, SlotUsage],
-    instances: list[dict[str, object]],
+    selected_by_path: dict[str, str],
+    moves_by_source_slot: dict[str, tuple[str, str]],
     instance: dict[str, object],
     counterpart_ref: str,
 ) -> dict[str, str] | None:
@@ -1229,9 +1230,8 @@ def _lifted_side_pair_target(
     ancestor the trim really has: exactly the plan pairing the two bases
     directly already produces.
 
-    2026-09-06: Only an empty ancestor slot is opened. Its part must fit and
-    declare the next segment; multiple candidates require a unique counterpart
-    of the selected source assembly, preserving its variant.
+    2026-12-12: An occupied ancestor can take the assembly only when another
+    row moves its occupant to the source assembly's exact slot path.
 
     Returns the lifted source and target, or None when the row needs no lift.
     """
@@ -1281,8 +1281,8 @@ def _lifted_side_pair_target(
     # reflection of the place we are emptying, by the same route.
     if not target_path or target_path != mirror_lateral_node_id(source_path):
         return None  # the trim reaches that slot by another route
-    if str(target_usage.part_by_config.get(config_name) or ""):
-        return None  # occupied: filling it would discard a chosen part
+    if selected_by_path.get(target_path) and moves_by_source_slot.get(target_slot) != (target_path, source_path):
+        return None
 
     slot_def = slot_def_for_usage(context, target_usage)
     if slot_def is None:
@@ -1296,14 +1296,7 @@ def _lifted_side_pair_target(
     if not candidates:
         return None
 
-    source_part = next(
-        (
-            str(other.get("part_id") or "")
-            for other in instances
-            if str(other.get("slot_path") or "") == source_path
-        ),
-        "",
-    )
+    source_part = selected_by_path.get(source_path)
     if not source_part:
         return None
     target_part = candidates[0] if len(candidates) == 1 else _sideless_counterpart(
@@ -1358,15 +1351,18 @@ def resolve_side_pair_plan(
     selected = selected_parts_for_config(context, config_name)
     usage = slot_usage_for_configs(context, [config_name])
     instances = selected_part_instances(selected)
+    selected_by_path = selected.get("selected_by_path", {})
     answered_refs = _refs_answered_by_part_name(normalized, instances)
     selections: list[dict[str, object]] = []
     relocations: list[dict[str, object]] = []
     clears: list[dict[str, str]] = []
     covered: set[str] = set()
     occupied_targets: set[str] = set()
-    handled_sources: set[str] = set()
+    moves_by_source_slot: dict[str, tuple[str, str]] = {}
 
-    for instance in instances:
+    # 2026-12-12: Resolve shallower moves first so a nested row can see the
+    # reciprocal move out of its destination, whichever side holds the base.
+    for instance in sorted(instances, key=lambda row: str(row.get("slot_path") or "").count("/")):
         source_part = str(instance.get("part_id") or "")
         source_slot = str(instance.get("slot_id") or "")
         source_path = str(instance.get("slot_path") or "")
@@ -1378,10 +1374,11 @@ def resolve_side_pair_plan(
         if not counterpart_ref:
             continue
         lifted = _lifted_side_pair_target(
-            context, config_name, usage, instances, instance, counterpart_ref
+            context, config_name, usage, selected_by_path, moves_by_source_slot,
+            instance, counterpart_ref,
         )
         if lifted is not None:
-            if lifted["sourceSlot"] in handled_sources:
+            if lifted["sourceSlot"] in moves_by_source_slot:
                 continue  # a sibling row already swapped this assembly
             source_part = lifted["sourcePart"]
             source_slot = lifted["sourceSlot"]
@@ -1425,7 +1422,7 @@ def resolve_side_pair_plan(
             # into one on the far side. It is the part the row's mesh belongs
             # to, not an assembly carrying it, so the guard below does not hold.
             covered.add(source_part)
-            handled_sources.add(source_slot)
+            moves_by_source_slot[source_slot] = (source_path, target_path)
             relocations.append(
                 {
                     "sourceSlotId": source_slot,
@@ -1476,7 +1473,7 @@ def resolve_side_pair_plan(
             continue
 
         covered.add(source_part)
-        handled_sources.add(source_slot)
+        moves_by_source_slot[source_slot] = (source_path, target_path)
         if fits:
             selections.append(
                 {
@@ -1517,7 +1514,7 @@ def resolve_side_pair_plan(
         source_path = str(instance.get("slot_path") or "")
         if (
             source_part
-            and source_slot in handled_sources
+            and source_slot in moves_by_source_slot
             and source_slot not in occupied_targets
         ):
             clears.append({"slotId": source_slot, "slotPath": source_path, "setEmpty": "1"})
@@ -1528,7 +1525,7 @@ def resolve_side_pair_plan(
 
         for move in moves_for_config(core, context, config_name):
             if ((move.ref, "slot:" + move.target) not in single_seats or move.action == "review"
-                    or move.slot in handled_sources or move.target in occupied_targets):
+                    or move.slot in moves_by_source_slot or move.target in occupied_targets):
                 continue
             target_path = move.path.rsplit("/", 2)[0] + "/" + move.target + "/"
             placement = {"sourceSlotId": move.slot, "sourceSlotPath": move.path,

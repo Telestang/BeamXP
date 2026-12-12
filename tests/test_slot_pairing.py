@@ -676,6 +676,50 @@ class EquivalentPartPlanTests(unittest.TestCase):
         selections = plan["selections"] if plan else []
         self.assertNotIn("seat_FR", [entry["slotId"] for entry in selections])
 
+    def test_nested_bucket_and_direct_seat_exchange_their_complete_fitments(self) -> None:
+        # 2026-12-12: ETK C-Series Racing Beater pairs the two seat meshes.
+        # Only the bucket needs a base, and its selected skin differs from the default.
+        parts = dict(EMPTY_OPPOSITE_PARTS)
+        for side in ("FL", "FR"):
+            for name, slot, children, meshes in (
+                (f"plain_seat_{side}", f"seat_{side}", (), (f"plain_mesh_{side}",)),
+                (f"race_seat_{side}", f"race_seat_{side}", ((f"skin_{side}", f"skin_{side}_gray"),),
+                 (f"bucket_mesh_{side}",)),
+                (f"skin_{side}_gray", f"skin_{side}", (), ()),
+                (f"skin_{side}_green", f"skin_{side}", (), ()),
+            ):
+                parts[name] = (part(name, slot, name, children, flexbodies(*meshes)), "seats.jbeam")
+        rows = [{"left": f"{mesh}_FL", "right": f"{mesh}_FR", "kind": "seat"}
+                for mesh in ("plain_mesh", "bucket_mesh")]
+
+        def fitted(bucket, plain):
+            return {
+                f"seat_{bucket}": f"race_base_{bucket}",
+                f"race_seat_{bucket}": f"race_seat_{bucket}",
+                f"skin_{bucket}": f"skin_{bucket}_green",
+                f"seat_{plain}": f"plain_seat_{plain}",
+            }
+
+        for bucket, plain in (("FL", "FR"), ("FR", "FL")):
+            for pairs in (rows, rows[::-1]):
+                with self.subTest(bucket=bucket, pairs=pairs):
+                    pc = {"mainPartName": "car", "parts": fitted(bucket, plain)}
+                    source = core.resolve_selected_parts(pc, {}, vehicle_id="car", part_body_index=parts)
+                    if pairs != rows:
+                        source["part_instances"].reverse()
+                    context = context_with_parts(parts, {"trim": source})
+                    plan = core.resolve_side_pair_plan(context, "trim", pairs)
+                    self.assertIsNotNone(plan)
+                    core.apply_hand_authored_group(pc, plan)
+                    converted = core.resolve_selected_parts(pc, {}, vehicle_id="car", part_body_index=parts)
+                    self.assertEqual(converted["selected_by_path"], {
+                        "/": "car",
+                        f"/seat_{bucket}/": f"plain_seat_{bucket}",
+                        f"/seat_{plain}/": f"race_base_{plain}",
+                        f"/seat_{plain}/race_seat_{plain}/": f"race_seat_{plain}",
+                        f"/seat_{plain}/race_seat_{plain}/skin_{plain}/": f"skin_{plain}_green",
+                    })
+
     def test_a_row_applies_to_a_trim_that_reaches_the_part_another_way(self) -> None:
         # The row was drawn on the crawler trim, so it names the crawler's
         # route. The road trim reaches the same seat through its own body, and

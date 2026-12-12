@@ -63,7 +63,8 @@ HAND_DETECTION_CACHE_VERSION = 1
 # fill panel and dash storage); 3 dropped rows whose name was random().
 # 2026-10-20: 5 leaves out rows the engine disables (tableSchema.lua), so a
 # trim without the hydraulic pump no longer lists the Percheron's PTO panels.
-PART_TABLE_CACHE_VERSION = 5
+# 2026-12-12: Include the nested fitments retained by reciprocal equivalent-part moves.
+PART_TABLE_CACHE_VERSION = 6
 
 
 def context_cache_path(source_zip: Path, vehicle_id: str) -> Path:

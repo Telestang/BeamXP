@@ -145,9 +145,7 @@ def part_type_label(
     return "Unknown"
 
 
-# The transform order the dropdowns offer, commonest answer first. The
-# hotkeys below run along the same row of keys in the same order, so the
-# two must stay in step.
+# 2026-12-12: The mesh table offers these transforms in dropdown order.
 MODE_CYCLE_VALUES = [
     core.MODE_SKIP,
     core.MODE_TRANSLATE,
@@ -157,9 +155,14 @@ MODE_CYCLE_VALUES = [
 ]
 MODE_VALUES_BY_LABEL = {mode_label(mode): mode for mode in MODE_CYCLE_VALUES}
 MODE_VALUES_BY_LABEL["Edit Islands"] = core.MODE_EDIT_ISLANDS
-MODE_HOTKEYS = dict(zip("qwery", MODE_CYCLE_VALUES))
-# 2026-11-18: F uses the shared guarded handler, but applies only to triggers.
-MODE_HOTKEYS["f"] = core.MODE_FOLLOW
+MODE_HOTKEYS = {
+    "q": core.MODE_SKIP,
+    "w": core.MODE_TRANSLATE,
+    "e": core.MODE_MIRROR,
+    "r": core.MODE_MIRROR_STRUCTURAL,
+    "y": core.MODE_EDIT_ISLANDS,
+    "f": core.MODE_FOLLOW,
+}
 
 # Widgets that are being typed into. A letter key belongs to whatever is
 # being typed, so the transform hotkeys stand down for these.

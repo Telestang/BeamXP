@@ -3,6 +3,16 @@
 from beamxp.core import sjson
 
 
+def with_legacy_slot_header(table):
+    # 2026-12-12: common/jbeam/io.lua::_processSlotsDestructiveLegacy inserts
+    # this header when the first Lua table is a data row or a scoped options map.
+    if isinstance(table, list) and table:
+        first = table[0]
+        if isinstance(first, dict) or (isinstance(first, list) and first[:1] != ['type']):
+            return [['type', 'default', 'description'], *table]
+    return table
+
+
 def validate_slot_tables(contents):
     # 2026-11-15: common/jbeam/tableSchema.lua/processJbeamTableRow returns -1
     # when a row exceeds headerSize + 1. Slot traversal then loses the entire
@@ -15,6 +25,8 @@ def validate_slot_tables(contents):
             table = body.get(section)
             if not isinstance(table, list) or not table:
                 continue
+            if section == 'slots':
+                table = with_legacy_slot_header(table)
             header = table[0]
             if not isinstance(header, list) or not all(isinstance(key, str) for key in header):
                 raise ValueError(f'Generated JBeam {part}.{section} has an invalid table header.')

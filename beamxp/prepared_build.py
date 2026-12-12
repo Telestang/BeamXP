@@ -14,7 +14,7 @@ import numpy as np
 # 2026-11-15: Invalidate completed generation containing rejected reference corners.
 # 2026-11-16: Recompute plans/generation with section-level node transforms.
 # 2026-11-29: Refresh structural fallbacks after verifying retained Swap Mesh cages.
-VERSION = 21  # 2026-12-11: Refresh physical fallback choices for independently mirrored seats.
+VERSION = 22  # 2026-12-12: Replan equivalent parts that exchange an assembly with a direct fitment.
 _REVISION_PREFIX = None
 
 
