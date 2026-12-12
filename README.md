@@ -4,9 +4,9 @@
 
 **[Download the latest BeamXP release](https://github.com/Telestang/BeamXP/releases/latest)** for Windows and Linux.
 
-- [Windows x64 ZIP](https://github.com/Telestang/BeamXP/releases/download/v0.4.0.7/BeamXP-0.4.0.7-windows.zip) — extract the folder and run `BeamXP.exe` beside `_internal`.
-- [Ubuntu 24.04 x86-64 installer](https://github.com/Telestang/BeamXP/releases/download/v0.4.0.7/beamxp_0.4.0.7_amd64.deb) — open the package in your software installer, then launch **BeamXP** from the applications menu.
-- [Portable Linux x86-64 archive](https://github.com/Telestang/BeamXP/releases/download/v0.4.0.7/BeamXP-0.4.0.7-linux-x86_64.tar.gz) — extract it and run `./BeamXP/BeamXP`.
+- [Windows x64 ZIP](https://github.com/Telestang/BeamXP/releases/download/v0.4.0.8/BeamXP-0.4.0.8-windows.zip) — extract the folder and run `BeamXP.exe` beside `_internal`.
+- [Ubuntu 24.04 x86-64 installer](https://github.com/Telestang/BeamXP/releases/download/v0.4.0.8/beamxp_0.4.0.8_amd64.deb) — open the package in your software installer, then launch **BeamXP** from the applications menu.
+- [Portable Linux x86-64 archive](https://github.com/Telestang/BeamXP/releases/download/v0.4.0.8/BeamXP-0.4.0.8-linux-x86_64.tar.gz) — extract it and run `./BeamXP/BeamXP`.
 
 ![Automatic texture correction on a converted interior](Screenshots/interior_reveal_720_orange_pingpong.gif)
 
