@@ -3,6 +3,8 @@
 import math
 from dataclasses import dataclass
 
+from beamxp.jbeam_tolerance_search import current_trial
+
 DEFAULT_TOLERANCE_PERCENT = 10.0
 
 
@@ -27,13 +29,22 @@ def structure_span(nodes, names):
     # to addNodeBinding. Measure their original positions, never the proposed
     # destination or an entire vehicle/owning file. Missing support gets no
     # relative allowance; a single/zero-span binding remains exact.
-    names = set(names)
+    names = frozenset(names)
+    trial = current_trial()
+    if trial is not None:
+        # 2026-12-12: Every replay in a search uses the same trim's original node positions.
+        spans = trial.cache.setdefault('sourceSpans', {})
+        if names in spans:
+            return spans[names]
     if not names or any(name not in nodes for name in names):
         return 0.0
     points = [nodes[name].position for name in names]
     if any(not math.isfinite(v) for point in points for v in point):
         return 0.0
-    return max(max(p[axis] for p in points) - min(p[axis] for p in points) for axis in range(3))
+    span = max(max(p[axis] for p in points) - min(p[axis] for p in points) for axis in range(3))
+    if trial is not None:
+        spans[names] = span
+    return span
 
 
 def node_tolerance(tolerance, nodes, names):
@@ -62,13 +73,19 @@ def mesh_tolerances(core, tolerance, nodes, rows, groups):
     return limits
 
 
+def mount_allowance(tolerance, limits, meshes):
+    if not isinstance(tolerance, StructureTolerance) or not meshes:
+        return None
+    return min(limits.get(mesh, 0.) for mesh in meshes), tolerance.percent
+
+
 def support_measurement(tolerance, nodes, names, error):
-    result = {"tolerance": max(node_tolerance(tolerance, nodes, names), 1e-6)}
     if isinstance(tolerance, StructureTolerance):
         span = structure_span(nodes, names)
-        result.update(structureSize=span, tolerancePercent=tolerance.percent,
-                      distanceChangePercent=100 * error / span if span else None)
-    return result
+        return {"tolerance": max(span * tolerance.percent / 100, 1e-6),
+                "structureSize": span, "tolerancePercent": tolerance.percent,
+                "distanceChangePercent": 100 * error / span if span else None}
+    return {"tolerance": max(tolerance, 1e-6)}
 
 
 def support_severity(measurement):

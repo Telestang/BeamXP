@@ -61,10 +61,15 @@ def structure_findings(concerns: dict) -> list[dict]:
         details = ["Reason: " + reason]
         for entry in entries:
             mesh = entry["mesh"]
+            minimum = entry.get("minimumTolerancePercent")
+            if minimum is not None:
+                details.append(f"{mesh}: Minimum tolerance for physical correction is {minimum:g}% "
+                               "(verified to 0.01%).")
             if "mirrorMiss" in entry:
                 details.append(f"{mesh}: closest mirror {entry['mirrorMiss'] * 1000:.1f} mm off")
             for detail in concerns.get("supportDetails", []):
-                if (detail["mesh"], detail["transform"], detail["reason"]) != (mesh, mode, entry["reason"]):
+                if ((detail["mesh"], detail["transform"], detail["reason"]) != (mesh, mode, entry["reason"])
+                        or detail.get("minimumTolerancePercent") != minimum):
                     continue
                 details.append(f"{mesh}: nearest-node support distance changes by up to "
                                f"{detail.get('matchedDistanceChange', detail['maxDistanceChange']) * 1000:.1f} mm; allowed "
@@ -82,13 +87,14 @@ def structure_findings(concerns: dict) -> list[dict]:
 
     grouped_mounts = defaultdict(list)
     for entry in concerns.get("remounted", []):
-        key = json.dumps([entry["anchors"], entry.get("anchorCount"), entry["beamRatios"]], sort_keys=True)
+        key = json.dumps([entry["anchors"], entry.get("anchorCount"), entry["beamRatios"],
+                          entry.get("reviewedMounts")], sort_keys=True)
         grouped_mounts[key].append(entry)
     for entries in grouped_mounts.values():
         first = entries[0]
         details = [f"{pair}: {distance * 1000:.1f} mm from its mirror image"
                    for pair, distance in sorted(first["anchors"].items(), key=lambda item: -item[1])]
-        if not first["anchors"] and first.get("anchorCount"):
+        if not first["anchors"] and first.get("anchorCount") and not first.get("reviewedMounts"):
             details.append(f"All {first['anchorCount']} matched anchors are exact; the change is in mounting-beam geometry.")
         ratios = first["beamRatios"]
         title = "Attachment positions changed"
@@ -101,6 +107,18 @@ def structure_findings(concerns: dict) -> list[dict]:
                 changes.append(f"{(hi - 1) * 100:.1f}% longer")
             title = "Mount beams " + (" / ".join(changes) if changes else "retain their original lengths")
             details.append(f"{len(ratios)} mount beam(s) re-lengthened to {lo:.3f}-{hi:.3f} of their rest length")
+        if first.get("reviewedMounts"):
+            title = "Physical correction applied with a tolerance-matched mount"
+            for mount in first["reviewedMounts"]:
+                details.append(f"Check {mount['source']} ({mount['sourcePart']}) → "
+                               f"{mount['target']} ({mount['targetPart']}) under load in game. "
+                               f"Position difference {1000 * mount['error']:.2f} mm, "
+                               f"{mount['matchedNeighbours']} matching connections.")
+                if mount['sourceWeight'] != mount['targetWeight']:
+                    details.append(f"Source mount weighs {mount['sourceWeight']:g} kg. "
+                                   f"Destination retains its authored {mount['targetWeight']:g} kg "
+                                   f"({mount['weightDifferencePercent']:.2f}% difference, "
+                                   f"{mount['tolerancePercent']:g}% allowed).")
         for entry in entries:
             if entry.get('retainedAnchors'):
                 details.append('Original fixed mounts retained: ' + ', '.join(entry['retainedAnchors']) + '.')
@@ -112,8 +130,9 @@ def structure_findings(concerns: dict) -> list[dict]:
                                "length, linear spring and damping estimates improved (not an in-game physics test).")
         findings.append(_finding(
             "Changed mounts", title,
-            "The physical correction was applied with changed mounting geometry.",
-            "Check movement, stiffness and deformation in game; matching attachment points alone does not verify these behaviours.",
+            ("BeamXP applied the physical correction using the opposite-side mount."
+             if first.get("reviewedMounts") else "The physical correction was applied with changed mounting geometry."),
+            "Check movement, stiffness and deformation in game.",
             [c for e in entries for c in e["configs"]], [m for e in entries for m in e["meshes"]], dict.fromkeys(details)))
 
     for entry in concerns.get("toleranceUsed", []):

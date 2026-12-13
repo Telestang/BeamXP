@@ -54,6 +54,35 @@ def test_the_text_names_trims_and_deviations(tmp_path):
     assert "stalk" not in text and "fender" not in text
 
 
+def test_tolerance_guidance_keeps_each_configuration_and_its_own_evidence(tmp_path):
+    import json
+    from pathlib import Path
+
+    from beamxp.build_report import structure_mesh_sections
+
+    raw = report()
+    for config, minimum in (("a", 10.28), ("b", 18.07)):
+        trim = raw["configs"][config]
+        trim["minimumTolerancePercent"] = {"exhaust_box": minimum}
+        issue = next(d for d in trim["candidates"] if d["meshes"] == ["exhaust_box"])
+        issue["meshSupport"] = {"exhaust_box": {"vertices": 3, "maxDistanceChange": minimum / 1000, "tolerance": .01}}
+    raw["configs"]["c"] = {"candidates": [{"meshes": ["exhaust_box"], "status": "visual-only",
+                                           "reason": issue["reason"]}], "meshModes": {"exhaust_box": MODE_MIRROR}}
+    section = next(s for s in structure_mesh_sections(structure_concerns(raw)) if s["mesh"] == "exhaust_box")
+    evidence = {f["configs"][0]: " ".join(f["details"]) for f in section["findings"]}
+    for config, minimum, distance in (("a", "10.28%", "10.3 mm"), ("b", "18.07%", "18.1 mm")):
+        assert minimum in evidence[config] and distance in evidence[config]
+    assert "18.07%" not in evidence["a"] and "10.3 mm" not in evidence["b"]
+    assert "Minimum tolerance" not in evidence["c"]
+
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    summary = write_structure_concerns(path, tmp_path, vehicle="test")
+    for key in ("path", "htmlPath"):
+        contents = Path(summary[key]).read_text(encoding="utf-8")
+        assert "10.28%" in contents and "18.07%" in contents
+
+
 def test_a_clean_run_says_so():
     text = format_structure_concerns({"visualOnly": [], "toleranceUsed": []}, vehicle="v", tolerance_mm=0, trim_count=1)
     assert "No concerns" in text

@@ -17,7 +17,7 @@ from beamxp.jbeam_structure_tolerance import StructureTolerance
 
 # 2026-11-15: Validate static global lights per instance and scalar latch modifiers.
 # 2026-11-15: Re-evaluate assemblies blocked only by mirrored reference corners.
-VERSION = 25  # 2026-12-11: Rebuild independent mirrored seats and their fitted occupants.
+VERSION = 26  # 2026-12-12: Recheck tolerant mounts and include tolerance guidance.
 _UNSET = object()
 
 
@@ -211,6 +211,10 @@ def prepare_structure_plan(core, context, config, selected, modes, magnitudes, h
         plan = plan_jbeam_structures(core, context, config, selected, modes, magnitudes, hand,
                                     excluded_parts, symmetry_tolerance, swap_sources, seat_candidates=seat_candidates)
     check()
+    if isinstance(symmetry_tolerance, StructureTolerance):
+        plan.tolerance_inputs = {"modes": modes, "magnitudes": magnitudes, "hand": hand,
+                                 "excluded_parts": excluded_parts, "symmetry_tolerance": symmetry_tolerance,
+                                 "swap_sources": swap_sources, "seat_candidates": seat_candidates}
     bodies = {part: plan.rewrite(part, sources[part]) for part in sorted(plan.required_parts) if part in sources}
     serialized = pickle.dumps((key, plan, bodies, sources), protocol=5)
     # 2026-11-07: These private JBeam files contain the physical edits already

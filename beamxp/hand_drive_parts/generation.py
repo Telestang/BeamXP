@@ -2291,12 +2291,16 @@ def write_generated_jbeam_and_configs(
             # 2026-11-07: Finalize the same source graph and completed physical
             # edits prepared in the background for this exact conversion.
             from beamxp.jbeam_preparation import prepare_config_structure
+            from beamxp.jbeam_tolerance_search import report_minimums
             prepared_structure = prepare_config_structure(
                 core, context, conversion, config_name, inputs=structure_inputs, selected=selected,
                 authored_parts=authored_parts, exhaust_plan=exhaust_plan, seat_bodies=seat_bodies,
             )
             structure_plan = prepared_structure.plan
             structure_reports[config_name] = structure_plan.report()
+            minimums = report_minimums(core, context, config_name, selected, prepared_structure, check)
+            if minimums:
+                structure_reports[config_name]["minimumTolerancePercent"] = minimums
             # 2026-10-25: the concerns report groups visual-only meshes by the
             # transform the user chose, so an unintended one stands out.
             structure_reports[config_name]["meshModes"] = {

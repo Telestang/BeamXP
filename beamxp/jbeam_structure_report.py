@@ -51,8 +51,8 @@ REMOUNT_THRESHOLD = 1e-6
 
 def structure_concerns(report: dict) -> dict[str, list[dict]]:
     """Group concerns across trims: identical findings list the trims they hit."""
-    visual: dict[tuple[str, str, str], set[str]] = defaultdict(set)
-    misses: dict[tuple[str, str, str], float] = {}
+    visual = defaultdict(set)
+    misses = {}
     tolerant: dict[tuple[str, str], dict] = {}
     remounted: dict[str, dict] = {}
     props: dict[str, set[str]] = defaultdict(set)
@@ -90,7 +90,8 @@ def structure_concerns(report: dict) -> dict[str, list[dict]]:
                 attempt = next((d["assemblyAttempt"] for d in decisions if d.get("assemblyAttempt")), None)
                 if attempt:
                     reason += f" Connected assembly: {attempt}"
-                key = (MODE_LABELS.get(modes.get(mesh), OTHER_LABEL), mesh, reason)
+                minimum = data.get("minimumTolerancePercent", {}).get(mesh)
+                key = (MODE_LABELS.get(modes.get(mesh), OTHER_LABEL), mesh, reason, minimum)
                 visual[key].add(config)
                 miss = decisions[0].get("mirrorMiss")
                 if miss is not None:
@@ -127,17 +128,20 @@ def structure_concerns(report: dict) -> dict[str, list[dict]]:
                 entry["configs"].add(config)
     return {
         "visualOnly": [{"mesh": mesh, "transform": transform, "reason": reason, "configs": sorted(configs),
-                        **({"mirrorMiss": misses[key]} if key in misses else {})}
+                        **({"mirrorMiss": misses[key]} if key in misses else {}),
+                        **({"minimumTolerancePercent": minimum} if minimum is not None else {})}
                        for key, configs in sorted(visual.items(), key=lambda item: _visual_order(*item[0]))
-                       for transform, mesh, reason in [key]],
+                       for transform, mesh, reason, minimum in [key]],
         "toleranceUsed": [{**entry, "configs": sorted(entry["configs"])}
                           for _, entry in sorted(tolerant.items())],
         "remounted": [{**entry, "configs": sorted(entry["configs"])}
                       for _, entry in sorted(remounted.items())],
         "propsPreserved": [{"mesh": mesh, "configs": sorted(configs)} for mesh, configs in sorted(props.items())],
         "visualSupported": list(visual_supported.values()),
-        "supportDetails": [{"mesh": mesh, "transform": transform, "reason": reason, **details}
-                           for (transform, mesh, reason), details in sorted(support_details.items())],
+        "supportDetails": [{"mesh": mesh, "transform": transform, "reason": reason, **details,
+                            **({"minimumTolerancePercent": minimum} if minimum is not None else {})}
+                           for (transform, mesh, reason, minimum), details in sorted(
+                               support_details.items(), key=lambda item: _visual_order(*item[0]))],
         "graphErrors": list(graph_errors.values()),
     }
 
@@ -148,12 +152,15 @@ def _collect_remount(remounted: dict[str, dict], decision: dict, config: str) ->
     anchors = {f"{a['source']} -> {a['target']}": a["error"] for a in attachments.get("anchors", [])
                if a.get("error", 0) > REMOUNT_THRESHOLD}
     ratios = [beam["ratio"] for beam in attachments.get("mountingBeams", [])]
-    if not anchors and not ratios:
+    reviewed = attachments.get("reviewedMounts", [])
+    if not anchors and not ratios and not reviewed:
         return
-    key = json.dumps([decision.get("meshes", []), anchors, ratios], sort_keys=True)
+    key = json.dumps([decision.get("meshes", []), anchors, ratios, reviewed], sort_keys=True)
     entry = remounted.setdefault(key, {"meshes": list(decision.get("meshes", [])), "anchors": anchors,
                                        "anchorCount": len(attachments.get("anchors", [])),
                                        "beamRatios": ratios, "configs": set()})
+    if reviewed:
+        entry["reviewedMounts"] = reviewed
     if attachments.get('passiveRemountImprovement'):
         entry['passiveRemountImprovement'] = attachments['passiveRemountImprovement']
     if attachments.get('retainedAnchors'):
@@ -161,9 +168,9 @@ def _collect_remount(remounted: dict[str, dict], decision: dict, config: str) ->
     entry["configs"].add(config)
 
 
-def _visual_order(transform: str, mesh: str, reason: str) -> tuple:
+def _visual_order(transform: str, mesh: str, reason: str, minimum: float | None) -> tuple:
     labels = list(MODE_LABELS.values())
-    return labels.index(transform) if transform in labels else len(labels), reason, mesh
+    return labels.index(transform) if transform in labels else len(labels), reason, mesh, minimum or 0
 
 
 def format_structure_concerns(concerns: dict, *, vehicle: str, tolerance_mm: float | None = None, tolerance_percent: float | None = None, trim_count: int) -> str:
@@ -214,7 +221,7 @@ def structure_summary_text(summary):
         subject = "1 mesh was" if visual == 1 else f"{visual} meshes were"
         lines.append(f"{subject} converted visually, but the physical correction could not be verified.")
     if summary.get("remounted"):
-        lines.append("Some physical corrections changed attachment positions or mount-beam lengths.")
+        lines.append("Check the reported attachment positions or mount-beam lengths and any tolerance-matched mounts.")
     if summary.get("toleranceUsed"):
         lines.append("Some accepted corrections have measured symmetry or support differences.")
     props = int(summary.get("propsPreserved") or 0)

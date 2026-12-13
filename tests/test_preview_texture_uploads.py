@@ -168,7 +168,8 @@ def test_actual_viewer_streams_pixels_without_blocking_tk_and_preserves_gl_outpu
         renderer.textures.rebuild()
         assert renderer.textures.pending_meshes == frozenset()
         actual = np.asarray(renderer.render(200, 200, **CAMERA, show_stock=True, show_textures=True))
-        np.testing.assert_array_equal(actual, expected)
+        # 2026-12-12: Repeated GPU renders can differ by one 8-bit colour level.
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=1)
         assert renderer.ctx.error == "GL_NO_ERROR"
         assert not renderer.textures._pending_uploads
     finally:

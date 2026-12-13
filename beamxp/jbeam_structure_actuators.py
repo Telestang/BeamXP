@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from beamxp.jbeam_tolerance_search import within
+
 
 def reoriented_reference_arm(section, before, after):
     """2026-11-14: Prove a rigidly moved control with a rotated reference.
@@ -65,7 +67,7 @@ def carried_control_frames(nodes, rows, names, transform, transform_for, consume
             continue
         moves = {mesh: transform_for(mesh) for mesh in meshes}
         if any(mesh in blocked_meshes or move is None or move[0] != 1
-               or abs(move[1] - delta) > max(1e-8, limits.get(mesh, 0.0))
+               or not within(abs(move[1] - delta), limits.get(mesh, 0.0), 1e-8)
                for mesh, move in moves.items()):
             continue
         proposed = {n: (nodes[n].position[0] + delta, *nodes[n].position[1:]) for n in moving}

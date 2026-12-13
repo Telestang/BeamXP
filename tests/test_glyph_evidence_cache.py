@@ -43,7 +43,7 @@ class EvidenceStorageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             cache = caching.GlyphEvidenceCache(Path(directory))
             source = ("colour.dds", "panel", ("materials.json", "panel"))
-            evidence = sample_evidence()
+            evidence = replace(sample_evidence(), from_colour=True)
             self.assertTrue(cache.save("a" * 64, [(source, evidence)]))
             key, restored = caching.GlyphEvidenceCache(Path(directory)).load("a" * 64)[0]
             self.assertEqual(key, source)

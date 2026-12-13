@@ -6,13 +6,16 @@ import hashlib
 import json
 import math
 from collections import Counter, defaultdict
+from heapq import nsmallest
 
 from beamxp.jbeam_structure_motion import option_replacements
 from beamxp.jbeam_structure_tolerance import (
+    StructureTolerance,
     node_tolerance,
     support_measurement,
     support_severity,
 )
+from beamxp.jbeam_tolerance_search import current_trial, within
 
 # 2026-10-25: A mirror image this close is the same node, give or take float
 # noise in the authored coordinates. The user's symmetry tolerance can widen
@@ -66,12 +69,43 @@ def _signature(node):
                  ("nodeWeight", "nodeMaterial", "collision", "selfCollision", "fixed"))
 
 
+def _match_interval(nodes, members, transform, signatures, candidates):
+    # 2026-12-12: A unique exact twin stays unique under the exact-match
+    # preference. Each other node matches only between its first two distances.
+    lower, upper = 0., math.inf
+    targets = set()
+    for name in members:
+        x, y, z = nodes[name].position
+        point = (transform[0] * x + transform[1], y, z)
+        choices = nsmallest(2, ((math.dist(point, nodes[n].position), n) for n in candidates
+                               if signatures[n] == signatures[name]))
+        if not choices or choices[0][1] in targets:
+            return ()
+        targets.add(choices[0][1])
+        first = choices[0][0]
+        second = choices[1][0] if len(choices) > 1 else math.inf
+        if second < EXACT_MIRROR_TOLERANCE:
+            return ()
+        if first >= EXACT_MIRROR_TOLERANCE:
+            lower, upper = max(lower, first), min(upper, second)
+    return (lower, upper) if lower < upper else ()
+
+
 def _node_counterparts(nodes, members, transform, tolerance, diagnostics=None, *, signatures=None, candidates=None):
-    tolerance = max(node_tolerance(tolerance, nodes, members), EXACT_MIRROR_TOLERANCE)
+    allowance = node_tolerance(tolerance, nodes, members)
     if signatures is None:
         signatures = {name: _signature(node) for name, node in nodes.items()}
     if candidates is None:
         candidates = nodes
+    trial = current_trial()
+    if trial is not None and isinstance(tolerance, StructureTolerance) and allowance > 0:
+        key = ('binding interval', frozenset(members), transform, None if candidates is nodes else frozenset(candidates))
+        if key not in trial.cache:
+            trial.cache[key] = _match_interval(nodes, members, transform, signatures, candidates)
+        for distance in trial.cache[key]:
+            if distance >= allowance and math.isfinite(distance):
+                trial.boundary(trial.percent * distance / allowance)
+    tolerance = max(allowance, EXACT_MIRROR_TOLERANCE)
     mapping = {}
     found = {}
     for name in sorted(members):
@@ -588,7 +622,7 @@ def vertex_support_bindings(core, nodes, rows, after, transform_for, meshes, rid
                     change = min(change, alternative)
                 return change, float(near.mean())
 
-            allowed = max(node_tolerance(tolerance, nodes, bound), SUPPORT_EXACT)
+            allowed = node_tolerance(tolerance, nodes, bound)
             kept_change, kept_reach = support(sorted(position[name] for name in bound))
             attached_frames = [frame for frame in prop_frames[row.part] if frame <= bound]
             best = None
@@ -605,14 +639,14 @@ def vertex_support_bindings(core, nodes, rows, after, transform_for, meshes, rid
                     if any(not frame <= groups[group] for frame in attached_frames):
                         continue
                     change, reach = support(index)
-                    if reach > SUPPORT_REACH_ALLOWANCE * kept_reach or change > allowed:
+                    if reach > SUPPORT_REACH_ALLOWANCE * kept_reach or not within(change, allowed, SUPPORT_EXACT):
                         continue
                     if best is None or (change, reach, group) < best:
                         best = (change, reach, group)
             # 2026-10-25: The current groups stay unless another fits better; the
             # Percheron shift base is within a 50 mm tolerance on the dash cage
             # (22.7 mm) but sits exactly on the console that moved with it.
-            if kept_change <= allowed and (best is None or kept_change <= max(best[0], SUPPORT_EXACT)):
+            if within(kept_change, allowed, SUPPORT_EXACT) and (best is None or kept_change <= max(best[0], SUPPORT_EXACT)):
                 outcomes.append((row, current, current, kept_change, kept_reach))
             elif best is not None:
                 outcomes.append((row, current, [best[2]], best[0], best[1]))

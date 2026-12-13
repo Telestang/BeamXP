@@ -22,6 +22,7 @@ from glyph_lab.normal_detect import (
     NORMAL_PADDED,
     NORMAL_PAST_SIZE_FLOOR,
     NormalMapConfig,
+    _detached_rim_marks,
     clear_of_normal_crowd,
     clear_of_normal_frame,
     clear_of_normal_panel_face,
@@ -92,6 +93,50 @@ class NormalSlopeDetectorTests(unittest.TestCase):
         found = detect_normal(edge_texture(), NormalMapConfig(), capture=True)
         self.assertIn(NORMAL_CLEAR_OF_RIM, found.stages)
         self.assertIn(NORMAL_CLEAR_OF_RIM, found.stage_outlines)
+
+    def test_rim_recovery_needs_isolated_relief_with_small_counters(self):
+        domain = np.ones((116, 88), dtype=np.uint16)
+        slopes = np.zeros(domain.shape, dtype=np.uint8)
+        slopes[1:109, 1:5] = 255
+        slopes[27:67, 8:36] = 255
+
+        def found(stage):
+            texture = CorpusTexture("rim", np.repeat(slopes[:, :, None], 3, axis=2), domain, None, {})
+            config = NormalMapConfig(stop_after_stage=stage)
+            return [region.bounds for region in detect_normal(texture, config).regions]
+
+        def counters(width, height):
+            for y in (30, 41, 52):
+                for x in (11, 23):
+                    slopes[y:y + height, x:x + width] = 0
+
+        counters(3, 3)
+        self.assertEqual(len(found(1)), 1)
+        self.assertEqual(found(4), [(8, 27, 28, 40)])
+        slopes[46, 4:8] = 255
+        self.assertEqual(found(4), [])
+        slopes[46, 5:8] = 0
+        counters(9, 9)
+        self.assertEqual(found(4), [])
+
+    def test_rim_recovery_requires_relief_to_stand_out_from_the_surround(self):
+        sample = np.ones((60, 60), dtype=bool)
+        parent = Region((0, 0, 60, 60), sample, 1)
+        slopes = np.zeros_like(sample)
+        slopes[:, 2] = True
+        slopes[16:44, 16:44] = True
+        slopes[19:42:5, 19:42:5] = False
+
+        def recovered():
+            return [r.bounds for r in _detached_rim_marks(
+                [parent], slopes, sample, (0, 0), NormalMapConfig())]
+
+        self.assertEqual(recovered(), [(16, 16, 28, 28)])
+        # 2026-12-13: Keep the component and its one-texel moat identical.
+        # Grain on the same chart continues immediately outside that moat.
+        slopes[10:15, 10:50] = slopes[45:50, 10:50] = True
+        slopes[10:50, 10:15] = slopes[10:50, 45:50] = True
+        self.assertNotIn((16, 16, 28, 28), recovered())
 
     def test_its_crowd_filter_refuses_small_neighbours(self) -> None:
         regions = [

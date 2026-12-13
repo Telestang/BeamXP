@@ -42,6 +42,7 @@ from glyph_lab.region_grouping import (
 from glyph_lab.region_hulls import convex_region_hulls, convex_region_mask
 from glyph_lab.region_padding import pad_regions
 from glyph_lab.region_rectangles import fit_region_rectangles
+from glyph_lab.regions import enclosed_voids
 
 NORMAL_ABSENT_SLOPES = "1 absence of slopes"
 NORMAL_CLEAR_OF_CROWD = "2 clear of a crowd"
@@ -400,6 +401,60 @@ def clear_of_normal_rim(
     return [region for region in regions if id(region) not in discarded]
 
 
+def _detached_rim_marks(parents, slopes, sample, offset, config):
+    """Find independently bounded relief joined to a discarded rim by the sampling disc."""
+    recovered = []
+    ox, oy = offset
+    for parent in parents:
+        left, top = parent.x - ox, parent.y - oy
+        local = slopes[top:top + parent.height, left:left + parent.width] & parent.mask
+        labels, count = ndimage.label(local, structure=NEIGHBOURHOOD)
+        if count < 2:
+            continue
+        areas = np.bincount(labels.ravel())
+        windows = ndimage.find_objects(labels)
+        for index in np.flatnonzero(areas[1:] >= config.min_area_px) + 1:
+            sy, sx = windows[index - 1]
+            w, h = sx.stop - sx.start, sy.stop - sy.start
+            if w < config.min_width_px or h < config.min_height_px:
+                continue
+            x, y = left + sx.start, top + sy.start
+            # 2026-12-13: The C-Series badge has clear ground around its raw
+            # slopes. Only the slope-counting disc connects it to the UV rim.
+            # Check the real halo so clipping a slope at the parent or chart
+            # boundary cannot manufacture a detached glyph.
+            if x <= 0 or y <= 0 or x + w >= sample.shape[1] or y + h >= sample.shape[0]:
+                continue
+            ink = labels[sy, sx] == index
+            padded = np.pad(ink, 1)
+            ring = ndimage.binary_dilation(padded, structure=NEIGHBOURHOOD) & ~padded
+            window = np.s_[y-1:y+h+1, x-1:x+w+1]
+            if not sample[window][ring].all() or slopes[window][ring].any():
+                continue
+            # 2026-12-13: Look for several small counters in the relief. The
+            # Ardente vent also has several holes, but encloses more empty
+            # area than relief. The C-Series badge encloses only 6%.
+            voids = enclosed_voids(ink)
+            if np.count_nonzero(voids) >= areas[index] * config.frame_min_enclosure:
+                continue
+            _, holes = ndimage.label(voids, structure=NEIGHBOURHOOD)
+            if holes <= max(config.frame_max_holes, 1):
+                continue
+            # 2026-12-13: Scintilla leather pores form closed components too.
+            # A detached stamp concentrates slopes inside its bounds. Grain
+            # has a comparable density just outside it, on the same UV chart.
+            radius = max(1, config.absence_kernel_px)
+            x0, y0 = max(0, x - radius), max(0, y - radius)
+            window = np.s_[y0:y+h+radius, x0:x+w+radius]
+            filled = np.zeros_like(sample[window])
+            filled[y-y0:y-y0+h, x-x0:x-x0+w] = ink | voids
+            collar = ndimage.binary_dilation(filled, structure=NEIGHBOURHOOD, iterations=radius)
+            collar &= sample[window] & ~filled
+            if collar.any() and ink.mean() > 2 * slopes[window][collar].mean():
+                recovered.append(Region((x + ox, y + oy, w, h), ink, parent.domain))
+    return recovered
+
+
 def normal_region_centres(regions: list[Region]) -> np.ndarray:
     """Return normal-pipeline region centres as an (x, y) array."""
     if not regions:
@@ -434,7 +489,7 @@ def clear_of_normal_crowd(
     ]
     if not judged:
         return regions
-    same = regions is company
+    company_members = None if regions is company else {id(region) for region in company}
     if region_ids is None or company_ids is None:
         trees = {None: cKDTree(normal_region_centres(company))}
         buckets = {index: None for index in judged}
@@ -463,7 +518,7 @@ def clear_of_normal_crowd(
         counted.update({index: int(count) for index, count in zip(asking, near)})
     refused = {
         index for index in judged
-        if counted[index] - (1 if same else 0) > int(limit)
+        if counted[index] - (company_members is None or id(regions[index]) in company_members) > int(limit)
     }
     return [
         region for index, region in enumerate(regions) if index not in refused
@@ -787,6 +842,19 @@ def detect_normal(
                     else:
                         before_rim = time.perf_counter()
                         rimmed = clear_of_normal_rim(sized, sample, (x, y), config)
+                        if len(rimmed) < len(sized):
+                            kept_ids = {id(region) for region in rimmed}
+                            reclaimed = _detached_rim_marks(
+                                (region for region in sized if id(region) not in kept_ids),
+                                slopes, sample, (x, y), config,
+                            )
+                            if reclaimed:
+                                reclaimed = clear_of_normal_rim(reclaimed, sample, (x, y), config)
+                                ids = mesh_region_ids(reclaimed, mesh_regions[window], (x, y))
+                                rimmed.extend(clear_of_normal_crowd(
+                                    reclaimed, holes + reclaimed, config,
+                                    region_ids=ids, company_ids=hole_ids + ids,
+                                ))
                         rim_outline, rim_kept = paint_holes(
                             rimmed, sample.shape, (x, y), config,  # type: ignore[arg-type]
                         )

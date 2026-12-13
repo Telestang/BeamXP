@@ -22,7 +22,7 @@ from beamxp.core.xml_cache import xml_cache_digest
 # changing detection/domain rules, so their version remains valid.
 # 2026-11-18: Preserve per-mesh opacity fallback alongside ordinary evidence;
 # invalidate prepared pixels and preview bundles that used atlas-wide suppression.
-CACHE_VERSION = 9  # 2026-12-11: Include the stock Wentward door caption in shared glyph evidence.
+CACHE_VERSION = 13  # 2026-12-13: Require colour strokes to coincide with relief on the receiving normal.
 DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 
 
@@ -175,6 +175,7 @@ class GlyphEvidenceCache:
                         None if entry["targets"] is None else tuple(entry["targets"]),
                         tuple(entry["opacity_sources"]), entry["opacity_fallback"],
                         independent_opacity=entry["independent_opacity"],
+                        from_colour=entry["from_colour"],
                     )))
             try:
                 path.touch()
@@ -201,7 +202,7 @@ class GlyphEvidenceCache:
             layers.append({"source": source, "size": evidence.size, "regions": evidence.regions,
                            "rotations": evidence.rotations, "masks": masks, "targets": evidence.target_stage_keys,
                            "opacity_sources": evidence.opacity_sources, "opacity_fallback": evidence.opacity_fallback,
-                           "independent_opacity": evidence.independent_opacity})
+                           "independent_opacity": evidence.independent_opacity, "from_colour": evidence.from_colour})
         arrays["manifest"] = np.frombuffer(json.dumps({
             "version": CACHE_VERSION, "key": key, "layers": layers,
         }, separators=(",", ":")).encode(), dtype=np.uint8)

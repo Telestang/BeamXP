@@ -24,7 +24,12 @@ from beamxp.jbeam_structure_motion import (
     motion_option_updates,
     option_replacements,
 )
-from beamxp.jbeam_structure_tolerance import mesh_tolerances, node_tolerance
+from beamxp.jbeam_structure_tolerance import (
+    mesh_tolerances,
+    mount_allowance,
+    node_tolerance,
+)
+from beamxp.jbeam_tolerance_search import current_trial, within
 
 # 2026-10-20: Experimental attachment tolerance is 1 mm in vehicle space.
 # It is deliberately independent of the visual converter's fuzzy node map.
@@ -473,7 +478,7 @@ def _compatible_transforms(left, right, tolerance=0.0):
     # 2026-11-09: Compare requested placements using the project's allowance;
     # physical mount and mechanism equivalence retain their own strict checks.
     return (left is not None and right is not None and left[0] == right[0]
-            and abs(left[1] - right[1]) <= max(1e-7, tolerance))
+            and within(abs(left[1] - right[1]), tolerance, 1e-7))
 
 
 def _seed_candidates(core, context, config_name, nodes, rows, modes, magnitudes, hand, handled=(), tolerance=0.0):
@@ -527,7 +532,8 @@ def _seed_candidates(core, context, config_name, nodes, rows, modes, magnitudes,
         # consumer still blocks, so cab trim cannot drag the cab shell along.
         conflicts = {name for name in names
                      if any(other is None or (
-                         _distance(_apply(other, nodes[name].position), _apply(transform, nodes[name].position)) > max(1e-7, min(allowed, limits[other_mesh]))
+                         not within(_distance(_apply(other, nodes[name].position), _apply(transform, nodes[name].position)),
+                                    min(allowed, limits[other_mesh]), 1e-7)
                          and not (transform[0] < 0 < other[0]))
                             for other_mesh, other in consumers[name])}
         # 2026-10-25: A group can include a mounting node owned by another
@@ -751,8 +757,8 @@ def _assembly_closure(nodes, rows, names, transform, consumers, couplers, tolera
         # three owned supports and no neighbour outside that assembly.
         eligible = {name for name, node in nodes.items() if name not in names
                     and node.part in owners and not node.groups
-                    and not any(other is None or _distance(_apply(other, node.position),
-                                _apply(transform, node.position)) > max(1e-7, min(tolerance, consumer_limits.get(mesh, tolerance)))
+                    and not any(other is None or not within(_distance(_apply(other, node.position), _apply(transform, node.position)),
+                                 min(tolerance, consumer_limits.get(mesh, tolerance)), 1e-7)
                                 for mesh, other in consumers[name])}
         while eligible:
             component = {eligible.pop()}
@@ -790,8 +796,8 @@ def _assembly_closure(nodes, rows, names, transform, consumers, couplers, tolera
             node = nodes.get(name)
             if node is None or node.part not in owners or node.groups:
                 continue
-            if any(other is None or _distance(_apply(other, node.position), _apply(transform, node.position))
-                   > max(1e-7, min(tolerance, consumer_limits.get(mesh, tolerance))) for mesh, other in consumers[name]):
+            if any(other is None or not within(_distance(_apply(other, node.position), _apply(transform, node.position)),
+                              min(tolerance, consumer_limits.get(mesh, tolerance)), 1e-7) for mesh, other in consumers[name]):
                 continue
             names.add(name)
             changed = True
@@ -953,13 +959,15 @@ def _equivalent_owners(nodes, rows, source_part, target_part, transform):
 
 def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, excluded_parts, couplers,
                      companion_targets=None, controller_fields=None, *, equivalent_mounts=None, remap_rails=False,
-                     node_targets=None, seat_slots=(), retain_fixed_mounts=False, h_pattern_axes=None, panels=None):
+                     node_targets=None, seat_slots=(), retain_fixed_mounts=False, h_pattern_axes=None, panels=None,
+                     mount_allowance=None):
     checkpoint()
     result, reason = _candidate_edits_impl(
         core, nodes, rows, documents, repeated, names, transform, excluded_parts, couplers,
         companion_targets, controller_fields, equivalent_mounts=equivalent_mounts,
         remap_rails=remap_rails, node_targets=node_targets, seat_slots=seat_slots,
-        retain_fixed_mounts=retain_fixed_mounts, h_pattern_axes=h_pattern_axes, panels=panels)
+        retain_fixed_mounts=retain_fixed_mounts, h_pattern_axes=h_pattern_axes, panels=panels,
+        mount_allowance=mount_allowance)
     if result is None and reason not in {"Structure already occupies the requested position.",
                                         "Existing structure already covers the transformed geometry."}:
         targets = {name: _apply(transform, nodes[name].position) for name in names}
@@ -970,7 +978,8 @@ def _candidate_edits(core, nodes, rows, documents, repeated, names, transform, e
 
 def _candidate_edits_impl(core, nodes, rows, documents, repeated, names, transform, excluded_parts, couplers,
                           companion_targets=None, controller_fields=None, *, equivalent_mounts=None, remap_rails=False,
-                          node_targets=None, seat_slots=(), retain_fixed_mounts=False, h_pattern_axes=None, panels=None):
+                          node_targets=None, seat_slots=(), retain_fixed_mounts=False, h_pattern_axes=None, panels=None,
+                          mount_allowance=None):
     if any(not nodes[name].editable or nodes[name].part in excluded_parts for name in names):
         return None, reject("Node ownership, coordinates or inherited transforms are unresolved.",
                             nodes={n for n in names if not nodes[n].editable or nodes[n].part in excluded_parts})
@@ -996,7 +1005,7 @@ def _candidate_edits_impl(core, nodes, rows, documents, repeated, names, transfo
         nodes, rows, names, transform, excluded_parts,
         lambda a, b, t: _equivalent_owners(nodes, rows, a, b, t),
         companion_targets, equivalent_mounts=equivalent_mounts, extra_refs=rail_refs | latch_anchors,
-        retain_fixed_mounts=retain_fixed_mounts,
+        retain_fixed_mounts=retain_fixed_mounts, mount_allowance=mount_allowance,
     ) if remap_rails else (None, "", {})
     if remap_rails and mapping is None:
         return None, reason
@@ -1116,7 +1125,7 @@ def _candidate_edits_impl(core, nodes, rows, documents, repeated, names, transfo
             nodes, rows, names, transform, excluded_parts,
             lambda a, b, t: _equivalent_owners(nodes, rows, a, b, t),
             companion_targets, equivalent_mounts=equivalent_mounts, extra_refs=latch_anchors,
-            retain_fixed_mounts=retain_fixed_mounts,
+            retain_fixed_mounts=retain_fixed_mounts, mount_allowance=mount_allowance,
         )
     if mapping is None:
         if split_couplers:
@@ -1335,8 +1344,9 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
 
     2026-11-10: ``symmetry_tolerance`` accepts a StructureTolerance percentage
     or legacy metres. Original binding spans govern mesh-transform
-    compatibility and assembly surface support. Physical attachment and
-    mechanism checks retain their independent limits. ``swap_sources`` maps
+    compatibility and assembly surface support. As of 2026-12-12 a verified
+    passive mount can also use the percentage for position and node weight.
+    Mechanism and rest-geometry checks keep their independent limits. ``swap_sources`` maps
     each Swap Mesh mesh to the twin whose reflected art it renders.
     """
     positions = core.selected_node_positions_for_config(context, config_name)
@@ -1373,8 +1383,9 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
     )
     from beamxp.jbeam_structure_visuals import effective_row_text
 
-    geometry = {}
-    surface_symmetries = {}
+    trial = current_trial()
+    geometry = {} if trial is None else trial.cache.setdefault("rowGeometry", {})
+    surface_symmetries = {} if trial is None else trial.cache.setdefault("surfaceSymmetries", {})
 
     def row_cloud(row, max_points=SUPPORT_MAX_VERTICES):
         key = row.key, json.dumps(row.effective, sort_keys=True)
@@ -1464,7 +1475,8 @@ def plan_jbeam_structures(core, context, config_name, selected, modes, magnitude
         meshes, names, transform, recovery = candidates[index]
         result, reason = _candidate_edits(core, nodes, rows, documents, repeated, names, transform,
                                           set(excluded_parts), couplers, companions, controller_fields,
-                                          h_pattern_axes=h_pattern_axes)
+                                          h_pattern_axes=h_pattern_axes,
+                                          mount_allowance=mount_allowance(symmetry_tolerance, consumer_limits, meshes))
         if result and (travel := result[3].get("sliderTravel")):
             pivot = context.mesh_pivots.get(travel["mesh"])
             if pivot is None or not all(math.isfinite(v) for v in pivot):

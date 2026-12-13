@@ -30,7 +30,8 @@ world Z. Level faces inherit a consistent incline on the same UV chart. Without
 that evidence they use the plane nearest world YZ. The island's own outline
 only decides whether the whole island may be
 turned over on that axis, or whether its glyphs have to be done individually.
-Off-axis cases are resolved to the nearer axis and not otherwise corrected.
+2026-12-12: For a detected mark on a consistently inclined surface, the local
+mesh frame can refine the axis when it fits the ink and its UV chart.
 
 Base colour, emissive, opacity, overlay and normal maps are detector sources.
 2026-09-09: Explicit per-source routes control which sibling maps receive accepted
@@ -84,6 +85,10 @@ from beamxp.core.texture_image import open_texture_image
 from beamxp.core.texture_cache import decoded_texture_cache, open_cached_texture_image
 from mesh_segmentation_transform.uv_topology import cache_triangle_groups, shared_uv_topology
 from mesh_segmentation_transform.surface_clearance import clearance_query_workers
+from mesh_segmentation_transform.surface_reading_frame import (
+    SurfaceReadingFrames,
+    surface_pixel_frame as _surface_pixel_frame,
+)
 from mesh_segmentation_transform.pixel_polygons import prepare_pixel_polygons
 
 from mesh_segmentation_transform.annotate_texture_regions import (  # noqa: E402
@@ -747,6 +752,7 @@ DETECTION_SOURCE_STAGE_KEYS = frozenset(
 DETECTION_CORRECTION_TARGETS: dict[str, tuple[str, ...]] = {
     "baseColorMap": (
         "baseColorMap", "colorMap", "diffuseMap",
+        "normalMap", "clearCoatBottomNormalMap",
         "roughnessMap", "metallicMap", "opacityMap",
         "specularMap", "specularityMap", "clearCoatMap",
         "clearCoatRoughnessMap", "reflectivityMap", "emissiveMap",
@@ -754,6 +760,7 @@ DETECTION_CORRECTION_TARGETS: dict[str, tuple[str, ...]] = {
     ),
     "colorMap": (
         "baseColorMap", "colorMap", "diffuseMap",
+        "normalMap", "clearCoatBottomNormalMap",
         "roughnessMap", "metallicMap", "opacityMap",
         "specularMap", "specularityMap", "clearCoatMap",
         "clearCoatRoughnessMap", "reflectivityMap", "emissiveMap",
@@ -761,6 +768,7 @@ DETECTION_CORRECTION_TARGETS: dict[str, tuple[str, ...]] = {
     ),
     "diffuseMap": (
         "baseColorMap", "colorMap", "diffuseMap",
+        "normalMap", "clearCoatBottomNormalMap",
         "roughnessMap", "metallicMap", "opacityMap",
         "specularMap", "specularityMap", "clearCoatMap",
         "clearCoatRoughnessMap", "reflectivityMap", "emissiveMap",
@@ -2238,34 +2246,6 @@ def split_mirrored_and_rigid(
 AXIS_UNKNOWN, AXIS_HORIZONTAL, AXIS_VERTICAL = 0, 1, 2
 
 
-def _surface_pixel_frame(
-    uv: np.ndarray,
-    xyz: np.ndarray,
-    width: int,
-    height: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return per-triangle surface derivatives for image x/y and usability."""
-    d1 = uv[:, 1] - uv[:, 0]
-    d2 = uv[:, 2] - uv[:, 0]
-    determinant = d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]
-    usable = np.abs(determinant) > 1e-12
-    safe = np.where(usable, determinant, 1.0)
-
-    surface_1 = xyz[:, 1] - xyz[:, 0]
-    surface_2 = xyz[:, 2] - xyz[:, 0]
-    dxyz_du = (
-        surface_1 * d2[:, 1, None] - surface_2 * d1[:, 1, None]
-    ) / safe[:, None]
-    dxyz_dv = (
-        -surface_1 * d2[:, 0, None] + surface_2 * d1[:, 0, None]
-    ) / safe[:, None]
-
-    image_x = dxyz_du / max(width, 1)
-    image_y = -dxyz_dv / max(height, 1)
-    normal = np.cross(image_x, image_y)
-    return image_x, image_y, normal, usable
-
-
 def surface_flip_axes(
     uv: np.ndarray,
     xyz: np.ndarray,
@@ -2680,6 +2660,7 @@ class DomainMasks:
     ] | None = None
     skew_frame_size: tuple[int, int] | None = None
     overlapping_charts: dict[int, tuple[UvIslandCrop, ...]] | None = None
+    reading_frames: SurfaceReadingFrames | None = None
 
 
 def domain_uv_islands(
@@ -4093,6 +4074,75 @@ def _normal_detail_activity(image: np.ndarray, sigma_px: float) -> np.ndarray:
     return np.linalg.norm(xy - baseline, axis=2)
 
 
+def _has_printed_relief(normal, bounds, mask, sigma):
+    """Require relief inside the printed mark that stands out from its surround."""
+    from scipy import ndimage
+
+    x, y, w, h = bounds
+    height, width = normal.shape[:2]
+    x0, y0, x1, y1 = max(x, 0), max(y, 0), min(x + w, width), min(y + h, height)
+    if x0 >= x1 or y0 >= y1:
+        return False
+    radius = max(1, math.ceil(2 * sigma))
+    pad = radius + math.ceil(4 * max(sigma, 0.01))
+    left, top = max(0, x0 - pad), max(0, y0 - pad)
+    patch = normal[top:y1 + pad, left:x1 + pad]
+    footprint = np.zeros(patch.shape[:2], dtype=bool)
+    footprint[y0-top:y1-top, x0-left:x1-left] = (
+        True if mask is None else mask[y0-y:y1-y, x0-x:x1-x])
+    if not footprint.any():
+        return False
+    # 2026-12-13: The V60 wood grain continues across the print boundary,
+    # and the Ardente switch bezel has detail only at its edges. Compare the
+    # interior with a narrow collar at the same scale on the receiving map.
+    thickness = min(radius, max(1, (min(w, h) - 1) // 3))
+    inside = ndimage.binary_erosion(footprint, iterations=thickness)
+    collar = ndimage.binary_dilation(footprint, iterations=radius) & ~footprint
+    detail = _normal_detail_activity(patch, sigma)
+    background = np.percentile(detail[collar], 99) if collar.any() else 0
+    signal = detail[inside if inside.any() else footprint]
+    return bool(np.percentile(signal, 99) > background + 3)
+
+
+def _relief_follows_print(colour, normal, bounds, mask, sigma):
+    """Test whether printed strokes carry more relief than the gaps between them."""
+    from scipy import ndimage
+
+    x, y, w, h = bounds
+    height, width = normal.shape[:2]
+    pad = max(1, math.ceil(4 * sigma))
+    left, top = max(0, x - pad), max(0, y - pad)
+    right, bottom = min(width, x + w + pad), min(height, y + h + pad)
+    # 2026-12-13: Compare in receiving texels even when the print was authored
+    # at a different resolution. Only decode the crop into floating point.
+    scale_x, scale_y = colour.width / width, colour.height / height
+    pixels = colour.resize((right-left, bottom-top), Image.Resampling.BILINEAR,
+                           box=(left*scale_x, top*scale_y, right*scale_x, bottom*scale_y))
+    rgb = np.asarray(pixels.convert("RGB"), dtype=np.float32)
+    contrast = np.abs(rgb - ndimage.gaussian_filter(rgb, (sigma, sigma, 0))).max(axis=2)
+    window = np.s_[max(y, 0)-top:min(y+h, height)-top, max(x, 0)-left:min(x+w, width)-left]
+    contrast = contrast[window]
+    detail = _normal_detail_activity(normal[top:bottom, left:right], sigma)[window]
+    # 2026-12-13: The printed label and its raised backing can share the
+    # same outline. Judge their interior strokes, away from that outline.
+    inset = min(contrast.shape) // 8
+    interior = np.s_[inset:-inset, inset:-inset] if inset else np.s_[:, :]
+    contrast, detail = contrast[interior], detail[interior]
+    if mask is not None:
+        ink = mask[max(0,-y):min(h,height-y), max(0,-x):min(w,width-x)][interior]
+        contrast, detail = contrast[ink], detail[ink]
+    if not contrast.size:
+        return False
+    # 2026-12-13: A raised sticker border can agree with a few colour edges.
+    # On the Ardente nitrous bottle most printed strokes lie on a smooth
+    # rectangle. The C-Series starter lettering carries relief on the strokes.
+    quiet, strong = np.percentile(contrast, (50, 80))
+    strokes = contrast >= max(3, strong)
+    gaps = (contrast <= quiet) & ~strokes
+    return bool(strokes.any() and gaps.any()
+                and np.median(detail[strokes]) > np.median(detail[gaps]) + 3)
+
+
 def _detail_alpha_from_activity(
     local_activity: np.ndarray,
     partner_activity: np.ndarray,
@@ -4701,6 +4751,8 @@ def rotated_exchangeable_share(
     corners: tuple[tuple[float, float], ...],
     rotated_axis: str,
     within: np.ndarray | None = None,
+    *,
+    chart_labels: np.ndarray | None = None,
 ) -> float:
     """Share of a rotated rectangle whose reflected partner is also legal.
 
@@ -4723,6 +4775,15 @@ def rotated_exchangeable_share(
     )
     partner_x = np.clip(partner_x, 0, width - 1)
     partner_y = np.clip(partner_y, 0, height - 1)
+    if chart_labels is not None:
+        # 2026-12-12: An oblique surface fit may land on a neighbouring
+        # mirrored switch. A valid destination must belong to the same chart.
+        source = chart_labels[y0:y1, x0:x1][inside]
+        target = chart_labels[partner_y[inside], partner_x[inside]]
+        labels = np.concatenate((source, target))
+        occupied = labels[labels > 0]
+        if not occupied.size or occupied.min() != occupied.max():
+            return 0.0
     local_stencil = stencil[y0:y1, x0:x1]
     exchangeable = (
         inside
@@ -4731,6 +4792,29 @@ def rotated_exchangeable_share(
         & stencil[partner_y, partner_x]
     )
     return float(exchangeable.sum()) / float(max(int(inside.sum()), 1))
+
+
+def _frame_ink_overlap(frame, bounds, ink):
+    corners, rotated_axis = frame
+    grid = outline_local_grid(np.asarray(corners) - bounds[:2], rotated_axis, ink.shape)
+    if grid is None:
+        return 0
+    (x0, y0, x1, y1), inside, px, py, _ = grid
+    px, py = np.rint(px).astype(int), np.rint(py).astype(int)
+    h, w = ink.shape
+    valid = inside & ink[y0:y1, x0:x1] & (px >= 0) & (px < w) & (py >= 0) & (py < h)
+    return np.count_nonzero(ink[py[valid], px[valid]])
+
+
+def surface_frame_fits_ink(frame, bounds, ink, axis, fitted=None):
+    """Use a mesh-derived angle only when it better preserves the mark's footprint."""
+    # 2026-12-12: Both Ardente window icons are aligned to their switches on
+    # a canted door panel. The C-Series start caption is skewed on its atlas.
+    flat = ink[:, ::-1] if axis == "horizontal" else ink[::-1]
+    proposed = _frame_ink_overlap(frame, bounds, ink)
+    if proposed <= np.count_nonzero(ink & flat):
+        return False
+    return fitted is None or proposed > _frame_ink_overlap(fitted, bounds, ink)
 
 
 def outline_partner_share(
@@ -6329,6 +6413,7 @@ class SharedLayerRegionEvidence:
     # 2026-11-30: Independent decal marks retain their own stencil on every
     # recipient. They cannot authorise a whole-island flip over existing paint.
     independent_opacity: bool = False
+    from_colour: bool = False
 
     def __setstate__(self, state) -> None:
         # 2026-10-26: Older worker/capture pickles predate optional evidence
@@ -6400,6 +6485,9 @@ class SharedLayerRegionLedger:
         masks: list[np.ndarray | None] | None = None,
         *,
         stage_keys: tuple[str, ...] = (),
+        normal_pixels: np.ndarray | None = None,
+        normal_detail_sigma_px: float = DEFAULT_RHD_CONFIG.normal_region_detail_sigma_px,
+        open_colour=None,
     ) -> tuple[
         list[tuple[int, int, int, int]],
         list[tuple[tuple[float, float], ...] | None],
@@ -6453,7 +6541,15 @@ class SharedLayerRegionLedger:
             donated = [
                 (box, rotation, mask) for box, rotation, mask in donated
                 if not _swallows_resolved_regions(box, regions)
+                and (not evidence.from_colour or normal_pixels is None
+                     or _has_printed_relief(normal_pixels, box, mask, normal_detail_sigma_px))
             ]
+            if donated and evidence.from_colour and normal_pixels is not None and open_colour is not None:
+                with open_colour(source_member) as colour:
+                    donated = [
+                        (box, rotation, mask) for box, rotation, mask in donated
+                        if _relief_follows_print(colour, normal_pixels, box, mask, normal_detail_sigma_px)
+                    ]
             if not donated:
                 continue
             contributors.append(source_member)
@@ -9480,6 +9576,7 @@ def build_rhd_texture(
             )
         evidence = replace(
             evidence, target_stage_keys=shared_layer_target_stage_keys(layer_stage_keys),
+            from_colour=any(key in COLOUR_MAP_STAGE_KEYS for key in layer_stage_keys),
             opacity_sources=opacity_sources, opacity_fallback=authoritative_mask_regions,
             cacheable=getattr(evidence, "cacheable", True) and evidence_cacheable,
         )
@@ -9512,6 +9609,11 @@ def build_rhd_texture(
             mirrored_rotations,
             mirrored_masks,
             stage_keys=layer_stage_keys,
+            normal_pixels=rgba if layer_kind == "normal" else None,
+            normal_detail_sigma_px=config.normal_region_detail_sigma_px,
+            open_colour=lambda member: open_cached_texture_image(
+                extract_archive_member(archive, archive.member_by_lower[member]),
+                enabled=config.enable_decoded_texture_cache),
         )
         if shared_layer_sources:
             log(
@@ -9641,6 +9743,29 @@ def build_rhd_texture(
             if rotation is not None
             else None
         )
+        surface_share = None
+        fitted = (rotation, rotated_axis) if rotation is not None and rotated_axis is not None else None
+        fitted_direction = None
+        if fitted and rotation_requires_resampling(rotation, axis, rotated_axis, config.min_rotated_region_angle_degrees):
+            edges = outline_frame(rotation)
+            if edges is not None:
+                _, long, short = edges
+                if abs(long @ short) <= 1e-5 * np.linalg.norm(long) * np.linalg.norm(short):
+                    edge = long if rotated_axis == "long" else short
+                    fitted_direction = edge / np.linalg.norm(edge)
+        if ((rotation is None or fitted_direction is not None) and region_mask is not None and not opacity_region
+                and share >= config.min_region_axis_agreement and len(masks.mirrored_uv)
+                and len(masks.mirrored_xyz) == len(masks.mirrored_uv)
+                and not np.array_equal(region_mask, np.flip(region_mask, axis=1 if axis == "horizontal" else 0))):
+            if masks.reading_frames is None:
+                masks.reading_frames = SurfaceReadingFrames(masks.mirrored_uv, masks.mirrored_xyz, width, height)
+            frame = masks.reading_frames.outline((x, y, w, h), region_mask, axis, config, fitted_direction)
+            if frame is not None and surface_frame_fits_ink(frame, (x, y, w, h), region_mask, axis, fitted):
+                proposed_share = rotated_exchangeable_share(
+                    mirror_mask, *frame, writable, chart_labels=components[1])
+                if proposed_share >= config.min_region_exchangeable:
+                    rotation, rotated_axis = frame
+                    surface_share = proposed_share
         alignment = (
             rotated_axis_alignment_degrees(rotation, axis, rotated_axis)
             if rotation is not None and rotated_axis is not None
@@ -9672,6 +9797,12 @@ def build_rhd_texture(
             partner_share = outline_partner_share(
                 rotation, rotated_axis, (height, width)
             )
+            if partner_share < config.min_region_exchangeable and surface_share is not None and fitted is not None:
+                # 2026-12-13: An off-atlas surface fit cannot replace an
+                # existing detector outline whose partners are on the atlas.
+                rotation, rotated_axis = fitted
+                surface_share = None
+                partner_share = outline_partner_share(rotation, rotated_axis, (height, width))
             if partner_share < config.min_region_exchangeable:
                 derotated.append((x, y, w, h, axis, partner_share))
                 log(f"    ~ ({x},{y}) {w}x{h}: fitted outline leaves the "
@@ -9712,7 +9843,9 @@ def build_rhd_texture(
             exchangeable = 1.0
             authoritative_expanded += 1
         else:
-            if rotation is not None and rotated_axis is not None:
+            if surface_share is not None and rotation is not None:
+                exchangeable = surface_share
+            elif rotation is not None and rotated_axis is not None:
                 exchangeable = rotated_exchangeable_share(
                     mirror_mask, rotation, rotated_axis, writable
                 )

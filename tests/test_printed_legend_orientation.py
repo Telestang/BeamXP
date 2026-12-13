@@ -7,6 +7,121 @@ from mesh_segmentation_transform.printed_legends import (
     printed_legends,
     separate_printed_legends,
 )
+from mesh_segmentation_transform.surface_reading_frame import SurfaceReadingFrames
+
+
+@pytest.mark.parametrize("tile", [(0, 0), (-2, 3)])
+def test_printed_button_reflects_in_its_mesh_plane_on_a_skewed_atlas(tile):
+    uv = np.array([[(0, 0), (1, 0), (1, 1)], [(0, 0), (1, 1), (0, 1)]], dtype=float)
+    pixel = uv * [128, -64] + [-.5, 63.5]
+    # 2026-12-12: Unequal texel density and skew reproduce the C-Series
+    # button's UV layout. A flat atlas flip visibly tips each printed line.
+    jacobian = np.array([[.3, -.8], [0, 0], [-.9, -.2]])
+    surface = pixel @ jacobian.T
+    frames = SurfaceReadingFrames(uv + tile, surface, 128, 64)
+    corners, axis = frames.outline((40, 20, 31, 17), np.ones((17, 31), bool), 'vertical', rhd.DEFAULT_RHD_CONFIG)
+    _, long, short = rhd.outline_frame(corners)
+    reflection = rhd.outline_reflection_matrix(long, short, axis)
+    np.testing.assert_allclose(jacobian @ reflection, np.diag([-1, 1, 1]) @ jacobian, atol=1e-9)
+    np.testing.assert_allclose(np.mean(corners, axis=0), [55, 28])
+
+
+def test_conflicting_overlaid_faces_and_level_panels_keep_the_existing_flip():
+    uv = np.array([[(0, 0), (1, 0), (0, 1)]] * 2, dtype=float)
+    xyz = np.dstack((uv, np.zeros((2, 3))))
+    ink = np.ones((8, 8), bool)
+    def outline():
+        return SurfaceReadingFrames(uv, xyz, 64, 64).outline((8, 40, 8, 8), ink, 'horizontal', rhd.DEFAULT_RHD_CONFIG)
+    assert outline() is None
+    xyz[0, :, 2] = uv[0] @ [.3, 1.]
+    xyz[1, :, 2] = uv[1] @ [1., -.3]
+    assert outline() is None
+
+
+def test_fitted_baseline_reflects_without_shearing_the_mark_on_the_mesh():
+    uv = np.array([[(0, 0), (1, 0), (1, 1)], [(0, 0), (1, 1), (0, 1)]], dtype=float)
+    pixel = uv * [128, -64] + [-.5, 63.5]
+    jacobian = np.array([[.3, -.8], [0, 0], [-.9, -.2]])
+    metric = jacobian.T @ jacobian
+    baseline = np.array([1., 2.]) / np.sqrt(5)
+    frames = SurfaceReadingFrames(uv, pixel @ jacobian.T, 128, 64)
+    corners, axis = frames.outline((40, 20, 31, 17), np.ones((17, 31), bool), 'vertical',
+                                  rhd.DEFAULT_RHD_CONFIG, fitted_direction=baseline)
+    _, long, short = rhd.outline_frame(corners)
+    reflection = rhd.outline_reflection_matrix(long, short, axis)
+    np.testing.assert_allclose(reflection @ baseline, -baseline, atol=1e-9)
+    np.testing.assert_allclose(reflection.T @ metric @ reflection, metric, atol=1e-9)
+
+
+@pytest.mark.parametrize("stage", ["baseColorMap", "colorMap", "diffuseMap"])
+def test_colour_evidence_reaches_the_normal_layers_of_the_material(stage):
+    targets = rhd.shared_layer_target_stage_keys((stage,))
+    assert {'normalMap', 'clearCoatBottomNormalMap'} <= set(targets)
+    assert 'ambientOcclusionMap' not in targets
+
+
+def test_an_oblique_panel_preserves_icons_aligned_with_their_buttons():
+    corners = ((16, 4), (34, 22), (24, 32), (6, 14))
+    yy, xx = np.indices((40, 40))
+    hull = (abs(xx + yy - 38) <= 17) & (abs(xx - yy - 2) <= 9)
+    assert rhd.surface_frame_fits_ink((corners, 'long'), (0, 0, 40, 40), hull, 'horizontal')
+    box = (abs(xx - 19.5) < 14) & (abs(yy - 19.5) < 8)
+    assert not rhd.surface_frame_fits_ink((corners, 'long'), (0, 0, 40, 40), box, 'horizontal')
+    # 2026-12-13: Beating an ill-fitting rectangle is insufficient when the
+    # ordinary flip already preserves the mark on its panel.
+    box[12, 7] = False
+    fitted = (((1, 1), (7, 1), (7, 5), (1, 5)), 'long')
+    assert not rhd.surface_frame_fits_ink((corners, 'long'), (0, 0, 40, 40), box, 'horizontal', fitted)
+
+
+def test_adjacent_mirrored_chart_cannot_receive_a_surface_fitted_glyph():
+    corners = ((1, 1), (7, 1), (7, 5), (1, 5))
+    surface = np.ones((9, 9), bool)
+    ink = np.zeros_like(surface)
+    ink[2:5, 2] = True
+    labels = np.ones(surface.shape, int)
+    assert rhd.rotated_exchangeable_share(surface, corners, 'long', ink, chart_labels=labels) == 1
+    labels[:, 5:] = 2
+    assert rhd.rotated_exchangeable_share(surface, corners, 'long', ink, chart_labels=labels) == 0
+
+
+def test_printed_relief_ignores_a_smooth_pad_and_adjacent_embossing():
+    normal = np.full((36, 36, 3), 128, dtype=np.uint8)
+    normal[:, :, 0] += np.arange(36, dtype=np.uint8)
+    normal[20:24, :, 1] = 185
+    ink = np.zeros((20, 20), bool)
+    ink[4:10, 3:17] = True
+    assert not rhd._has_printed_relief(normal, (4, 4, 20, 20), ink, 1.5)
+    normal[9:12, 10:14, 1] = 143
+    assert rhd._has_printed_relief(normal, (4, 4, 20, 20), ink, 1.5)
+
+
+def test_colour_donation_requires_relief_specific_to_the_print():
+    normal = np.full((48, 64, 3), 128, dtype=np.uint8)
+    normal[::4, :, 0] = 154
+    box = (16, 16, 29, 15)
+    assert not rhd._has_printed_relief(normal, box, None, 1.5)
+    normal[21:25, 21:39, 1] = 210
+    assert rhd._has_printed_relief(normal, box, None, 1.5)
+
+
+@pytest.mark.parametrize("colour_scale", [1, 2])
+def test_raised_sticker_border_cannot_stand_in_for_embossed_lettering(colour_scale):
+    from PIL import Image
+
+    print_pixels = np.zeros((64, 96, 3), dtype=np.uint8)
+    print_pixels[10:54, 10:86] = 180
+    for x in range(18, 79, 8):
+        print_pixels[20:44, x:x+3] = 20
+    colour = Image.fromarray(print_pixels).resize((96*colour_scale, 64*colour_scale),
+                                                  Image.Resampling.NEAREST)
+    normal = np.full_like(print_pixels, 128)
+    normal[10:12, 10:86, 1] = normal[52:54, 10:86, 1] = 200
+    normal[10:54, 10:12, 0] = normal[10:54, 84:86, 0] = 200
+    box = (7, 7, 82, 50)
+    assert not rhd._relief_follows_print(colour, normal, box, None, 1.5)
+    normal[print_pixels[:, :, 0] == 20, 0] = 210
+    assert rhd._relief_follows_print(colour, normal, box, None, 1.5)
 
 
 @pytest.mark.parametrize("rotated", [False, True])

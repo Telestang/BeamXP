@@ -7,6 +7,7 @@ import math
 from collections import Counter, defaultdict
 
 from beamxp.jbeam_structure_diagnostics import reject
+from beamxp.jbeam_tolerance_search import within
 
 EXACT_TOLERANCE = 0.001
 MAX_MOUNT_ERROR = 0.2
@@ -69,7 +70,7 @@ def _sibling_mounts(nodes, rows, source, target, placement, occupied, excluded_p
 
 
 def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equivalent_owners=None, moving_anchors=None,
-                       *, equivalent_mounts=None, extra_refs=(), retain_fixed_mounts=False):
+                       *, equivalent_mounts=None, extra_refs=(), retain_fixed_mounts=False, mount_allowance=None):
     moving_anchors = moving_anchors or {}
     physical = [row for row in rows if row.section in PHYSICAL_SECTIONS and names.intersection(row.refs)]
     external = (set().union(*(set(row.refs) for row in physical)) | set(extra_refs)) - names
@@ -90,6 +91,7 @@ def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equival
     occupied = names | moving_anchors.keys()
     owners = {}
     retained = []
+    reviewed = {}
     # 2026-11-15: Compare the same source properties once per node, rather
     # than rebuilding repr tuples for every possible mount pairing.
     signatures = {name: _signature(node) for name, node in nodes.items()}
@@ -206,7 +208,69 @@ def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equival
                 return None, choices
             return choices[0][1], choices
 
+        def reviewed_match(source):
+            # 2026-12-12: stage2.lua/addBeamByData resolves endpoints by ID. The
+            # stationary target keeps its own mass. Confirm its place in the
+            # fixed beam network before remounting an ordinary spring onto it.
+            if mount_allowance is None or source in extra_refs or placement[0] != -1:
+                return None
+            allowed, percent = mount_allowance
+            if any(row.section != 'beams' or len(row.refs) != 2
+                   or row.effective.get('beamType', '|NORMAL') not in ('|NORMAL', 'NORMAL')
+                   for row in rows if source in row.refs and names.intersection(row.refs)):
+                return None
+
+            def peer(name):
+                node = nodes[name]
+                expected = _point(placement, node.position)
+                groups = set(node.groups)
+                matches = sorted((math.dist(expected, other.position), key) for key, other in nodes.items()
+                                 if key not in occupied and other.part not in excluded_parts
+                                 and (node.position[0] - placement[1] / 2) * (other.position[0] - placement[1] / 2) < 0
+                                 and signatures[key][1:] == signatures[name][1:]
+                                 and (node.part == other.part or not groups.isdisjoint(other.groups))
+                                 and all(map(math.isfinite, other.position)))
+                if not matches or matches[0][0] > MAX_MOUNT_ERROR:
+                    return None
+                if len(matches) > 1 and matches[1][0] - matches[0][0] < max(.02, matches[0][0] * .25):
+                    return None
+                return matches[0]
+
+            match = peer(source)
+            if not match:
+                return None
+            error, target = match
+            inverse = peer(target)
+            if not inverse or inverse[1] != source:
+                return None
+            old, new = (nodes[n].effective.get('nodeWeight') for n in (source, target))
+            mass_error = 0.
+            if old is not None or new is not None:
+                if not all(type(w) in (int, float) and math.isfinite(w) and w > 0 for w in (old, new)):
+                    return None
+                mass_error = abs(new - old) / old * 100
+            paired = set()
+            for neighbour in fixed_edges[source]:
+                if nodes[neighbour].part in excluded_parts:
+                    continue
+                matches = exact(neighbour, placement)
+                if len(matches) == 1 and matches[0] in fixed_edges[target] and nodes[matches[0]].part not in excluded_parts:
+                    paired.add(matches[0])
+            if len(paired) < 3:
+                return None
+            if not within(error, allowed) or not within(mass_error, percent):
+                review_failures[source] = (f"{attachment(source)}: verified opposite mount {target} exceeds "
+                                           f"the {percent:g}% setting (position difference {error * 1000:.2f} mm, "
+                                           f"node weight difference {mass_error:.2f}%).")
+                return None
+            reviewed[source] = {"source": source, "target": target, "sourcePart": nodes[source].part,
+                                "targetPart": nodes[target].part, "sourceWeight": old, "targetWeight": new,
+                                "error": error, "matchedNeighbours": len(paired), "weightDifferencePercent": mass_error,
+                                "tolerancePercent": percent, "positionAllowance": allowed}
+            return target
+
         approximate = []
+        review_failures = {}
         for source in sorted(fixed_external):
             matches = exact(source, placement)
             if len(matches) > 1:
@@ -216,10 +280,12 @@ def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equival
             else:
                 target, choices = nearest(source)
                 if target is None:
-                    if not can_retain(source, choices):
-                        return failure(nearest_failure(source, choices), [source])
-                    target = source
-                    retained.append(source)
+                    target = reviewed_match(source)
+                    if target is None and not can_retain(source, choices):
+                        return failure(review_failures.get(source) or nearest_failure(source, choices), [source])
+                    if target is None:
+                        target = source
+                        retained.append(source)
                 else:
                     reverse, reverse_choices = nearest(target)
                     if reverse != source:
@@ -227,7 +293,7 @@ def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equival
                                   else f"its reverse search failed. {nearest_failure(target, reverse_choices)}")
                         return failure(f"{attachment(source)}: candidate {target} is not a reciprocal match; {detail}", [source])
             mapping[source] = target
-            if not matches and source not in retained:
+            if not matches and source not in retained and source not in reviewed:
                 approximate.append(source)
         for source in approximate:
             target = mapping[source]
@@ -249,8 +315,10 @@ def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equival
     evidence = {"strategy": strategy, "anchors": [], "mountingBeams": [], "changedMountingRows": []}
     if retained:
         evidence['retainedAnchors'] = retained
+    if reviewed:
+        evidence['reviewedMounts'] = list(reviewed.values())
     row_mappings = {}
-    if strategy == 'opposite-mount-layout' and not moving_external and not retained:
+    if strategy == 'opposite-mount-layout' and not moving_external and not retained and not reviewed:
         from beamxp.jbeam_structure_remount import improve_passive_mounts
         row_mappings, improvement = improve_passive_mounts(
             nodes, rows, names, transform, mapping, excluded_parts, moving_anchors)
@@ -260,8 +328,11 @@ def attachment_mapping(nodes, rows, names, transform, excluded_parts=(), equival
     if moving_external:
         evidence["movingAnchors"] = sorted(moving_external)
     for name in sorted(fixed_external):
-        evidence["anchors"].append({"source": name, "target": mapping[name],
-                                    "error": math.dist(_point(placement, nodes[name].position), nodes[mapping[name]].position)})
+        error = math.dist(_point(placement, nodes[name].position), nodes[mapping[name]].position)
+        if reviewed and not within(error, mount_allowance[0]):
+            return failure(f"{attachment(name)}: the destination is {error * 1000:.2f} mm from its mirror "
+                           f"image, beyond the {mount_allowance[0] * 1000:.2f} mm allowance.", [name])
+        evidence["anchors"].append({"source": name, "target": mapping[name], "error": error})
     for row in physical:
         if row.section != "beams" or len(row.refs) != 2 or len(set(row.refs) & names) != 1:
             continue

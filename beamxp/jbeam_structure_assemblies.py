@@ -3,15 +3,17 @@
 import copy
 import math
 from collections import defaultdict
-from functools import cache
+from functools import cache, partial
 
 from beamxp.jbeam_structure_attachments import _signature
 from beamxp.jbeam_structure_tolerance import (
     mesh_tolerances,
+    mount_allowance,
     node_tolerance,
     support_measurement,
     support_severity,
 )
+from beamxp.jbeam_tolerance_search import within
 
 
 def _carried_steering_frame(rows, nodes, moving, transform, transform_for, neighbours, consumers, occupied):
@@ -215,13 +217,14 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
             carried_control_frames,
             translated_control_arms,
         )
+        candidate_edits = partial(structures._candidate_edits, mount_allowance=mount_allowance(tolerance, limits, meshes))
         if parent_nodes - names:
             # 2026-11-02: Preserve an already valid attachment plan. Parent
             # cage recovery is a fallback, not a replacement for an accepted
             # exact or explicitly reported approximate remount.
             baseline_controls = translated_control_arms(
                 nodes, rows, names, transform, transform_for, consumers, opposite)
-            baseline, _ = structures._candidate_edits(
+            baseline, _ = candidate_edits(
                 core, nodes, rows, documents, repeated, names | baseline_controls.keys(), transform,
                 candidate_excluded, couplers, controller_fields=controller_fields,
                 equivalent_mounts=mount_equivalent, remap_rails=True, node_targets=baseline_controls, seat_slots=seat_slots,
@@ -247,13 +250,13 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
                                     transform_for, side_groups, transform)
             if panels is None:
                 continue
-            result, reason = structures._candidate_edits(
+            result, reason = candidate_edits(
                 core, nodes, candidate_rows, documents, repeated, names, transform, candidate_excluded, couplers,
                 controller_fields=controller_fields, equivalent_mounts=mount_equivalent, remap_rails=True,
                 node_targets=control_targets, seat_slots=seat_slots, retain_fixed_mounts=True,
                 h_pattern_axes=h_pattern_axes, panels=(panels, opposite))
         else:
-            result, reason = structures._candidate_edits(
+            result, reason = candidate_edits(
                 core, nodes, candidate_rows, documents, repeated, names, transform, candidate_excluded, couplers,
                 controller_fields=controller_fields, equivalent_mounts=mount_equivalent, remap_rails=True,
                 node_targets=control_targets, seat_slots=seat_slots, h_pattern_axes=h_pattern_axes)
@@ -267,7 +270,7 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
                 if carried:
                     names.update(carried)
                     control_targets.update(carried)
-                    result, reason = structures._candidate_edits(
+                    result, reason = candidate_edits(
                         core, nodes, candidate_rows, documents, repeated, names, transform, candidate_excluded, couplers,
                         controller_fields=controller_fields, equivalent_mounts=mount_equivalent, remap_rails=True,
                         node_targets=control_targets, seat_slots=seat_slots, h_pattern_axes=h_pattern_axes)
@@ -275,7 +278,7 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
                 wheel_frame = _carried_steering_frame(candidate_rows, nodes, names, transform, transform_for,
                                                       neighbours, consumers, plan.positions)
                 if wheel_frame:
-                    result, wheel_reason = structures._candidate_edits(
+                    result, wheel_reason = candidate_edits(
                         core, nodes, candidate_rows, documents, repeated, names | wheel_frame, transform,
                         candidate_excluded, couplers, controller_fields=controller_fields, equivalent_mounts=mount_equivalent,
                         remap_rails=True, node_targets=control_targets, seat_slots=seat_slots, h_pattern_axes=h_pattern_axes)
@@ -286,7 +289,7 @@ def recover_assemblies(core, nodes, rows, documents, repeated, plan, transform_f
                 # 2026-11-14: Keep all existing successful plans. A final retry
                 # may retain missing fixed mounts, with ordinary beam limits
                 # and the complete assembly's other validators still enforced.
-                result, reason = structures._candidate_edits(
+                result, reason = candidate_edits(
                     core, nodes, candidate_rows, documents, repeated, names, transform, candidate_excluded, couplers,
                     controller_fields=controller_fields, equivalent_mounts=mount_equivalent, remap_rails=True,
                     node_targets=control_targets, seat_slots=seat_slots, retain_fixed_mounts=True,
@@ -511,9 +514,11 @@ def _support(core, nodes, rows, plan, targets, edits, transform_for, row_cloud, 
         new_distance = target_tree.query(placed)[0]
         error = float(np.abs(old_distance - new_distance).max())
         measurement = support_measurement(tolerance, nodes, source, error)
+        allowed = node_tolerance(tolerance, nodes, source)
+        fits = within(error, allowed, 1e-6)
         # 2026-11-28: Opposite edges can trade places on a translated symmetric panel.
         # Require its complete support group to reflect with the carrier as well.
-        if (error > measurement["tolerance"] and row_correspondence and transform and transform[0] == 1
+        if (not fits and row_correspondence and transform and transform[0] == 1
                 and _reflected_node_group(source_tree, target_tree, mirror_offset)):
             correspondence = row_correspondence(row, transform, mirror_offset)
             if correspondence is not None:
@@ -525,8 +530,9 @@ def _support(core, nodes, rows, plan, targets, edits, transform_for, row_cloud, 
                     measurement.update(vertexIdentityChange=error, matchedDistanceChange=matched,
                                        surfaceOffset=offset, correspondence="verified surface symmetry")
                     error = bound
+                    fits = within(error, allowed, 1e-6)
         preserved = False
-        if error > measurement["tolerance"] and mesh not in corrected_meshes:
+        if not fits and mesh not in corrected_meshes:
             # 2026-11-09: Keep the per-vertex comparison as evidence of an
             # existing discrepancy. It remains a warning; acceptance now
             # depends on the complete proposal's final visual-only count.
@@ -542,6 +548,6 @@ def _support(core, nodes, rows, plan, targets, edits, transform_for, row_cloud, 
         # 2026-11-09: A surface miss is a per-mesh warning. The caller accepts
         # the physical proposal only if its final distinct warning count falls.
         checked.append({"mesh": mesh, "vertices": len(points), "supportChange": error,
-                        "visualOnly": error > measurement["tolerance"], **measurement,
+                        "visualOnly": not fits, **measurement,
                         **({"existingSupportPreserved": True} if preserved else {})})
     return checked, ""
